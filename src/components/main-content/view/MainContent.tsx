@@ -138,6 +138,7 @@ function MainContent({
         const params = new URLSearchParams({
           path: filePath,
           download: '1',
+          resolve: '1',
           token: getStoredAuthToken() || '',
         });
         window.open(
@@ -146,27 +147,28 @@ function MainContent({
         );
         return;
       }
-      try {
-        const response = await api.readFileBlob(selectedProject.projectId, filePath);
-        if (!response.ok) {
-          throw new Error('Failed to download file');
-        }
-        const blob = await response.blob();
-        const url = URL.createObjectURL(blob);
-        const anchor = document.createElement('a');
-        anchor.href = url;
-        anchor.download = fileName;
-        document.body.appendChild(anchor);
-        anchor.click();
-        document.body.removeChild(anchor);
-        URL.revokeObjectURL(url);
-      } catch {
-        // File missing or outside the project: fall back to the editor view,
-        // which shows its own error instead of failing silently.
-        handleFileOpen(filePath);
+      // `resolve=1`: ссылку вида `~/…` или голое имя сервер сам раскрывает и
+      // ищет по имени — дерево домашнего проекта шире лимита (413) и
+      // клиентский резолвер тут бессилен. Ошибку НЕ глушим в редактор:
+      // «бинарный файл в редакторе» пользователь читал как «скачать нельзя» —
+      // отказ должен отразиться на чипе, поэтому бросаем наружу.
+      const response = await api.readFileBlob(selectedProject.projectId, filePath, {
+        resolveByName: true,
+      });
+      if (!response.ok) {
+        throw new Error(`Failed to download file: HTTP ${response.status}`);
       }
+      const blob = await response.blob();
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement('a');
+      anchor.href = url;
+      anchor.download = fileName;
+      document.body.appendChild(anchor);
+      anchor.click();
+      document.body.removeChild(anchor);
+      URL.revokeObjectURL(url);
     },
-    [selectedProject, handleFileOpen],
+    [selectedProject],
   );
   const resolvedFileDownload = useFileOpenResolver(selectedProject, handleWorkspaceFileDownload);
 

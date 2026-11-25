@@ -132,7 +132,9 @@ export function createFileTreeRouter(
 
   router.get('/projects/:projectId/files/content', createRouteHandler(async (request, response) => {
     const filePath = readRequiredString(request.query.path, 'path', 'Invalid file path');
-    const file = await services.openFile(readProjectId(request), filePath);
+    const file = await services.openFile(readProjectId(request), filePath, {
+      resolveByName: request.query.resolve === '1',
+    });
     response.setHeader('Content-Type', file.contentType);
     // `?download=1` — настоящая навигационная скачка (iOS/PWA): blob-клик в
     // standalone WebView не имеет загрузок и даёт белый экран. Имя кодируем

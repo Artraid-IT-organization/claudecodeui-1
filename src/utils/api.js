@@ -416,8 +416,8 @@ export const api = {
     }),
   readFile: (projectId, filePath) =>
     authenticatedFetch(`/api/file-tree/projects/${projectId}/file?filePath=${encodeURIComponent(filePath)}`),
-  readFileBlob: (projectId, filePath) =>
-    authenticatedFetch(`/api/file-tree/projects/${projectId}/files/content?path=${encodeURIComponent(filePath)}`),
+  readFileBlob: (projectId, filePath, options = {}) =>
+    authenticatedFetch(`/api/file-tree/projects/${projectId}/files/content?path=${encodeURIComponent(filePath)}${options.resolveByName ? '&resolve=1' : ''}`),
   saveFile: (projectId, filePath, content) =>
     authenticatedFetch(`/api/file-tree/projects/${projectId}/file`, {
       method: 'PUT',
