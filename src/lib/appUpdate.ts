@@ -42,18 +42,58 @@ export function claimReloadTarget(storage: ReloadGuardStorage, key: string, targ
   }
 }
 
+/** Момент последней перезагрузки — ограничитель частоты (sessionStorage). */
+const RELOAD_RATE_KEY = 'app-update-last-reload';
+
+/** Не чаще одной автоперезагрузки в 10 минут на вкладку, каким бы ни был повод. */
+const RELOAD_RATE_LIMIT_MS = 10 * 60_000;
+
 /**
- * Перезагрузка ради конкретной сборки — один раз на сборку. Если хранилище
- * недоступно (приватный режим) или заявка на эту сборку уже стоит, ничего не
- * происходит: повторная перезагрузка той же сборки — это цикл.
+ * Перезагрузка ради конкретной сборки. Тройная защита от цикла (30.11.26,
+ * эпизод владельца «перезагружается — нет ответа — перезагружается»):
+ * — один раз на сборку: заявка на эту сборку уже стоит — пропуск;
+ * — не чаще раза в 10 минут: если слои кэша чередуют версии index.html
+ *   (RU-прокси отдал старую, сервер — новую, и по кругу), защита по имени
+ *   сборки бессильна — каждая чередующаяся версия «новая»; частотный
+ *   ограничитель рвёт такой цикл всегда;
+ * — само несовпадение перед этим подтверждается двумя независимыми запросами
+ *   (см. ensureLatestBuild): мигание кэша в один ответ не запускает ничего.
  * Возвращает true, если перезагрузка пошла.
  */
 function reloadForBundle(latest: string): boolean {
+  try {
+    const lastReload = Number(sessionStorage.getItem(RELOAD_RATE_KEY) ?? '0');
+    if (Date.now() - lastReload < RELOAD_RATE_LIMIT_MS) {
+      return false;
+    }
+  } catch {
+    return false;
+  }
   if (!claimReloadTarget(sessionStorage, RELOAD_GUARD_KEY, latest)) {
     return false;
   }
+  try {
+    sessionStorage.setItem(RELOAD_RATE_KEY, String(Date.now()));
+  } catch {
+    // Заявка на сборку уже стоит — повторного захода всё равно не будет.
+  }
   window.location.reload();
   return true;
+}
+
+/**
+ * Независимое подтверждение несовпадения: второй запрос с паузой. Кэш,
+ * мигающий между версиями, двух одинаковых ответов подряд обычно не даёт —
+ * а перезагрузка по одиночному миганию и есть цикл.
+ */
+async function fetchServerBundleName(): Promise<string | null> {
+  const response = await fetch('/', { cache: 'no-store' });
+  if (!response.ok) {
+    return null;
+  }
+  const html = await response.text();
+  const match = html.match(/\/assets\/(index-[A-Za-z0-9_-]+\.js)/);
+  return match ? match[1] : null;
 }
 
 let lastActivityAt = Date.now();
@@ -120,19 +160,23 @@ export async function ensureLatestBuild(deferWhenVisible = false): Promise<void>
   }
 
   try {
-    const response = await fetch('/', { cache: 'no-store' });
-    if (!response.ok) {
+    const first = await fetchServerBundleName();
+    if (!first || first === running) {
       return;
     }
-    const html = await response.text();
-    const match = html.match(/\/assets\/(index-[A-Za-z0-9_-]+\.js)/);
-    if (!match || match[1] === running) {
+    // Пауза и второй независимый запрос: несовпадение должно быть устойчивым,
+    // а не миганием кэша. Второй ответ может назвать другую новую сборку
+    // (выкатка прямо сейчас) — берём её, она свежее по определению.
+    await new Promise((resolve) => window.setTimeout(resolve, 4_000));
+    const second = await fetchServerBundleName();
+    if (!second || second === running) {
       return;
     }
+    const target = second;
     if (document.visibilityState === 'hidden' || !deferWhenVisible) {
-      reloadForBundle(match[1]);
+      reloadForBundle(target);
     } else {
-      scheduleIdleReload(match[1]);
+      scheduleIdleReload(target);
     }
   } catch {
     // Нет сети — просто работаем на том, что есть.

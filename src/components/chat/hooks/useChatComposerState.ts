@@ -1702,8 +1702,27 @@ export function useChatComposerState({
     writeDraftInput(draftScope, input);
   }, [input, draftScope]);
 
+  // Вложения черновика пишутся СКВОЗНО, как и текст выше: карта всегда
+  // отражает поле своей области. Старая пара «спрятать при уходе / забрать
+  // при входе» (take удалял запись при чтении) расходилась с реальностью
+  // при любом нестандартном порядке эффектов — вложения копились в чужих
+  // чатах и всплывали где попало (владелец 30.11.26: «вставляю скрин в новый
+  // чат, переключаюсь — скрины переходят на другой чат»). Теперь прятать при
+  // уходе нечего: актуальное состояние уже записано по месту.
+  useEffect(() => {
+    if (!draftScope || draftOwnerRef.current !== draftScope) {
+      return;
+    }
+    stashAttachmentDraft(draftScope, {
+      files: attachedFiles,
+      uploaded: carriedUploadedRef.current,
+    });
+  }, [attachedFiles, draftScope]);
+
   // Поле ввода пересоздали (например, ошибка перерисовала чат) — вложения
-  // открытого чата не теряются: при уходе прячутся, при появлении возвращаются.
+  // открытого чата не теряются: они целиком в карте черновиков (см. сквозную
+  // запись выше). Cleanup-прятки здесь больше нет специально: прятать нечего,
+  // а лишний stash по устаревшим ref'ам как раз и рассинхронизировал карту.
   useEffect(() => {
     const restored = takeAttachmentDraft(draftOwnerRef.current);
     if (restored.files.length > 0 || restored.uploaded.length > 0) {
@@ -1711,12 +1730,6 @@ export function useChatComposerState({
       attachedFilesRef.current = restored.files;
       carriedUploadedRef.current = restored.uploaded;
     }
-    return () => {
-      stashAttachmentDraft(draftOwnerRef.current, {
-        files: attachedFilesRef.current,
-        uploaded: carriedUploadedRef.current,
-      });
-    };
   }, []);
 
   // Открыли другой чат — в поле его собственный черновик, а не текст прошлого.
@@ -1726,12 +1739,8 @@ export function useChatComposerState({
     if (draftOwnerRef.current === draftScope) {
       return;
     }
-    // Картинки прошлого чата уходят вместе с его текстом и вернутся, когда
-    // человек откроет тот чат снова (Егор 24.09.26) — см. attachmentDrafts.
-    stashAttachmentDraft(draftOwnerRef.current, {
-      files: attachedFilesRef.current,
-      uploaded: carriedUploadedRef.current,
-    });
+    // Картинки прошлого чата уже лежат в его области — их записала сквозная
+    // запись при последнем изменении поля, отдельного «прятания» не нужно.
     draftOwnerRef.current = draftScope;
     adoptLegacyProjectDraft(selectedProjectId, draftScope);
     const saved = readDraftInput(draftScope);
@@ -1739,6 +1748,7 @@ export function useChatComposerState({
     setInput(saved);
     const savedAttachments = takeAttachmentDraft(draftScope);
     setAttachedFiles(savedAttachments.files);
+    attachedFilesRef.current = savedAttachments.files;
     carriedUploadedRef.current = savedAttachments.uploaded;
     setUploadingFiles(new Map());
     setFileErrors(new Map());
