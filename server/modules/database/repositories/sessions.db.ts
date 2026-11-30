@@ -158,10 +158,17 @@ type SessionAccountVisibility = 'current' | 'shared-codex' | 'hide-codex' | 'all
  * Builds the account boundary used by session-list queries.
  *
  * Claude histories remain tied to the selected Claude account. Codex and
- * Devin are single host-level owner accounts, so owner-facing lists may
- * deliberately include their rows created while either Claude slot was
- * selected. Guests use `hide-codex`, which also excludes legacy unscoped Codex
- * rows and every Devin row.
+ * Devin rows are visible by AUTHORSHIP, not by account: the corporate Devin
+ * layer serves every web user, and a row belongs to whoever initiated it
+ * (`initiated_by_user_id`), or to the host when nobody did (CLI runs).
+ * Owner-facing lists (`shared-codex`) therefore include only own and
+ * host-level Codex/Devin rows - before 30.11.26 they included every row,
+ * so the owner's sidebar filled up with employee chats. Guests (`hide-codex`)
+ * see rows they initiated regardless of `account_dir`: the Devin
+ * synchronizer used to stamp the owner's account dir onto web-authored rows
+ * (it is machine-global), which hid a guest's own chats from their sidebar.
+ * Calls without a request context (internal sync/classification) keep the
+ * wide host-level view - they act for the platform, not for a person.
  */
 function accountVisibilitySql(
   visibility: SessionAccountVisibility,
@@ -173,20 +180,28 @@ function accountVisibilitySql(
   if (visibility === 'all') {
     return '';
   }
+  const initiatedBy = Number(getRequestRuntimeContext()?.userId);
+  const hasUser = Number.isFinite(initiatedBy);
+
   if (visibility === 'shared-codex') {
-    return ` AND (${prefix}provider IN ('codex', 'devin') OR ${currentAccount})`;
+    if (!hasUser) {
+      // Внутренний вызов без человека (синхронизация, классификатор) — широкий
+      // хостовый обзор, как прежде: платформа видит всё, человек — нет.
+      return ` AND (${prefix}provider IN ('codex', 'devin') OR ${currentAccount})`;
+    }
+    // Владелец/привилегированный: свои Codex/Devin-чаты + безавторские строки
+    // хоста (CLI). Чужие чаты сотрудников в его ленту больше не попадают.
+    return ` AND ((${prefix}provider IN ('codex', 'devin') AND (${prefix}initiated_by_user_id IS NULL OR ${prefix}initiated_by_user_id = ${initiatedBy})) OR (${prefix}provider NOT IN ('codex', 'devin') AND ${currentAccount}))`;
   }
   if (visibility === 'hide-codex') {
-    // Гость видит свои же чаты Codex/Devin: через корпоративный слой Devin —
-    // помощник по умолчанию для всех, и гостевые чаты идут через него
-    // (initiated_by_user_id проставляется при создании). Прячутся только
-    // чужие строки хостовых входов — то же правило «свой чат» у
-    // assertSessionRowAllowed: initiated_by_user_id = я.
-    const initiatedBy = Number(getRequestRuntimeContext()?.userId);
-    const ownInitiated = Number.isFinite(initiatedBy)
-      ? ` OR ${prefix}initiated_by_user_id = ${initiatedBy}`
+    // Гость видит свои же чаты любого помощника по авторству
+    // (initiated_by_user_id = я) независимо от account_dir — devin-строкам
+    // синхронизатор раньше штамповал каталог владельца и прятал чат от автора.
+    // Остальное — только не-codex/devin своего аккаунта.
+    const ownInitiated = hasUser
+      ? `${prefix}initiated_by_user_id = ${initiatedBy} OR `
       : '';
-    return ` AND (${prefix}provider NOT IN ('codex', 'devin')${ownInitiated}) AND ${currentAccount}`;
+    return ` AND (${ownInitiated}(${prefix}provider NOT IN ('codex', 'devin') AND ${currentAccount}))`;
   }
   return ` AND ${currentAccount}`;
 }
