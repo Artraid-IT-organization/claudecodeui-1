@@ -29,6 +29,7 @@ import {
   SESSION_MESSAGES_PAGE_SIZE,
 } from './sessionMessagePagination';
 import type { SessionMessagesRequestOptions } from './sessionMessagePagination';
+import { detectFeedDupe } from './dupeTelemetry';
 
 // ─── NormalizedMessage (mirrors server/adapters/types.js) ────────────────────
 
@@ -469,6 +470,14 @@ export function useSessionStore() {
   const notify = useCallback((sessionId: string) => {
     if (sessionId === activeSessionIdRef.current) {
       setTick(n => n + 1);
+    }
+    // Диагностический ловец дублей ленты (снимок Егора 30.11.26) — сигнатуры
+    // пары уходят на сервер, см. dupeTelemetry.ts. Сам ловец отчитывается
+    // один раз на пару и не влияет на склейку.
+    const slot = storeRef.current.get(sessionId);
+    if (slot && slot.merged.length > 1) {
+      const provider = slot.merged.find((message) => message.provider)?.provider ?? 'unknown';
+      detectFeedDupe(sessionId, provider, slot.merged);
     }
   }, []);
 
