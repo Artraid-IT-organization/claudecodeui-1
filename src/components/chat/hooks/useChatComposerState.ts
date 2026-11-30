@@ -428,16 +428,27 @@ export function useChatComposerState({
   setIsUserScrolledUp,
   setPendingPermissionRequests,
 }: UseChatComposerStateArgs) {
-  const [input, setInput] = useState(() => {
+  // Черновик читается ОДИН раз при создании поля — и текст, и вложения из
+  // одного снимка. Вложения обязаны входить в начальное состояние, а не
+  // подниматься эффектом: сквозная запись ниже на первом же прогоне пишет
+  // поле в карту, и пустое начальное состояние стирало черновик раньше,
+  // чем эффект восстановления успевал его прочитать.
+  const [initialDraft] = useState(() => {
     if (typeof window === 'undefined') {
-      return '';
+      return { input: '', files: [] as File[], uploaded: [] as unknown[] };
     }
     // Черновик принадлежит чату, а не проекту — см. draftScopeFor в chatStorage.
     const initialScope = draftScopeFor(selectedProject?.projectId, selectedSession?.id || currentSessionId || null);
     adoptLegacyProjectDraft(selectedProject?.projectId, initialScope);
-    return readDraftInput(initialScope);
+    const attachments = takeAttachmentDraft(initialScope);
+    return {
+      input: readDraftInput(initialScope),
+      files: attachments.files,
+      uploaded: attachments.uploaded,
+    };
   });
-  const [attachedFiles, setAttachedFiles] = useState<File[]>([]);
+  const [input, setInput] = useState(initialDraft.input);
+  const [attachedFiles, setAttachedFiles] = useState<File[]>(initialDraft.files);
   // Для подмены черновика при смене чата: эффект подмены не должен зависеть
   // от самих файлов, иначе он срабатывал бы на каждое добавление картинки.
   const attachedFilesRef = useRef(attachedFiles);
@@ -492,7 +503,7 @@ export function useChatComposerState({
   // Уже загруженные вложения сообщения, которое взяли из очереди обратно в
   // поле ввода. File-объектов может не быть (очередь пришла с другого
   // устройства) — тогда при отправке уходят эти описания, и снимок не теряется.
-  const carriedUploadedRef = useRef<unknown[]>([]);
+  const carriedUploadedRef = useRef<unknown[]>(initialDraft.uploaded);
   const queuedDrafts = useMemo<QueuedDraft[]>(
     () => serverQueue.map((item) => ({
       id: item.id,
@@ -1661,35 +1672,13 @@ export function useChatComposerState({
     inputValueRef.current = input;
   }, [input]);
 
-  // «Новый сеанс» — всегда пустое поле.
-  //
-  // У нового чата до первой отправки нет id, и его черновик живёт в области
-  // проекта. Если набрать текст в новом чате и нажать «Новый сеанс» ещё раз,
-  // область не меняется и подмена не срабатывает — текст оставался в поле
-  // «якобы нового» чата. Нажатие — прямое намерение начать с чистого листа,
-  // поэтому черновик нового чата этого проекта стирается, а поле очищается,
-  // если сейчас открыт именно новый чат. Если открыт обычный чат, поле не
-  // трогаем: подмена ниже сама загрузит пустой черновик, когда откроется новый.
-  const lastNewSessionTriggerRef = useRef(newSessionTrigger ?? 0);
-  useEffect(() => {
-    const trigger = newSessionTrigger ?? 0;
-    if (trigger === lastNewSessionTriggerRef.current) {
-      return;
-    }
-    lastNewSessionTriggerRef.current = trigger;
-    const newChatScope = draftScopeFor(selectedProjectId, null);
-    clearDraftInput(newChatScope);
-    clearAttachmentDraft(newChatScope);
-    if (newChatScope) {
-      pendingScopeSessionRef.current.delete(newChatScope);
-    }
-    if (draftOwnerRef.current === newChatScope) {
-      inputValueRef.current = '';
-      setInput('');
-      setAttachedFiles([]);
-      carriedUploadedRef.current = [];
-    }
-  }, [newSessionTrigger, selectedProjectId]);
+  // Черновик нового чата НЕ стирается нажатием «Новый чат» — владелец 30.11.26:
+  // «в chatgpt нажму новый чат, введу черновик, уйду, вернусь — текст останется,
+  // у нас трётся». Раньше здесь стояла обратная правка («новый сеанс — всегда
+  // пустое поле»): триггер кнопки чистил проектную область при КАЖДОМ нажатии,
+  // даже когда человек кнопкой ВОЗВРАЩАЛСЯ в новый чат из другого — черновик
+  // умирал именно в момент возврата. Теперь область проекта живёт по общему
+  // инварианту черновиков: поле показывает черновик своей области всегда.
 
   // Сохранение черновика стоит ВЫШЕ подмены. При переключении чата есть один
   // кадр, где область уже новая, а в `input` ещё текст старого чата: сверка с
@@ -1719,18 +1708,10 @@ export function useChatComposerState({
     });
   }, [attachedFiles, draftScope]);
 
-  // Поле ввода пересоздали (например, ошибка перерисовала чат) — вложения
-  // открытого чата не теряются: они целиком в карте черновиков (см. сквозную
-  // запись выше). Cleanup-прятки здесь больше нет специально: прятать нечего,
-  // а лишний stash по устаревшим ref'ам как раз и рассинхронизировал карту.
-  useEffect(() => {
-    const restored = takeAttachmentDraft(draftOwnerRef.current);
-    if (restored.files.length > 0 || restored.uploaded.length > 0) {
-      setAttachedFiles(restored.files);
-      attachedFilesRef.current = restored.files;
-      carriedUploadedRef.current = restored.uploaded;
-    }
-  }, []);
+  // Восстановления эффектом при монтировании здесь нет специально: начальное
+  // состояние поля уже поднято из черновика в useState-инициализаторе выше.
+  // Эффектное восстановление проигрывало гонку сквозной записи — пустое
+  // начальное поле стирало черновик до чтения.
 
   // Открыли другой чат — в поле его собственный черновик, а не текст прошлого.
   // Егор 13.09.26: «переключаясь на другой чат, панель должна быть без текста,
