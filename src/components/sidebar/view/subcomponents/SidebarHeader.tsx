@@ -82,6 +82,7 @@ export default function SidebarHeader({
   t,
 }: SidebarHeaderProps) {
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const focusSearchListener = useRef<(() => void) | null>(null);
 
   // Ctrl+K — фокус в поиск по разговорам, как обещает плашка в поле.
   // Привязка по физическому коду клавиши (e.code), а не по символу: на русской
@@ -89,21 +90,32 @@ export default function SidebarHeader({
   // (владелец 30.11.26: «ctrl k не работает — включается искать тут от гугл»).
   // Capture-фаза: браузерная «быстрая команда» гасится до того, как событие
   // могут остановить вложенные обработчики.
+  // Поле рендерится в двух экземплярах (десктопный и мобильный блоки — оба в
+  // DOM, один скрыт стилем): ref на один из них не годится — фокус в скрытое
+  // поле молча проваливается. Берём видимое в момент нажатия.
   useEffect(() => {
+    const focusVisibleSearch = () => {
+      const inputs = Array.from(document.querySelectorAll<HTMLInputElement>('.nav-search-input'));
+      const visible = inputs.find((input) => input.getBoundingClientRect().width > 0) ?? inputs[0];
+      if (visible) {
+        visible.focus();
+        visible.select();
+      }
+    };
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.code !== 'KeyK') return;
       if (!(event.ctrlKey || event.metaKey)) return;
       if (event.shiftKey || event.altKey) return;
       event.preventDefault();
       event.stopPropagation();
-      const input = searchInputRef.current;
-      if (input) {
-        input.focus();
-        input.select();
-      }
+      focusVisibleSearch();
     };
     window.addEventListener('keydown', onKeyDown, true);
-    return () => window.removeEventListener('keydown', onKeyDown, true);
+    focusSearchListener.current = focusVisibleSearch;
+    return () => {
+      window.removeEventListener('keydown', onKeyDown, true);
+      focusSearchListener.current = null;
+    };
   }, []);
 
   // Название второго блока и выбранный блок — из общего хранилища панели:
@@ -298,10 +310,7 @@ export default function SidebarHeader({
                   type="button"
                   title={t('tooltips.focusSearch', 'Найти разговор — Ctrl+K или нажмите сюда')}
                   aria-label={t('tooltips.focusSearch', 'Найти разговор — Ctrl+K или нажмите сюда')}
-                  onClick={() => {
-                    searchInputRef.current?.focus();
-                    searchInputRef.current?.select();
-                  }}
+                  onClick={() => focusSearchListener.current?.()}
                   className="absolute right-2.5 top-1/2 hidden -translate-y-1/2 items-center gap-0.5 rounded border border-border/60 bg-muted/40 px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground md:inline-flex"
                 >
                   {MOD_KEY}
