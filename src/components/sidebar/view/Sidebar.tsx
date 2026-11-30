@@ -60,8 +60,6 @@ function Sidebar({
   const { t } = useTranslation(['sidebar', 'common']);
   const { isPWA } = useDeviceSettings({ trackMobile: false });
   const {
-    updateAvailable,
-    restartRequired,
     latestVersion,
     currentVersion,
     releaseInfo,
@@ -323,9 +321,6 @@ function Sidebar({
         <SidebarCollapsed
           onExpand={handleExpandSidebar}
           onShowSettings={onShowSettings}
-          updateAvailable={updateAvailable}
-          restartRequired={restartRequired}
-          onApplyUpdate={() => window.location.reload()}
           t={t}
         />
       ) : (
@@ -410,15 +405,9 @@ function Sidebar({
             isRefreshing={isRefreshing}
             onCreateProject={() => setShowNewProject(true)}
             onCollapseSidebar={handleCollapseSidebar}
-            updateAvailable={updateAvailable}
-            restartRequired={restartRequired}
-            releaseInfo={releaseInfo}
-            latestVersion={latestVersion}
-            currentVersion={currentVersion}
             accountLabel={accountLabel}
             switchAccountUrl={switchAccountUrl}
             accountEmail={accountEmail}
-            onApplyUpdate={() => window.location.reload()}
             onShowSettings={onShowSettings}
             projectListProps={projectListProps}
             t={t}

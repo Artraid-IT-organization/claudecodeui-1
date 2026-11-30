@@ -1,17 +1,15 @@
 import { useState, useEffect } from 'react';
 import { version } from '../../package.json';
 import { ReleaseInfo } from '../shared/types';
-import { UPDATE_PENDING_EVENT, UPDATE_CLEAR_EVENT, hasPendingUpdate } from '../lib/appUpdate';
 
 export type InstallMode = 'git' | 'npm';
 
 export const useVersionCheck = () => {
-  // Плашка «Доступно обновление» в сайдбаре теперь означает не новый релиз
-  // upstream (той проверки больше нет — см. заметку ниже), а новую СБОРКУ на
-  // этом сервере: страница загружена раньше выкатки. Событие ставит
-  // lib/appUpdate — оно срабатывает, только пока страница на виду (скрытую
-  // обновляет перезагрузкой). Нажатие плашки просто перезагружает страницу.
-  const [updateAvailable, setUpdateAvailable] = useState(hasPendingUpdate);
+  // Плашки «Доступно обновление» больше нет вовсе (решение владельца 30.11.26):
+  // свежая сборка доезжает сама — lib/appUpdate перезагружает скрытую страницу
+  // сразу, видимую — в бездействии. Флаг держим ложным, чтобы обвязка типов
+  // не менялась; элементы сайдбара, читавшие его, удалены там же.
+  const updateAvailable = false;
   const latestVersion: string | null = null;
   const releaseInfo: ReleaseInfo | null = null;
   const [installMode, setInstallMode] = useState<InstallMode>('git');
@@ -65,17 +63,6 @@ export const useVersionCheck = () => {
       }
     };
     fetchHealth();
-  }, []);
-
-  useEffect(() => {
-    const onPending = () => setUpdateAvailable(true);
-    const onClear = () => setUpdateAvailable(false);
-    window.addEventListener(UPDATE_PENDING_EVENT, onPending);
-    window.addEventListener(UPDATE_CLEAR_EVENT, onClear);
-    return () => {
-      window.removeEventListener(UPDATE_PENDING_EVENT, onPending);
-      window.removeEventListener(UPDATE_CLEAR_EVENT, onClear);
-    };
   }, []);
 
   // Upstream release-check deliberately removed. It fetched

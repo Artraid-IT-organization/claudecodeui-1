@@ -119,18 +119,22 @@ export default function SidebarAccountSwitcher({
     };
   }, [isOpen]);
 
-  const activeEmail = devinSelected
-    ? (selectedDevin?.accountEmail ?? selectedDevin?.name ?? 'Devin')
+  // Вторая строка — уточнение первой, а не её повтор: у канала без почты
+  // раньше выходило «Devin / Devin» двумя строками (владелец 30.11.26).
+  const rawActiveEmail = devinSelected
+    ? (selectedDevin?.accountEmail ?? selectedDevin?.name ?? '')
     : codexSelected
       ? (codex?.email ?? 'Codex')
       : (available.find((account) => account.slot === activeSlot)?.email ?? accountEmail);
+  const activeTitle = devinSelected ? 'Devin' : codexSelected ? 'Codex' : accountLabel;
+  const activeEmail = rawActiveEmail && rawActiveEmail !== activeTitle ? rawActiveEmail : null;
 
   const badgeInner = (
     <>
       <Users className="h-4 w-4 flex-shrink-0 text-violet-500 dark:text-violet-400" />
       <div className="min-w-0 flex-1 text-left">
         <span className="block truncate text-xs font-medium text-violet-700 dark:text-violet-300">
-          {devinSelected ? 'Devin' : codexSelected ? 'Codex' : accountLabel}
+          {activeTitle}
         </span>
         {activeEmail && (
           <span
@@ -157,7 +161,7 @@ export default function SidebarAccountSwitcher({
   }
 
   if (!canSwitch) {
-    return <div className={shell}>{badgeInner}</div>;
+    return <div className={shell} title="Чья подписка оплачивает ответы агента">{badgeInner}</div>;
   }
 
   const openMenu = () => {
@@ -177,6 +181,7 @@ export default function SidebarAccountSwitcher({
         onClick={openMenu}
         aria-haspopup="menu"
         aria-expanded={isOpen}
+        title="Чья подписка оплачивает ответы агента. Нажмите — выбрать другой аккаунт или канал (Devin, Codex, Claude)."
         className={`${shell} transition-colors hover:bg-violet-100/80 active:scale-[0.99] dark:hover:bg-violet-900/25`}
       >
         {badgeInner}
