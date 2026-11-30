@@ -1,5 +1,4 @@
 import fsSync from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 
 import Database from 'better-sqlite3';
@@ -111,11 +110,6 @@ function resolveCanonicalPath(dir: string): string {
   } catch {
     return path.resolve(dir);
   }
-}
-
-function getMachineAccountDir(): string {
-  const dir = process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude');
-  return resolveCanonicalPath(dir);
 }
 
 /**
@@ -316,9 +310,11 @@ export class DevinSessionSynchronizer implements IProviderSessionSynchronizer {
       ?? undefined;
 
     // sessions.db is shared storage — jsonl_path must stay null so deleting an
-    // app session never removes other sessions' history. account_dir: у уже
-    // известной строки оставляем как есть (COALESCE(?, account_dir) — NULL
-    // не трогает), у новой CLI-строки авторства нет — это каталог владельца.
+    // app session never removes other sessions' history. account_dir НЕ
+    // штампуем никому (30.11.26): хранилище Devin машинно-глобальное, строка
+    // не принадлежит никакому Claude-аккаунту, а видимость строится по
+    // авторству (initiated_by_user_id). Прежний штамп каталога владельца
+    // прятал гостевые чаты из их сайдбара и сваливал их в ленту владельца.
     return sessionsDb.createSession(
       sessionId,
       this.provider,
@@ -328,7 +324,7 @@ export class DevinSessionSynchronizer implements IProviderSessionSynchronizer {
       normalizeProviderTimestamp(row.last_activity_at ?? row.created_at),
       null,
       undefined,
-      { accountDir: existingSession?.account_dir ? null : getMachineAccountDir(), origin: appOwned ? 'terminal' : 'auto' },
+      { accountDir: null, origin: appOwned ? 'terminal' : 'auto' },
     );
   }
 
@@ -494,7 +490,7 @@ export class DevinSessionSynchronizer implements IProviderSessionSynchronizer {
       normalizeProviderTimestamp(candidate.updatedAt),
       null,
       'ai',
-      { accountDir: getMachineAccountDir(), origin: 'terminal' },
+      { accountDir: null, origin: 'terminal' },
     );
     // Ленивый импорт: прямой `import` из sessions-watcher образует цикл
     // (watcher → synchronizer.service → реестр → этот провайдер) и роняет
