@@ -4,7 +4,7 @@ import { useAuth } from '../components/auth/context/AuthContext';
 import { IS_PLATFORM } from '../shared/utils';
 import { expireAuthSession, isAuthTokenExpired } from '../utils/api';
 import { reportConnectionProbe } from '../utils/connectionProbe';
-import { flipDoor, getDoorHost, markDoorWorked } from '../utils/doors';
+import { getDoorHost } from '../utils/doors';
 
 import { ChatOutbox, isChatSend, SLOT_RETRY_MS, SLOT_WAIT_CODE, type OutboxEntry } from './chatOutbox';
 import { decideConnectionAction, isConnectionStableFrame } from './connectionWatchdog';
@@ -124,7 +124,6 @@ const createOutbox = (): ChatOutbox => {
 const useWebSocketProviderState = (): WebSocketContextType => {
   const wsRef = useRef<WebSocket | null>(null);
   const unmountedRef = useRef(false); // Track if component is unmounted
-  const failedAttemptsRef = useRef(0); // подряд не подтвердивших устойчивость соединений (для смены входа)
   const hasConnectedRef = useRef(false); // Track if we've ever connected (to detect reconnects)
   /**
    * Listener registry for the subscribe API. A ref (not state) because the
@@ -294,14 +293,6 @@ const useWebSocketProviderState = (): WebSocketContextType => {
         }
         return false;
       case 'recreate':
-        if (socket && socket.readyState === WebSocket.CONNECTING) {
-          flipDoor('рукопожатие чата зависло');
-          failedAttemptsRef.current = 0; // на новом входе счёт неудач начинается заново
-        } else if (socket && socket.readyState === WebSocket.OPEN) {
-          // Открыт, но проба осталась без ответа: путь замёрз в середине —
-          // новый сокет идём через другой вход.
-          flipDoor('сокет открыт, а сервер молчит');
-        }
         forceReconnect(
           socket && socket.readyState === WebSocket.CONNECTING
             ? 'соединение не устанавливается'
@@ -441,14 +432,12 @@ const useWebSocketProviderState = (): WebSocketContextType => {
           recoveryMs: disconnectedAtRef.current === null ? 0 : now - disconnectedAtRef.current,
         });
         disconnectedAtRef.current = null;
-        failedAttemptsRef.current = 0;
         dropCountRef.current = 0;
       };
       websocket.onopen = () => {
         lastInboundAtRef.current = Date.now();
         reportConnectionProbe({ event: 'open', connectMs: Date.now() - connectStartedAtRef.current });
         probeSentAtRef.current = null;
-        markDoorWorked();
         setIsConnected(true);
         if (hasConnectedRef.current) {
           // This is a reconnect — signal so components can catch up on missed messages
@@ -571,15 +560,6 @@ const useWebSocketProviderState = (): WebSocketContextType => {
         });
         setIsConnected(false);
         wsRef.current = null;
-
-        // Дважды подряд не дожило до подтверждения устойчивости — пробуем другой вход.
-        if (!stableThisAttempt) {
-          failedAttemptsRef.current += 1;
-          if (failedAttemptsRef.current >= 2) {
-            failedAttemptsRef.current = 0;
-            flipDoor('чат дважды не удержал соединение');
-          }
-        }
 
         // Повтор с нарастающей паузой и разбросом: быстро после обрыва,
         // спокойно при лежачем сервере — и без единого темпа у всех вкладок.
