@@ -250,6 +250,77 @@ export function mergeOlderServerPage(
   };
 }
 
+export type OlderPageApplication = {
+  messages: NormalizedMessage[];
+  prependedCount: number;
+  overlapLength: number;
+  /** Сколько строк дописано в хвост с момента выравнивания кэша по хвосту. */
+  tailDrift: number;
+  /** Хвостовой пропуск для следующей ранней порции: кэш + дрейф. */
+  offset: number;
+  rejected: 'history-reordered' | null;
+};
+
+/**
+ * Applies one older-page response to the cached history in a growing transcript.
+ *
+ * Pagination here is tail-relative: the server skips `offset` newest rows.
+ * While the transcript keeps growing (live agent), every fetched window sits
+ * newer than intended by exactly the growth — that is normal operation, not a
+ * history rewrite. The overlap is deduplicated by row identity and folded into
+ * `tailDrift`, so the next request skips the newly appended rows too and the
+ * walk reaches the start of history instead of dying after a few rounds
+ * (Егор, 30.11.26: «пару раз прогрузил, потом перестал»).
+ *
+ * The only fatal condition is a genuine reorder: the newest row that would be
+ * prepended is strictly newer than the cached head — that means the transcript
+ * was rewritten (rewind) or the window no longer adjoins the cache.
+ */
+export function applyOlderServerPage(args: {
+  cachedMessages: NormalizedMessage[];
+  pageMessages: NormalizedMessage[];
+  previousTailDrift: number;
+}): OlderPageApplication {
+  const { cachedMessages, pageMessages, previousTailDrift } = args;
+  const merge = mergeOlderServerPage(cachedMessages, pageMessages);
+  const tailDrift = previousTailDrift + merge.overlapLength;
+
+  let rejected: OlderPageApplication['rejected'] = null;
+  if (merge.prependedCount > 0 && cachedMessages.length > 0) {
+    const boundary = merge.messages[merge.prependedCount - 1];
+    const cachedHead = cachedMessages[0];
+    const boundaryTime = boundary ? Date.parse(boundary.timestamp) : NaN;
+    const cachedTime = cachedHead ? Date.parse(cachedHead.timestamp) : NaN;
+    if (
+      Number.isFinite(boundaryTime)
+      && Number.isFinite(cachedTime)
+      && boundaryTime > cachedTime
+    ) {
+      rejected = 'history-reordered';
+    }
+  }
+
+  if (rejected) {
+    return {
+      messages: cachedMessages,
+      prependedCount: 0,
+      overlapLength: merge.overlapLength,
+      tailDrift: previousTailDrift,
+      offset: cachedMessages.length + previousTailDrift,
+      rejected,
+    };
+  }
+
+  return {
+    messages: merge.messages,
+    prependedCount: merge.prependedCount,
+    overlapLength: merge.overlapLength,
+    tailDrift,
+    offset: merge.messages.length + tailDrift,
+    rejected,
+  };
+}
+
 /** Preserves the cached oldest-page boundary after a successful tail stitch. */
 export function resolveLatestPagePagination(
   previousMessageCount: number,
