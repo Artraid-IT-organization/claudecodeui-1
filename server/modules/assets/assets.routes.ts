@@ -2,6 +2,7 @@ import express from 'express';
 import multer from 'multer';
 
 import {
+  normalizeUploadDisplayName,
   buildStoredAttachmentRecords,
   buildStoredImageRecords,
   convertHeicAttachmentRecords,
@@ -22,7 +23,12 @@ const storage = multer.diskStorage({
   },
   filename: (req, file, cb) => {
     const uniqueSuffix = `${Date.now()}-${Math.round(Math.random() * 1e9)}`;
-    const sanitizedName = file.originalname.replace(/[^a-zA-Z0-9.-]/g, '_');
+    // Сначала восстановить человеческое имя (latin1-каша → utf8, см.
+    // normalizeUploadDisplayName), затем санировать: буквы и цифры любых
+    // алфавитов живут — «Скриншот экрана.png» не превращается в забор
+    // подчёркиваний; пробелы и спецсимволы по-прежнему становятся «_».
+    const decoded = normalizeUploadDisplayName(file.originalname);
+    const sanitizedName = decoded.replace(/[^\p{L}\p{N}.-]/gu, '_');
     cb(null, `${uniqueSuffix}-${sanitizedName}`);
   },
 });

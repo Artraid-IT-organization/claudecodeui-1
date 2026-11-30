@@ -45,6 +45,24 @@ type UploadedImageFile = {
 type UploadedAttachmentFile = UploadedImageFile;
 
 /**
+ * Восстанавливает человеческое имя загруженного файла.
+ *
+ * Браузер шлёт имя в multipart-заголовке в UTF-8, а busboy читает его как
+ * latin1 (defParamCharset по умолчанию) — поэтому «Скриншот.png» приезжал
+ * каской «Ð¡ÐºÑ€Ð¸Ð½ÑˆÐ¾Ñ‚.png» (владелец 30.11.26: «у загружаемых файлов
+ * ломается отображение кодировки в белиберду»). Перекодируем обратно, когда
+ * видна подпись такой каши (Ã/Ð/Ñ перед высоким латинским байтом); если после
+ * перекодировки остался знак замены — имя было другим, трогать нельзя.
+ */
+export function normalizeUploadDisplayName(name: string): string {
+  if (!/[ÃÐÑâ][-¿]/.test(name)) {
+    return name;
+  }
+  const fixed = Buffer.from(name, 'latin1').toString('utf8');
+  return fixed.includes('�') ? name : fixed;
+}
+
+/**
  * Полка склада того, кто сейчас обратился.
  *
  * Все три места ниже — создание папки, запись пути в карточку вложения и
@@ -76,7 +94,7 @@ export async function ensureImageAssetsDir(): Promise<string> {
 export function buildStoredImageRecords(files: UploadedImageFile[]): StoredImageAsset[] {
   const assetsDir = currentUserAssetsDir();
   return files.map((file) => ({
-    name: file.originalname,
+    name: normalizeUploadDisplayName(file.originalname),
     path: toPosixPath(path.join(assetsDir, file.filename)),
     size: file.size,
     mimeType: file.mimetype,
