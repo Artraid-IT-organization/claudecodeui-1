@@ -15,6 +15,7 @@ import SidebarFooter from './SidebarFooter';
 import SidebarHeader from './SidebarHeader';
 import { type SidebarProjectListProps } from './SidebarProjectList';
 import SidebarProjectSessions from './SidebarProjectSessions';
+import SidebarProjectsSection from './SidebarProjectsSection';
 import SidebarPromptsPinned from './SidebarPromptsPinned';
 import SidebarRecentConversations from './SidebarRecentConversations';
 import SidebarUsageLimits from './SidebarUsageLimits';
@@ -225,6 +226,33 @@ export default function SidebarContent({
     () => resolveMainChatProject(projectListProps.projects, serverScope),
     [projectListProps.projects, serverScope],
   );
+  /*
+   * Проекты — раскрывающиеся папки в общей ленте, над недавними (владелец
+   * 30.11.26, образец — панель Artraid AI). Плоская лента без папок была
+   * требованием Егора 14.10.26 — смена владельца продукта отменяет её:
+   * «текущий ui не позволяет тупо работать с проектами».
+   *
+   * В секцию не идут: основная папка обычных чатов (её чаты и есть лента
+   * недавних), служебные «Промпты» (своя закреплённая панель), папки чужого
+   * блока. Чаты показанных папок вычитаются из ленты недавних — один чат
+   * не живёт в двух местах. При поиске секция прячется, а лента не режется:
+   * иначе чаты папок выпадали бы из результатов.
+   */
+  const sidebarProjects = useMemo(() => {
+    return projectListProps.projects.filter((candidate) => {
+      if ((candidate.serverScope ?? 'main') !== serverScope) return false;
+      if (promptsProject && candidate.projectId === promptsProject.projectId) return false;
+      if (isPromptsProject(candidate)) return false;
+      if (newChatProject && candidate.projectId === newChatProject.projectId) return false;
+      return true;
+    });
+  }, [projectListProps.projects, serverScope, promptsProject, newChatProject]);
+
+  const sidebarProjectIds = useMemo(
+    () => new Set(sidebarProjects.map((candidate) => candidate.projectId)),
+    [sidebarProjects],
+  );
+
   const [promptsExpanded, setPromptsExpanded] = useState(readPromptsPinnedExpanded);
   const togglePromptsExpanded = () => {
     setPromptsExpanded((previous) => {
@@ -676,14 +704,28 @@ export default function SidebarContent({
                 />
               </div>
             )}
+            {!searchFilter.trim() && sidebarProjects.length > 0 && (
+              <SidebarProjectsSection
+                projects={sidebarProjects}
+                projectListProps={projectListProps}
+                searchQuery={searchFilter}
+                t={t}
+              />
+            )}
             <SidebarRecentConversations
-              conversations={visibleConversations}
+              conversations={searchFilter.trim()
+                ? visibleConversations
+                : visibleConversations.filter((conversation) =>
+                    !conversation.projectId || !sidebarProjectIds.has(conversation.projectId))}
               internalShown={showInternalChats}
               onToggleInternal={searchFilter.trim() ? undefined : onToggleInternalChats}
               searchQuery={searchFilter}
               searching={isSearching}
               projects={projectListProps.projects}
-              total={searchFilter.trim() ? visibleConversations.length : recentConversationsTotal}
+              total={searchFilter.trim()
+                ? visibleConversations.length
+                : visibleConversations.filter((conversation) =>
+                    !conversation.projectId || !sidebarProjectIds.has(conversation.projectId)).length}
               hasMore={recentConversationsHasMore && !searchFilter.trim()}
               isLoading={isRecentConversationsLoading}
               isLoadingMore={isLoadingMoreRecentConversations}
