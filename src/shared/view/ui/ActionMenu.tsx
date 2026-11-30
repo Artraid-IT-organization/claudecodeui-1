@@ -264,6 +264,7 @@ export default function ActionMenu({
         className={triggerClassName}
         disabled={disabled}
         aria-label={ariaLabel || label}
+        title={ariaLabel || label}
         aria-haspopup="menu"
         aria-expanded={isOpen}
         aria-controls={isOpen ? menuId : undefined}

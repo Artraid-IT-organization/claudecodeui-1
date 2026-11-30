@@ -1,6 +1,6 @@
 import { Archive, Folder, FolderPlus, Plus, RefreshCw, Search, Server, X, PanelLeftClose } from 'lucide-react';
 import type { TFunction } from 'i18next';
-import type { ReactNode } from 'react';
+import { useEffect, useRef, type ReactNode } from 'react';
 
 import { useSecondServerLabel, useServerScope } from '../../hooks/useServerScope';
 import { Button, Input, Tooltip } from '../../../../shared/view/ui';
@@ -81,6 +81,43 @@ export default function SidebarHeader({
   onPulseSessionSelect,
   t,
 }: SidebarHeaderProps) {
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  const focusSearchListener = useRef<(() => void) | null>(null);
+
+  // Ctrl+K — фокус в поиск по разговорам, как обещает плашка в поле.
+  // Привязка по физическому коду клавиши (e.code), а не по символу: на русской
+  // раскладке та же клавиша даёт «л», и привязка по e.key молча не срабатывала
+  // (владелец 30.11.26: «ctrl k не работает — включается искать тут от гугл»).
+  // Capture-фаза: браузерная «быстрая команда» гасится до того, как событие
+  // могут остановить вложенные обработчики.
+  // Поле рендерится в двух экземплярах (десктопный и мобильный блоки — оба в
+  // DOM, один скрыт стилем): ref на один из них не годится — фокус в скрытое
+  // поле молча проваливается. Берём видимое в момент нажатия.
+  useEffect(() => {
+    const focusVisibleSearch = () => {
+      const inputs = Array.from(document.querySelectorAll<HTMLInputElement>('.nav-search-input'));
+      const visible = inputs.find((input) => input.getBoundingClientRect().width > 0) ?? inputs[0];
+      if (visible) {
+        visible.focus();
+        visible.select();
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.code !== 'KeyK') return;
+      if (!(event.ctrlKey || event.metaKey)) return;
+      if (event.shiftKey || event.altKey) return;
+      event.preventDefault();
+      event.stopPropagation();
+      focusVisibleSearch();
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    focusSearchListener.current = focusVisibleSearch;
+    return () => {
+      window.removeEventListener('keydown', onKeyDown, true);
+      focusSearchListener.current = null;
+    };
+  }, []);
+
   // Название второго блока и выбранный блок — из общего хранилища панели:
   // их спрашивают и эта строка, и карточки чатов, и список папок.
   const secondServerLabel = useSecondServerLabel();
@@ -253,6 +290,7 @@ export default function SidebarHeader({
             <div className="relative">
               <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground/50" />
               <Input
+                ref={searchInputRef}
                 type="text"
                 placeholder={searchPlaceholder}
                 value={searchFilter}
@@ -268,14 +306,16 @@ export default function SidebarHeader({
                   <X className="h-3 w-3 text-muted-foreground" />
                 </button>
               ) : (
-                <kbd
-                  aria-hidden
-                  title={t('tooltips.openCommandPalette')}
-                  className="pointer-events-none absolute right-2.5 top-1/2 hidden -translate-y-1/2 items-center gap-0.5 rounded border border-border/60 bg-muted/40 px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground md:inline-flex"
+                <button
+                  type="button"
+                  title={t('tooltips.focusSearch', 'Найти разговор — Ctrl+K или нажмите сюда')}
+                  aria-label={t('tooltips.focusSearch', 'Найти разговор — Ctrl+K или нажмите сюда')}
+                  onClick={() => focusSearchListener.current?.()}
+                  className="absolute right-2.5 top-1/2 hidden -translate-y-1/2 items-center gap-0.5 rounded border border-border/60 bg-muted/40 px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground md:inline-flex"
                 >
                   {MOD_KEY}
                   <span>K</span>
-                </kbd>
+                </button>
               )}
             </div>
           </div>
@@ -361,6 +401,7 @@ export default function SidebarHeader({
             <div className="relative">
               <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground/50" />
               <Input
+                ref={searchInputRef}
                 type="text"
                 placeholder={searchPlaceholder}
                 value={searchFilter}
