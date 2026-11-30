@@ -19,6 +19,7 @@ import {
   readMessageTime,
 } from './sessionMessageReconciliation';
 import {
+  applyOlderServerPage,
   buildSessionMessagesUrl,
   hasReachedCachedTailTimeBoundary,
   mergeLatestServerPage,
@@ -187,6 +188,8 @@ export interface SessionSlot {
   total: number;
   hasMore: boolean;
   offset: number;
+  /** Строк, дописанных в хвост после выравнивания кэша по хвосту (растущий чат). */
+  tailDrift: number;
   tokenUsage: unknown;
   /** Номер разговора есть, файла переписки на диске нет — первый ход оборвался. */
   transcriptMissing: boolean;
@@ -218,6 +221,7 @@ function createEmptySlot(): SessionSlot {
     total: 0,
     hasMore: false,
     offset: 0,
+    tailDrift: 0,
     tokenUsage: null,
     transcriptMissing: false,
     errorKind: null,
@@ -434,6 +438,7 @@ async function refreshLatestSlotFromServer(
   slot.serverMessages = nextServerMessages;
   slot.total = latestPage.total;
   slot.offset = nextServerMessages.length;
+  slot.tailDrift = 0;
   slot.hasMore = nextHasMore;
   slot.fetchedAt = Date.now();
   slot.realtimeMessages = pruneRealtimeSupersededByServer(
@@ -536,6 +541,7 @@ export function useSessionStore() {
         slot.total = data.total;
         slot.hasMore = data.hasMore;
         slot.offset = (requestOptions.offset ?? 0) + data.messages.length;
+        slot.tailDrift = 0;
         slot.transcriptMissing = Boolean(data.transcriptMissing);
         slot.fetchedAt = Date.now();
         slot.status = 'idle';
@@ -579,33 +585,27 @@ export function useSessionStore() {
       if (!slot.hasMore || !canRequest()) return { slot, prependedCount };
 
       try {
-        // A tail-relative offset can shift while JSONL is still growing. One
-        // bounded latest-page reconciliation realigns the cache, after which
-        // the older-page request is retried once with the new raw-row offset.
+        // Ранняя порция применяется с дедупликацией перекрытия: рост
+        // переписки во время запроса — норма живого чата, а не перезапись
+        // (applyOlderServerPage сворачивает перекрытие в tailDrift). Иначе
+        // в растущем чате каждая порция объявлялась «сдвигом» и выбрасывалась,
+        // и подгрузка умирала после нескольких пустых раундов (Егор, 30.11.26).
+        // Перезапись истории (rewind) по-прежнему идёт консервативным путём:
+        // одно выравнивание по хвосту и повтор.
         for (let attempt = 0; attempt < 2 && slot.hasMore; attempt++) {
           if (!canRequest()) break;
 
-          const cachedMessages = slot.serverMessages;
-          const expectedTotal = slot.total;
           const data = await requestSessionHistoryPage(sessionId, {
             limit: opts.limit ?? SESSION_MESSAGES_PAGE_SIZE,
             offset: slot.offset,
           });
-          const olderMerge = mergeOlderServerPage(cachedMessages, data.messages);
-          // Сдвигом считается только РОСТ счёта: переписку дописали, пока
-          // грузили. Уменьшение — это сервер сменил оценку на точное число
-          // (первая страница читает хвост файла и оценивает 335, следующая
-          // дочитывает файл до начала и считает 78); отсчёт от конца при этом
-          // не сдвигается. Раньше любое расхождение отбрасывало порцию, а
-          // перечитанная первая страница снова давала 335 — ранние сообщения
-          // не подгружались ни нажатием, ни прокруткой (Егор, 14.09.26).
-          const shiftedWhileFetching = (
-            data.total > expectedTotal
-            || olderMerge.overlapLength > 0
-            || !olderPagePrecedesCachedHistory(data.messages, cachedMessages)
-          );
+          const application = applyOlderServerPage({
+            cachedMessages: slot.serverMessages,
+            pageMessages: data.messages,
+            previousTailDrift: slot.tailDrift ?? 0,
+          });
 
-          if (shiftedWhileFetching) {
+          if (application.rejected) {
             if (attempt > 0 || !canRequest()) break;
             const latestResult = await refreshLatestSlotFromServer(
               sessionId,
@@ -618,11 +618,12 @@ export function useSessionStore() {
             continue;
           }
 
-          slot.serverMessages = olderMerge.messages;
+          slot.serverMessages = application.messages;
           slot.hasMore = data.hasMore;
           slot.total = data.total;
-          slot.offset = slot.serverMessages.length;
-          prependedCount = olderMerge.prependedCount;
+          slot.tailDrift = application.tailDrift;
+          slot.offset = application.offset;
+          prependedCount = application.prependedCount;
           if (data.tokenUsage !== undefined) {
             slot.tokenUsage = data.tokenUsage;
           }
