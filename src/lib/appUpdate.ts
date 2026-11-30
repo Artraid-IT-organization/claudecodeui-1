@@ -1,57 +1,27 @@
 /**
- * Держит открытую страницу на актуальной сборке, не перезагружая её под
- * человеком.
+ * Держит открытую страницу на актуальной сборке — сам, без кнопок и плашек.
  *
- * Установленное на экран «Домой» приложение может неделями показывать старый
- * код: iOS сохраняет страницу между запусками, а служебный кэш переустанавливается
- * только когда его файл изменился побайтово. Замер с телефона владельца показал
- * ровно это — приложение присылало данные сборки, выкаченной часом раньше, уже
- * после трёх перезапусков.
+ * Модель владельца (30.11.26): правка → деплой → люди работают в новой версии.
+ * Никаких «Обновить сейчас» на экране пользователя нет и быть не должно:
+ * — вкладка скрыта (в фоне, свёрнута) или только что открыта → перезагрузка
+ *   сразу: на этапе загрузки терять нечего, скрытую человек не видит;
+ * — вкладка на виду → перезагрузка после трёх минут бездействия (нет клавиш,
+ *   кликов, прокрутки), и только если ни в одном поле ввода нет недописанного
+ *   текста — черновик пережить перезагрузку не может, поэтому ждём дальше;
+ * — цикл невозможен: сборка, ради которой перезагрузка уже заявлена, повторную
+ *   не вызывает, а новая сборка снимает запрет сама.
  *
- * Проверка идёт по имени файла сборки: оно содержит отпечаток содержимого, то
- * есть меняется ровно тогда, когда меняется код. Перезагрузка не чаще одного
- * раза за открытие страницы — чтобы расхождение никогда не превратилось в цикл.
- *
- * КОГДА перезагружать (10.10.26, жалоба «сайт сам перезагружается»). Раньше
- * новая сборка, найденная на ВИДИМОЙ странице, перезагружала её немедленно.
- * На компьютере вкладка живёт днями, а проверка бежала на каждое возвращение
- * в неё — каждая выкатка выбивала человека из чтения посреди работы. Поэтому:
- * — страница СКРЫТА (вкладка в фоне, свёрнутое окно) → перезагружаем сразу:
- *   человек её всё равно не видит, а вернётся уже к свежей сборке;
- * — страница на виду → не дёргаем: помечаем обновление, и плашка «Доступно
- *   обновление» в панели слева предлагает обновить самому;
- * — свежее открытие страницы → перезагружаем сразу, как раньше: на этапе
- *   загрузки терять нечего, а устаревшей остаться нельзя.
- * Страница, которую долго не сворачивают, не застрянет на старой сборке:
- * плашка видна всё время, а любой уход в фон довезёт обновление сам.
- */
-/**
- * Какую сборку мы уже пытались подхватить перезагрузкой.
- *
- * Раньше здесь стоял простой флаг «уже перезагружался». Он защищал от цикла,
- * но заодно намертво отключал механизм: приложение с экрана «Домой» живёт
- * неделями в одной сессии, поэтому ПЕРВОЕ обновление доезжало, а все
- * последующие — уже нет. Правки выкатывались и не появлялись у владельца,
- * сколько бы их ни было.
- *
- * Теперь запоминается имя конкретной сборки. Повторная попытка ради той же
- * сборки не делается (цикл невозможен), а новая сборка снимает запрет сама.
+ * Проверка идёт по имени файла сборки: оно содержит отпечаток содержимого,
+ * то есть меняется ровно тогда, когда меняется код. До этой модели механизм
+ * был вырожден в ручной режим: перезагрузка не происходила никогда, а плашка
+ * в сайдбаре ждала нажатия — люди неделями работали на старом коде.
  */
 const RELOAD_GUARD_KEY = 'app-update-reload-target';
 
-/**
- * Сборка, ожидающая решения человека на видимой странице. Лежит в
- * sessionStorage, чтобы состояние переживало перемонтирование React-компонентов,
- * и читается хуком useVersionCheck как начальное значение — плашка не пропадает
- * и не «вспыхивает» при перерисовках.
- */
-const PENDING_BUNDLE_KEY = 'app-update-pending-bundle';
-
-/** Событие «на сервере есть сборка новее загруженной» — слушает сайдбар. */
-export const UPDATE_PENDING_EVENT = 'app:update-pending';
-
-/** Событие «ожидание отработало, плашку убрать» — слушает сайдбар. */
-export const UPDATE_CLEAR_EVENT = 'app:update-clear';
+/** Бездействие, после которого видимую страницу можно перезагрузить самой. */
+const IDLE_RELOAD_AFTER_MS = 3 * 60_000;
+/** Как часто проверяем, не настало ли бездействие. */
+const IDLE_CHECK_INTERVAL_MS = 20_000;
 
 function currentBundleName(): string | null {
   const script = document.querySelector<HTMLScriptElement>('script[src*="/assets/index-"]');
@@ -72,54 +42,75 @@ export function claimReloadTarget(storage: ReloadGuardStorage, key: string, targ
   }
 }
 
-export function reloadOrMarkPending(
-  storage: ReloadGuardStorage,
-  key: string,
-  target: string,
-  _reload: () => void,
-  markPending: (target: string) => void,
-): void {
-  claimReloadTarget(storage, key, target);
-  markPending(target);
-}
-
-function reloadForBundle(latest: string): void {
-  reloadOrMarkPending(sessionStorage, RELOAD_GUARD_KEY, latest, () => window.location.reload(), markUpdatePending);
-}
-
-let pendingNotified = false;
-
-function markUpdatePending(bundle: string): void {
-  try {
-    sessionStorage.setItem(PENDING_BUNDLE_KEY, bundle);
-  } catch {
-    // Без хранилища обойдёмся событием — плашка покажется до перемонтирования.
-  }
-  if (pendingNotified) {
-    return;
-  }
-  pendingNotified = true;
-  window.dispatchEvent(new CustomEvent(UPDATE_PENDING_EVENT));
-}
-
-/** Есть ли уже помеченная сборка — начальное состояние плашки в сайдбаре. */
-export function hasPendingUpdate(): boolean {
-  try {
-    const pending = sessionStorage.getItem(PENDING_BUNDLE_KEY);
-    if (!pending) {
-      return false;
-    }
-    if (pending === currentBundleName() || pending === 'service-worker') {
-      // Ожидание отработало: помеченная сборка — это уже загруженная (страница
-      // перезагрузилась на неё из фона или по нажатию плашки), а метка воркера
-      // сгорает при первой же новой загрузке.
-      sessionStorage.removeItem(PENDING_BUNDLE_KEY);
-      return false;
-    }
-    return true;
-  } catch {
+/**
+ * Перезагрузка ради конкретной сборки — один раз на сборку. Если хранилище
+ * недоступно (приватный режим) или заявка на эту сборку уже стоит, ничего не
+ * происходит: повторная перезагрузка той же сборки — это цикл.
+ * Возвращает true, если перезагрузка пошла.
+ */
+function reloadForBundle(latest: string): boolean {
+  if (!claimReloadTarget(sessionStorage, RELOAD_GUARD_KEY, latest)) {
     return false;
   }
+  window.location.reload();
+  return true;
+}
+
+let lastActivityAt = Date.now();
+let idleWatchStarted = false;
+let idleTimer: number | null = null;
+
+function noteActivity(): void {
+  lastActivityAt = Date.now();
+}
+
+function startIdleWatch(): void {
+  if (idleWatchStarted) {
+    return;
+  }
+  idleWatchStarted = true;
+  for (const type of ['keydown', 'pointerdown', 'touchstart', 'wheel', 'mousemove'] as const) {
+    window.addEventListener(type, noteActivity, { passive: true });
+  }
+}
+
+/** Недописанный текст в любом многострочном поле — перезагрузку откладываем. */
+function hasUnsentDraft(): boolean {
+  for (const area of Array.from(document.querySelectorAll('textarea'))) {
+    if (area.value.trim().length > 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Видимая страница с новой сборкой на сервере: ждём, пока человек отойдёт
+ * (нет ввода дольше IDLE_RELOAD_AFTER_MS) и в полях не останется черновика,
+ * затем перезагружаем сами. Если человек так и не отошёл — уход вкладки в фон
+ * довезёт обновление по скрытому пути, а вечно активная работа важнее свежести.
+ */
+function scheduleIdleReload(latest: string): void {
+  startIdleWatch();
+  if (idleTimer !== null) {
+    return;
+  }
+  idleTimer = window.setInterval(() => {
+    if (document.visibilityState === 'hidden') {
+      return;
+    }
+    if (Date.now() - lastActivityAt < IDLE_RELOAD_AFTER_MS) {
+      return;
+    }
+    if (hasUnsentDraft()) {
+      return;
+    }
+    if (idleTimer !== null) {
+      window.clearInterval(idleTimer);
+      idleTimer = null;
+    }
+    reloadForBundle(latest);
+  }, IDLE_CHECK_INTERVAL_MS);
 }
 
 export async function ensureLatestBuild(deferWhenVisible = false): Promise<void> {
@@ -136,27 +127,12 @@ export async function ensureLatestBuild(deferWhenVisible = false): Promise<void>
     const html = await response.text();
     const match = html.match(/\/assets\/(index-[A-Za-z0-9_-]+\.js)/);
     if (!match || match[1] === running) {
-      // Загруженная сборка совпала с серверной — ожидание отработало (страница
-      // перезагрузилась из фона или по нажатию плашки): флаг снимаем и просим
-      // плашку спрятаться, иначе она висела бы на свежей версии до следующей
-      // загрузки. Флаг мог быть и о сборке, которую уже сменила более новая.
-      let hadPending = false;
-      try {
-        hadPending = sessionStorage.getItem(PENDING_BUNDLE_KEY) !== null;
-        sessionStorage.removeItem(PENDING_BUNDLE_KEY);
-      } catch {
-        // Без хранилища снимать нечего.
-      }
-      if (hadPending) {
-        pendingNotified = false;
-        window.dispatchEvent(new CustomEvent(UPDATE_CLEAR_EVENT));
-      }
       return;
     }
     if (document.visibilityState === 'hidden' || !deferWhenVisible) {
       reloadForBundle(match[1]);
     } else {
-      markUpdatePending(match[1]);
+      scheduleIdleReload(match[1]);
     }
   } catch {
     // Нет сети — просто работаем на том, что есть.
@@ -171,6 +147,8 @@ export function watchServiceWorkerUpdates(): void {
     if (event.data?.type !== 'sw:updated' && event.data?.type !== 'sw:stale-page') {
       return;
     }
-    markUpdatePending('service-worker');
+    // Воркер увидел свежие файлы — сверяемся с сервером и идём по общей
+    // модели: скрытая страница перезагрузится сразу, видимая — в бездействии.
+    void ensureLatestBuild(true);
   });
 }

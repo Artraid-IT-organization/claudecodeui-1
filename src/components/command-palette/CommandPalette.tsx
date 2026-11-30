@@ -80,7 +80,10 @@ export default function CommandPalette({
 
   React.useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      const isCmdK = (e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'k';
+      // Ctrl+Shift+K: простой Ctrl+K с 30.11.26 фокусирует поиск в сайдбаре
+      // (там плашка-подсказка). Привязка по e.code — привязка по e.key на
+      // русской раскладке молча не срабатывает (та же клавиша даёт «л»).
+      const isCmdK = (e.metaKey || e.ctrlKey) && e.shiftKey && !e.altKey && e.code === 'KeyK';
       if (!isCmdK) return;
       e.preventDefault();
       setOpen((prev) => !prev);
