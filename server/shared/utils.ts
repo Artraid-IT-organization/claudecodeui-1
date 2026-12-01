@@ -91,7 +91,33 @@ export function isCodexAllowedForWebUser(userId: number | string | null | undefi
   if (!OPEN_REGISTRATION) {
     return true;
   }
+  // Codex — корпоративная подписка компании, общая для команды как каналы
+  // Devin: любой вошедший пользователь площадки может работать через неё.
   const numericUserId = userId === null || userId === undefined ? Number.NaN : Number(userId);
+  return Number.isFinite(numericUserId);
+}
+
+
+/**
+ * Whether this web user sees host-level (unauthored) Codex/Devin sessions.
+ *
+ * Access and visibility are different boundaries: corporate Codex is usable
+ * by every signed-in user, but the shared host pool (CLI-era rows with
+ * `initiated_by_user_id IS NULL`) belongs to the platform owner. Before
+ * 01.12.26 visibility was derived from the Codex access gate, so widening
+ * corporate access leaked the owner's legacy chats into every guest sidebar.
+ * Single-tenant instances keep the old wide view for everyone.
+ */
+export function canSeeSharedHostSessions(userId: number | string | null | undefined): boolean {
+  if (!OPEN_REGISTRATION) {
+    return true;
+  }
+  // undefined — вызов без контекста запроса (синхронизация, классификатор):
+  // платформа действует для себя и держит широкий хостовый обзор, как прежде.
+  if (userId === undefined) {
+    return true;
+  }
+  const numericUserId = userId === null ? Number.NaN : Number(userId);
   return Number.isFinite(numericUserId) && isPlatformOwnerWebUser(numericUserId);
 }
 

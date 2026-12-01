@@ -17,6 +17,7 @@ import { getActiveAccountDir } from '@/shared/session-scope.js';
 import { ensureJpegForHeic } from '@/shared/image-attachments.js';
 import {
   AppError,
+  canSeeSharedHostSessions,
   isCodexAllowedForWebUser,
   isPlatformOwnerWebUser,
   normalizeServerScope,
@@ -288,7 +289,7 @@ export const sessionsService = {
       // внутри hide-codex (sessions.db.ts), пустоту отдавать нельзя.
       return { conversations: [], total: 0, hasMore: false };
     }
-    const accountVisibility = canUseCodex ? 'shared-codex' : 'hide-codex';
+    const accountVisibility = canSeeSharedHostSessions(requestContext?.userId) ? 'shared-codex' : 'hide-codex';
     const page = sessionsDb.getRecentSessionsPage(
       limit,
       offset,
@@ -705,10 +706,8 @@ export const sessionsService = {
    */
   listArchivedSessions(): ArchivedSessionListItem[] {
     const requestContext = getRequestRuntimeContext();
-    const canUseCodex = requestContext === undefined
-      || isCodexAllowedForWebUser(requestContext.userId);
     const archivedSessions = sessionsDb.getArchivedSessions(
-      canUseCodex ? 'shared-codex' : 'hide-codex',
+      canSeeSharedHostSessions(requestContext?.userId) ? 'shared-codex' : 'hide-codex',
     );
     const projectCache = new Map<string, ReturnType<typeof projectsDb.getProjectPath>>();
 

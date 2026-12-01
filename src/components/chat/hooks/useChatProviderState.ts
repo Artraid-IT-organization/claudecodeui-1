@@ -21,6 +21,25 @@ import {
 import { reportProviderProbe } from '../../../hooks/providerProbe';
 import { readSelectedProviderRaw, writeSelectedProvider } from '../../../utils/selectedProvider';
 
+/**
+ * Разовая миграция залипшего фоллбэка codex (01.12.26): до обновления бинаря
+ * каталог состоял из одних 5.6, и хардкод-дефолт 'gpt-5.6-sol' осел в
+ * localStorage как якобы осознанный выбор — после появления 6.x он побеждал
+ * честный каталожный DEFAULT. Стираем ровно это значение один раз; кто
+ * осознанно выберет 5.6 после миграции — тот выбор сохранится.
+ */
+const CODEX_MODEL_MIGRATION_FLAG = 'codex-model-migrated-v1';
+try {
+  if (!localStorage.getItem(CODEX_MODEL_MIGRATION_FLAG)) {
+    if (localStorage.getItem('codex-model') === 'gpt-5.6-sol') {
+      localStorage.removeItem('codex-model');
+    }
+    localStorage.setItem(CODEX_MODEL_MIGRATION_FLAG, '1');
+  }
+} catch {
+  /* нет localStorage (SSR/тесты) — миграция не нужна */
+}
+
 const FALLBACK_DEFAULT_MODEL: Record<LLMProvider, string> = {
   claude: 'default',
   cursor: 'gpt-5.3-codex',
@@ -333,9 +352,12 @@ export function useChatProviderState({ selectedSession, selectedProject: _select
     if (stored && def.OPTIONS.some((o) => o.value === stored)) {
       return stored;
     }
-    if (current && def.OPTIONS.some((o) => o.value === current)) {
-      return current;
-    }
+    // Без сохранённого выбора честный дефолт — каталожный DEFAULT, а не
+    // состояние компонента: оно инициализируется хардкод-фоллбэком, который
+    // совпадает с устаревшей моделью каталога и «залипал» на ней (01.12.26 —
+    // у codex вместо дефолтной gpt-6.2 показывалась gpt-5.6). Осознанный выбор
+    // пользователя всегда уже в localStorage — сеттер пишет его немедленно.
+    void current;
     return def.DEFAULT;
   };
 
