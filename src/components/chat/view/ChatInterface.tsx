@@ -206,8 +206,16 @@ function ChatInterface({
   // the session gateway before the first send. Record it locally and put it
   // in the URL — this id never changes again, so there is no later handoff.
   const handleSessionEstablished = useCallback<NonNullable<ChatInterfaceProps['onSessionEstablished']>>((sessionId, context) => {
-    setCurrentSessionId(sessionId);
+    // activate === false: к концу фонового создания человек уже ушёл с экрана
+    // нового чата в другой — экран не трогаем вообще. Чат регистрируется
+    // (родительский onSessionEstablished) и сообщение доезжает в него по id,
+    // а currentSessionId этого экрана остаётся про выбранный человеком чат —
+    // иначе следующая отправка уходила не в тот разговор (владелец 01.12.26).
     onSessionEstablished?.(sessionId, context);
+    if (context?.activate === false) {
+      return;
+    }
+    setCurrentSessionId(sessionId);
     onNavigateToSession?.(sessionId);
   }, [setCurrentSessionId, onSessionEstablished, onNavigateToSession]);
 

@@ -483,6 +483,43 @@ export function useChatComposerState({
   const draftScope = draftScopeFor(selectedProjectId, sessionKey);
   const draftScopeRef = useRef(draftScope);
   draftScopeRef.current = draftScope;
+  const pendingScopeSessionRef = useRef(new Map<string, string>());
+  // Жив ли ещё экземпляр композитора. Сторож доставки «нового чата» — долгий
+  // (до 10 минут повторов) и переживает уход человека в другой чат; по концу
+  // создания сессии решение «переводить ли экран» принимается по этому флагу
+  // вместе со сверкой области черновика — иначе интерфейс выдёргивал человека
+  // из выбранного им чата в свежесозданный (владелец 01.12.26).
+  const composerAliveRef = useRef(true);
+  useEffect(() => {
+    composerAliveRef.current = true;
+    return () => {
+      composerAliveRef.current = false;
+    };
+  }, []);
+
+  /*
+    Мосток `pendingScopeSessionRef` живёт, только пока человек стоит на том
+    самом экране нового чата: он нужен на считанные секунды между созданием
+    сессии в фоне и подстановкой её id в пропсы.
+
+    До этой правки запись не снималась НИКОГДА (комментарий утверждал обратное),
+    а область `project:<id>` общая у всех новых чатов папки — поэтому каждый
+    следующий «Новый чат» в той же папке находил в мостке ПРЕЖНЮЮ сессию и
+    отправка уходила в старый разговор, не создавая чата вовсе (владелец
+    01.12.26: «написал в новом чате, переключаюсь в старый — у меня в нём
+    сообщение»). Уход с экрана области обесценивает её мосток: возврат через
+    «Новый чат» — это новый чат, а не продолжение прежнего. Установленная
+    сессия при этом не теряется: на неё отправка попадает по sessionKey раньше
+    мостка, а мосток её области снимается самим переходом project:<id> → <id>.
+  */
+  const prevDraftScopeRef = useRef(draftScope);
+  useEffect(() => {
+    const previous = prevDraftScopeRef.current;
+    prevDraftScopeRef.current = draftScope;
+    if (previous && previous !== draftScope) {
+      pendingScopeSessionRef.current.delete(previous);
+    }
+  }, [draftScope]);
   const draftOwnerRef = useRef<string | null>(draftScope);
 
   // Очередь целиком, по порядку отправки. Первый элемент уйдёт следующим.
@@ -1043,7 +1080,6 @@ export function useChatComposerState({
    * созданную сессию, а не породить вторую. На новый «Новый сеанс» маркер
    * сбрасывается — свежий чат той же папки обязан получить свою сессию.
    */
-  const pendingScopeSessionRef = useRef(new Map<string, string>());
 
   const failPendingSends = useCallback(
     (scope: string) => {
@@ -1118,13 +1154,25 @@ export function useChatComposerState({
           // Проставляем id только записям без него: соседняя партия того же
           // «нового чата» могла получить свою сессию раньше.
           stampPendingSession(scope, sessionId);
-          pendingScopeSessionRef.current.set(scope, sessionId);
           bindPendingMessages?.(sessionId);
           const first = sessionless[0];
+          // Человек всё ещё на том экране нового чата, откуда отправил?
+          // Область черновика сверяется с областью отправки: ушёл в другой
+          // чат — область сменилась (или композитор умер вовсе), и переводить
+          // экран в созданный чат нельзя. Доставка в сам чат продолжается в
+          // любом случае — она адресная, по id сессии.
+          const stillOnOriginScreen = composerAliveRef.current && draftScopeRef.current === scope;
+          // Мосток ставится, только когда человек на месте: иначе запись
+          // отравляет СЛЕДУЮЩИЙ новый чат той же папки — экран-то он покинул,
+          // и снять её переходу области уже нечему (владелец 01.12.26).
+          if (stillOnOriginScreen) {
+            pendingScopeSessionRef.current.set(scope, sessionId);
+          }
           onSessionEstablished?.(sessionId, {
             provider: first.provider,
             project: selectedProject as Project,
             summary: created.sessionName ?? first.summary ?? undefined,
+            activate: stillOnOriginScreen,
           });
         }
       } finally {

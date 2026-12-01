@@ -161,3 +161,4 @@ electron/*.tar.gz
 dist-server.*
 dist.prev/
 .assets-archive/
+.gstack/
