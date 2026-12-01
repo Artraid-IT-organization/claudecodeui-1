@@ -70,7 +70,6 @@ export default function SidebarAccountSwitcher({
   const { connections: devinConnections, reload: reloadDevinConnections } = useDevinConnections();
   const selectedDevinId = useSelectedDevinConnectionId();
   const devinSelected = selectedProvider === 'devin' && devinConnections.length > 0;
-  const nonClaudeSelected = codexSelected || devinSelected;
   const selectedDevin = devinConnections.find((connection) => connection.id === selectedDevinId) ?? null;
   const canSwitch = available.length + (codexReady ? 1 : 0) + devinConnections.length > 1;
   // Один и тот же ящик бывает у двух каналов (личный и серверный путь к одной
@@ -181,7 +180,7 @@ export default function SidebarAccountSwitcher({
         onClick={openMenu}
         aria-haspopup="menu"
         aria-expanded={isOpen}
-        title="Чья подписка оплачивает ответы агента. Нажмите — выбрать другой аккаунт или канал (Devin, Codex, Claude)."
+        title="Чья подписка оплачивает ответы агента. Нажмите — выбрать другой аккаунт или канал (Devin, Codex)."
         className={`${shell} transition-colors hover:bg-violet-100/80 active:scale-[0.99] dark:hover:bg-violet-900/25`}
       >
         {badgeInner}
@@ -199,38 +198,6 @@ export default function SidebarAccountSwitcher({
                 <div className="border-b border-border/60 px-3 py-2 text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
                   Ваши аккаунты
                 </div>
-                {available.map((account) => {
-                  const isActive = account.slot === activeSlot && !codexSelected && !devinSelected;
-                  const isBusy = pendingSlot === account.slot;
-                  return (
-                    <button
-                      key={account.slot}
-                      type="button"
-                      role="menuitem"
-                      disabled={isActive || pendingSlot !== null}
-                      onClick={() => {
-                        if (nonClaudeSelected) switchChatProvider('claude');
-                        if (account.slot === activeSlot) {
-                          // Слот уже этот — вернуться с Codex на Claude.
-                          setIsOpen(false);
-                          return;
-                        }
-                        void activateSlot(account.slot);
-                      }}
-                      className="flex w-full items-center gap-2 px-3 py-2.5 text-left text-sm transition-colors hover:bg-accent/60 disabled:cursor-default"
-                    >
-                      <span className="flex h-4 w-4 flex-shrink-0 items-center justify-center">
-                        {isActive && <Check className="h-4 w-4 text-green-600 dark:text-green-400" />}
-                      </span>
-                      <span className="min-w-0 flex-1 truncate">
-                        {account.email ?? `Account ${account.slot}`}
-                      </span>
-                      {isBusy
-                        ? <span className="text-xs text-muted-foreground">…</span>
-                        : <span className="flex-shrink-0 text-[10px] text-muted-foreground">Claude</span>}
-                    </button>
-                  );
-                })}
                 {devinConnections.map((connection) => {
                   const isActive = devinSelected && connection.id === selectedDevinId;
                   return (
