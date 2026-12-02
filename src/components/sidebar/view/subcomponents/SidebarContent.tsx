@@ -704,7 +704,7 @@ export default function SidebarContent({
                 />
               </div>
             )}
-            {!searchFilter.trim() && sidebarProjects.length > 0 && (
+            {sidebarProjects.length > 0 && (
               <SidebarProjectsSection
                 projects={sidebarProjects}
                 projectListProps={projectListProps}

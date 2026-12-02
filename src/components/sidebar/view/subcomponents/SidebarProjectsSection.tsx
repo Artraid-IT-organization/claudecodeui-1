@@ -1,11 +1,12 @@
 import { useMemo, useState } from 'react';
-import { ChevronRight, Folder } from 'lucide-react';
+import { ChevronDown, ChevronRight, Folder } from 'lucide-react';
 import type { TFunction } from 'i18next';
 
 import { cn } from '../../../../lib/utils';
 import type { Project } from '../../../../types/app';
 import type { SidebarProjectListProps } from './SidebarProjectList';
 import SidebarProjectSessions from './SidebarProjectSessions';
+import { sessionTitleMatches } from '../../utils/utils';
 
 /**
  * Проекты в общей ленте сайдбара — раскрывающиеся папки с чатами внутри
@@ -165,6 +166,16 @@ function lastActivityOf(project: Project): string {
   return latest;
 }
 
+const PROJECTS_COLLAPSED_KEY = 'sidebar-projects-collapsed';
+
+const readProjectsCollapsed = (): boolean => {
+  try {
+    return localStorage.getItem(PROJECTS_COLLAPSED_KEY) === '1';
+  } catch {
+    return false;
+  }
+};
+
 export default function SidebarProjectsSection({
   projects,
   projectListProps,
@@ -172,33 +183,67 @@ export default function SidebarProjectsSection({
   t,
 }: SidebarProjectsSectionProps) {
   const [showAll, setShowAll] = useState(false);
+  // Секция сворачивается кнопкой в заголовке — иначе при длинном списке
+  // до ленты чатов надо было листать через все папки (владелец 02.12.26).
+  const [collapsed, setCollapsed] = useState(readProjectsCollapsed);
+  const toggleCollapsed = () => {
+    setCollapsed((previous) => {
+      try {
+        localStorage.setItem(PROJECTS_COLLAPSED_KEY, previous ? '0' : '1');
+      } catch {
+        // приватный режим — сворачивание просто не запомнится
+      }
+      return !previous;
+    });
+  };
+  const query = searchQuery.trim();
   const orderedProjects = useMemo(() => {
     const real = projects.filter((project) => !isTechnicalProjectPath(project.fullPath));
     // Живые сверху: по последней активности чатов внутри, при равенстве —
     // исходный порядок сервера.
-    return real
+    const ordered = real
       .map((project, index) => ({ project, index, activity: lastActivityOf(project) }))
       .sort((a, b) => (b.activity.localeCompare(a.activity)) || (a.index - b.index))
       .map((entry) => entry.project);
-  }, [projects]);
+    // Поиск раньше прятал секцию целиком — проект по имени не находился
+    // вообще (Винс 02.12.26: создал «КОМ NEW», а поиск его не видит).
+    // Теперь строка поиска фильтрует и папки по имени — тем же матчером
+    // с транслитом, что и чаты.
+    if (!query) return ordered;
+    return ordered.filter((project) =>
+      sessionTitleMatches(String(project.displayName ?? ''), query)
+      || sessionTitleMatches(String(project.customName ?? ''), query)
+      || sessionTitleMatches(String(project.name ?? ''), query));
+  }, [projects, query]);
 
   if (orderedProjects.length === 0) {
     return null;
   }
 
-  const visibleProjects = showAll ? orderedProjects : orderedProjects.slice(0, INITIAL_PROJECTS_SHOWN);
+  // При поиске показываем все совпадения — прятать их за «ещё» нельзя.
+  const visibleProjects = collapsed
+    ? []
+    : (showAll || query ? orderedProjects : orderedProjects.slice(0, INITIAL_PROJECTS_SHOWN));
   const hiddenCount = orderedProjects.length - visibleProjects.length;
 
   return (
     <div className="px-1 pb-1">
-      <div className="flex items-center justify-between px-2 pb-1 pt-1">
-        <span className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground/80">
+      <button
+        type="button"
+        onClick={toggleCollapsed}
+        className="flex w-full items-center justify-between rounded-md px-2 pb-1 pt-1 text-left transition-colors hover:bg-accent/50"
+        aria-expanded={!collapsed}
+      >
+        <span className="flex items-center gap-1 text-[11px] font-medium uppercase tracking-wide text-muted-foreground/80">
+          {collapsed
+            ? <ChevronRight className="h-3 w-3" />
+            : <ChevronDown className="h-3 w-3" />}
           {t('projects.sectionTitle', { defaultValue: 'Проекты' })}
         </span>
         <span className="text-[10px] tabular-nums text-muted-foreground/60">
           {orderedProjects.length}
         </span>
-      </div>
+      </button>
       {visibleProjects.map((project) => (
         <ProjectFolderRow
           key={project.projectId}
@@ -208,7 +253,7 @@ export default function SidebarProjectsSection({
           t={t}
         />
       ))}
-      {hiddenCount > 0 && (
+      {!collapsed && hiddenCount > 0 && (
         <button
           type="button"
           onClick={() => setShowAll(true)}
@@ -217,7 +262,7 @@ export default function SidebarProjectsSection({
           {t('projects.showMore', { defaultValue: 'Ещё' })} · {hiddenCount}
         </button>
       )}
-      {showAll && orderedProjects.length > INITIAL_PROJECTS_SHOWN && (
+      {!collapsed && !query && showAll && orderedProjects.length > INITIAL_PROJECTS_SHOWN && (
         <button
           type="button"
           onClick={() => setShowAll(false)}
