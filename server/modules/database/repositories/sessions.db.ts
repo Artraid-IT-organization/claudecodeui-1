@@ -447,6 +447,32 @@ export const sessionsDb = {
   },
 
   /**
+   * Write-ahead первого сообщения нового чата (02.12.26): текст ложится в
+   * строку сессии в момент создания — до первого хода чат уже нельзя
+   * потерять бесследно вместе с содержимым. Очищается приёмом первого
+   * сообщения через сокет.
+   */
+  setPendingFirstMessage(sessionId: string, text: string): void {
+    getConnection()
+      .prepare('UPDATE sessions SET pending_first_message = ? WHERE session_id = ?')
+      .run(text, sessionId);
+  },
+
+  clearPendingFirstMessage(sessionId: string): void {
+    getConnection()
+      .prepare('UPDATE sessions SET pending_first_message = NULL WHERE session_id = ? AND pending_first_message IS NOT NULL')
+      .run(sessionId);
+  },
+
+  getPendingFirstMessage(sessionId: string): string | null {
+    const row = getConnection()
+      .prepare('SELECT pending_first_message FROM sessions WHERE session_id = ?')
+      .get(sessionId) as { pending_first_message: string | null } | undefined;
+    const text = row?.pending_first_message;
+    return typeof text === 'string' && text.trim() ? text : null;
+  },
+
+  /**
    * Последняя использованная в проекте пара «помощник+модель» — чем думал
    * самый свежий по активности чат папки (Егор 26.10.26: закреплённая папка
    * запоминает последнюю выбранную модель, новый чат наследует её). Чаты без

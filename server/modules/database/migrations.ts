@@ -742,8 +742,26 @@ const ensureProjectsForSessionPaths = (db: Database): void => {
   `);
 };
 
+
+/**
+ * Добавляет `pending_first_message` — текст первого сообщения нового чата,
+ * записанный на сервере в момент создания строки (write-ahead 02.12.26:
+ * чат Винса умер в браузере до первой отправки, и на сервере не осталось
+ * ничего). Колонка очищается, когда первое сообщение реально доезжает
+ * через сокет; до тех пор клиент при открытии пустого чата может
+ * восстановить отправку с серверной копии.
+ */
+const addPendingFirstMessageColumn = (db: Database): void => {
+  if (!tableExists(db, 'sessions')) {
+    return;
+  }
+  const columnNames = getTableInfo(db, 'sessions').map((column) => column.name);
+  addColumnToTableIfNotExists(db, 'sessions', columnNames, 'pending_first_message', 'TEXT');
+};
+
 export const runMigrations = (db: Database) => {
   try {
+    addPendingFirstMessageColumn(db);
     const usersTableInfo = db.prepare('PRAGMA table_info(users)').all() as { name: string }[];
     const userColumnNames = usersTableInfo.map((column) => column.name);
 

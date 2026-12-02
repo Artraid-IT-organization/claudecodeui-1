@@ -35,6 +35,16 @@ import { readSelectedProviderRaw } from '../../../utils/selectedProvider';
  */
 const RECONNECT_GRACE_MS = 8000;
 
+/**
+ * Спасение недоставленного первого сообщения (write-ahead 02.12.26): если
+ * чат создался, но первая отправка умерла в браузере до сокета, на сервере
+ * лежит страховочная копия текста. При открытии чата спрашиваем её разово;
+ * есть текст — отправляем обычным chat.send, сервер копию при этом снимает.
+ * Повторной отправки не бывает: колонка очищается приёмом любого сообщения
+ * чата, а пустая копия не возвращается вовсе.
+ */
+const pendingFirstRescuedSessionIds = new Set<string>();
+
 function ChatInterface({
   isActive,
   selectedProject,
@@ -70,6 +80,40 @@ function ChatInterface({
   useEffect(() => registerVoiceDispatcher((sessionId, text) => {
     sendMessage({ type: 'chat.send', sessionId, content: text, options: {} });
   }), [sendMessage]);
+
+  // Разовое спасение недоставленного первого сообщения при открытии чата.
+  const rescueSessionId = selectedSession?.id ?? null;
+  useEffect(() => {
+    if (!rescueSessionId || !isConnected || pendingFirstRescuedSessionIds.has(rescueSessionId)) {
+      return;
+    }
+    pendingFirstRescuedSessionIds.add(rescueSessionId);
+    let cancelled = false;
+    void (async () => {
+      try {
+        const response = await authenticatedFetch(
+          `/api/providers/sessions/${encodeURIComponent(rescueSessionId)}/pending-first-message`,
+        );
+        if (!response.ok) return;
+        const body = await response.json();
+        const text = typeof body?.data?.pendingFirstMessage === 'string'
+          ? body.data.pendingFirstMessage.trim()
+          : '';
+        if (!text || cancelled) return;
+        sendMessage({
+          type: 'chat.send',
+          sessionId: rescueSessionId,
+          content: text,
+          options: {},
+        });
+      } catch {
+        // Сеть/таймаут — копия лежит на сервере, спасение повторится при
+        // следующем открытии чата (реестр срабатываний локальный, на вкладку).
+        pendingFirstRescuedSessionIds.delete(rescueSessionId);
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [rescueSessionId, isConnected, sendMessage]);
   // Keyed by session id, NOT one buffer for the whole component. A client can
   // receive live deltas for more than one session at a time — watching a run
   // started elsewhere (another device, the CLI) while typing in your own is

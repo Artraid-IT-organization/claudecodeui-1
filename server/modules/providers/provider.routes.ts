@@ -930,6 +930,21 @@ router.post(
   }),
 );
 
+/**
+ * Страховочная копия первого сообщения (write-ahead): клиент открывает
+ * чат, видит его пустым и забирает недоставленный текст для повторной
+ * отправки. Отдаётся только владельцу строки — обычный gate сессии.
+ */
+router.get(
+  '/sessions/:sessionId/pending-first-message',
+  asyncHandler(async (req: Request, res: Response) => {
+    const sessionId = String(req.params.sessionId ?? '');
+    res.json(createApiSuccessResponse({
+      pendingFirstMessage: sessionsService.getPendingFirstMessage(sessionId),
+    }));
+  }),
+);
+
 router.get(
   '/sessions/running',
   asyncHandler(async (_req: Request, res: Response) => {

@@ -308,9 +308,9 @@ function normalizeProviderTimestampMs(value: number): number {
  * все беседы этой папки скрытыми, чтобы мусорные вызовы не всплывали в списке
  * чатов (синхронизатор читает только COALESCE(hidden,0)=0) и в `devin list`.
  */
-export function hideDevinSessionsInDirectory(workingDirectory: string): number {
+export function hideDevinSessionsInDirectory(workingDirectory: string, xdgDataHome?: string | null): number {
   try {
-    const db = new Database(getDevinDatabasePath());
+    const db = new Database(getDevinDatabasePath(xdgDataHome));
     try {
       const result = db
         .prepare('UPDATE sessions SET hidden = 1 WHERE working_directory = ? AND COALESCE(hidden, 0) = 0')
