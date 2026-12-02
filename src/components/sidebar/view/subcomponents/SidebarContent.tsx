@@ -241,8 +241,7 @@ export default function SidebarContent({
   const sidebarProjects = useMemo(() => {
     return projectListProps.projects.filter((candidate) => {
       if ((candidate.serverScope ?? 'main') !== serverScope) return false;
-      if (promptsProject && candidate.projectId === promptsProject.projectId) return false;
-      if (isPromptsProject(candidate)) return false;
+      if (isPromptsProject(candidate)) return true; // «Промпты» — первая строка секции (владелец 02.12.26)
       if (newChatProject && candidate.projectId === newChatProject.projectId) return false;
       return true;
     });
@@ -375,18 +374,11 @@ export default function SidebarContent({
 
       <SidebarUsageLimits />
 
-      {searchMode === 'projects' && promptsProject && (
-        <SidebarPromptsPinned
-          project={promptsProject}
-          expanded={promptsExpanded}
-          onToggle={togglePromptsExpanded}
-        />
-      )}
 
       {/* Кнопка «Новый чат» прячется, пока открыта панель «Промптов»: там
           своя «Новый сеанс», и две одинаковые кнопки подряд Егору неудобны
           (15.10.26: «должно оставаться что-то одно»). */}
-      {searchMode === 'projects' && newChatProject && !promptsExpanded && (
+      {searchMode === 'projects' && newChatProject && (
         <div className="flex-shrink-0 px-2 pb-1.5 pt-1.5 md:px-2.5">
           <button
             type="button"
@@ -671,39 +663,7 @@ export default function SidebarContent({
           // «Промпты», если секция развёрнута (её шапка закреплена над
           // областью прокрутки, строкой выше).
           <div className="pb-safe-area-inset-bottom">
-            {promptsExpanded && promptsProject && (
-              /* Раскрытая панель «Промптов» отделена янтарной рамкой в цвет
-                 звёздочки: чаты внутри такие же карточки, как общая лента,
-                 и без обводки панель сливалась с ней (Егор 15.10.26). */
-              <div className="mx-1 mb-1 rounded-lg border border-amber-500/30 bg-amber-500/[0.04]">
-                <SidebarProjectSessions
-                  flat
-                  project={promptsProject}
-                  isExpanded={true}
-                  sessions={projectListProps.getProjectSessions(promptsProject)}
-                  selectedSession={projectListProps.selectedSession}
-                  initialSessionsLoaded={projectListProps.initialSessionsLoaded.has(promptsProject.projectId)}
-                  hasMoreSessions={Boolean(promptsProject.sessionMeta?.hasMore)}
-                  isLoadingMoreSessions={projectListProps.loadingMoreProjects.has(promptsProject.projectId)}
-                  activeSessions={projectListProps.activeSessions}
-                  attentionSessionIds={projectListProps.attentionSessionIds}
-                  currentTime={projectListProps.currentTime}
-                  editingSession={projectListProps.editingSession}
-                  editingSessionName={projectListProps.editingSessionName}
-                  onEditingSessionNameChange={projectListProps.onEditingSessionNameChange}
-                  onStartEditingSession={projectListProps.onStartEditingSession}
-                  onCancelEditingSession={projectListProps.onCancelEditingSession}
-                  onSaveEditingSession={projectListProps.onSaveEditingSession}
-                  onProjectSelect={projectListProps.onProjectSelect}
-                  onSessionSelect={projectListProps.onSessionSelect}
-                  onDeleteSession={projectListProps.onDeleteSession}
-                  onLoadMoreSessions={projectListProps.onLoadMoreSessions}
-                  onNewSession={projectListProps.onNewSession}
-                  searchQuery={searchFilter}
-                  t={t}
-                />
-              </div>
-            )}
+
             {sidebarProjects.length > 0 && (
               <SidebarProjectsSection
                 projects={sidebarProjects}

@@ -6,7 +6,7 @@ import { cn } from '../../../../lib/utils';
 import type { Project } from '../../../../types/app';
 import type { SidebarProjectListProps } from './SidebarProjectList';
 import SidebarProjectSessions from './SidebarProjectSessions';
-import { sessionTitleMatches } from '../../utils/utils';
+import { isPromptsProject, sessionTitleMatches } from '../../utils/utils';
 
 /**
  * Проекты в общей ленте сайдбара — раскрывающиеся папки с чатами внутри
@@ -205,6 +205,14 @@ export default function SidebarProjectsSection({
       .map((project, index) => ({ project, index, activity: lastActivityOf(project) }))
       .sort((a, b) => (b.activity.localeCompare(a.activity)) || (a.index - b.index))
       .map((entry) => entry.project);
+    // «Промпты» закреплены первой строкой секции — это такой же проект,
+    // просто служебный и всегда наверху (владелец 02.12.26: отдельная
+    // висящая панель над лентой ловила баннерную слепоту).
+    const promptsIndex = ordered.findIndex((project) => isPromptsProject(project));
+    if (promptsIndex > 0) {
+      const [prompts] = ordered.splice(promptsIndex, 1);
+      ordered.unshift(prompts);
+    }
     // Поиск раньше прятал секцию целиком — проект по имени не находился
     // вообще (Винс 02.12.26: создал «КОМ NEW», а поиск его не видит).
     // Теперь строка поиска фильтрует и папки по имени — тем же матчером
