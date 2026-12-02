@@ -20,12 +20,14 @@ type CreateProjectInput = {
    * проектах, и человеку пришлось бы переносить её вручную.
    */
   serverScope?: ServerScope;
+  /** Кто создал проект руками — отличает ручную навигацию от автопапок. */
+  createdByUserId?: number | null;
 };
 
 type CreateProjectDependencies = {
   validatePath: (projectPath: string) => Promise<WorkspacePathValidationResult>;
   ensureWorkspaceDirectory: (projectPath: string) => Promise<void>;
-  persistProjectPath: (projectPath: string, customName: string | null) => CreateProjectPathResult;
+  persistProjectPath: (projectPath: string, customName: string | null, createdByUserId?: number | null) => CreateProjectPathResult;
   getProjectByPath: (projectPath: string) => ProjectRepositoryRow | null;
 };
 
@@ -62,8 +64,8 @@ const defaultDependencies: CreateProjectDependencies = {
       });
     }
   },
-  persistProjectPath: (projectPath: string, customName: string | null): CreateProjectPathResult =>
-    projectsDb.createProjectPath(projectPath, customName),
+  persistProjectPath: (projectPath: string, customName: string | null, createdByUserId: number | null = null): CreateProjectPathResult =>
+    projectsDb.createProjectPath(projectPath, customName, createdByUserId),
   getProjectByPath: (projectPath: string): ProjectRepositoryRow | null =>
     projectsDb.getProjectPath(projectPath),
 };
@@ -160,7 +162,7 @@ export async function createProject(
   await dependencies.ensureWorkspaceDirectory(resolvedProjectPath);
 
   const normalizedCustomName = resolveDisplayName(input.customName ?? null, resolvedProjectPath);
-  const persistedProject = dependencies.persistProjectPath(resolvedProjectPath, normalizedCustomName);
+  const persistedProject = dependencies.persistProjectPath(resolvedProjectPath, normalizedCustomName, input.createdByUserId ?? null);
 
   if (persistedProject.outcome === 'active_conflict') {
     throw new AppError('Project path already exists and is active', {

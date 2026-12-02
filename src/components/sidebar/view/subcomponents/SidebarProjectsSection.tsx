@@ -198,7 +198,18 @@ export default function SidebarProjectsSection({
   };
   const query = searchQuery.trim();
   const orderedProjects = useMemo(() => {
-    const real = projects.filter((project) => !isTechnicalProjectPath(project.fullPath));
+    // Секция — ручная навигация человека, а не зеркало файловой системы
+    // (владелец 02.12.26): созданные через «Новый проект» (визард кладёт их
+    // в <корень>/projects/<имя>), «Промпты» и помеченные звездой. Автопапки-
+    // каталоги (work, repo и т.п.) отсюда уходят — их чаты никуда не деваются,
+    // они остаются в общей ленте недавних, а агент внутри любого чата ходит
+    // по всей файловой системе без ограничений: проект — это ярлык, не клетка.
+    const real = projects.filter((project) => {
+      if (isTechnicalProjectPath(project.fullPath)) return false;
+      if (isPromptsProject(project)) return true;
+      if (project.isStarred) return true;
+      return Boolean(project.fullPath && project.fullPath.split('/').includes('projects'));
+    });
     // Живые сверху: по последней активности чатов внутри, при равенстве —
     // исходный порядок сервера.
     const ordered = real

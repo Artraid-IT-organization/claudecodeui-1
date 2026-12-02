@@ -874,7 +874,10 @@ export function useChatComposerState({
       node = node.parentElement;
     }
     if (!pane) return;
-    const room = pane.clientHeight + target.offsetHeight - COMPOSER_FEED_MIN_PX;
+    // Потолок роста — половина общего места, а не вся лента минус щель:
+    // при составлении длинной очереди, пока ход работает, поле расползалось
+    // почти на весь экран и лента сжималась в узкую щель (владелец 02.12.26).
+    const room = (pane.clientHeight + target.offsetHeight - COMPOSER_FEED_MIN_PX) / 2;
     target.style.setProperty('--composer-room', `${Math.max(COMPOSER_ROOM_FLOOR_PX, Math.round(room))}px`);
   }, []);
 
