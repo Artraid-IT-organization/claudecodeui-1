@@ -242,6 +242,7 @@ function ChatInterface({
     attachedFiles,
     setAttachedFiles,
     uploadingFiles,
+    isUploadingAttachments,
     fileErrors,
     getRootProps,
     getInputProps,
@@ -810,6 +811,7 @@ function ChatInterface({
             )
           }
           uploadingFiles={uploadingFiles}
+          isUploadingAttachments={isUploadingAttachments}
           fileErrors={fileErrors}
           showFileDropdown={showFileDropdown}
           filteredFiles={filteredFiles}
