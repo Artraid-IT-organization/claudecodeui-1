@@ -261,7 +261,22 @@ export async function queryCodex(command, options = {}, ws, context) {
       }
       const existing = activeCodexSessions.get(id);
       if (existing) {
-        existing.workerPid = workerHandle?.pid || existing.workerPid;
+        /*
+         * Запись оживляет только НОВЫЙ работник: статус 'aborted' остался
+         * от ПРОШЛОГО остановленного хода, и без сброса цикл событий ниже
+         * пропускал бы каждое событие нового хода — лента слепла, ход не
+         * завершался штатно и добивался ошибкой, а ответ всплывал только из
+         * истории (Денис 02.12.26: «пишет ответ, но ход завершился ошибкой»).
+         * Повторная регистрация ТОГО ЖЕ pid (thread.started внутри хода)
+         * статус не трогает: abort текущего хода не должен воскреснуть от
+         * опоздавшего события собственного работника.
+         */
+        const newWorkerPid = workerHandle?.pid || null;
+        if (newWorkerPid && existing.workerPid !== newWorkerPid) {
+          existing.status = 'running';
+          existing.startedAt = new Date().toISOString();
+        }
+        existing.workerPid = newWorkerPid || existing.workerPid;
         return;
       }
       activeCodexSessions.set(id, {
