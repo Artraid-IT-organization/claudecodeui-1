@@ -120,17 +120,74 @@ function ProjectFolderRow({
   );
 }
 
+/**
+ * Техничье в списке не показываем (владелец 02.12.26: «вместо реальных
+ * сущностей какая-то техничка»): временные каталоги агентов (/tmp,
+ * /var/tmp — 98% реестра, по одному на каждый прогон CLI) и скрытые
+ * служебные сегменты (.claude-webuser-*, .bgjobs-tests и т.п.). Сами чаты
+ * этих папок никуда не деваются — они остаются в ленте недавних.
+ */
+function isTechnicalProjectPath(fullPath: string | undefined): boolean {
+  if (!fullPath) {
+    return false;
+  }
+  if (fullPath.startsWith('/tmp') || fullPath.startsWith('/var/tmp')) {
+    return true;
+  }
+  // Рабочее дерево веб-пользователя (.claude-webuser-N/workspace/...) — не
+  // техничье: там живут настоящие проекты людей (artraid-crm и т.п.). Сам
+  // каркас-скрытие проверяем только вне этого корня, а корень workspace —
+  // служебный, его чаты и есть плоская лента.
+  const webuserWorktree = fullPath.match(/^\/home\/[^/]+\/\.claude-webuser-\d+\/workspace\/(.+)$/);
+  const testPath = webuserWorktree ? webuserWorktree[1] : fullPath;
+  if (webuserWorktree) {
+    return webuserWorktree[1].split('/').some((segment) => segment.length > 1 && segment.startsWith('.'));
+  }
+  void testPath;
+  return fullPath.split('/').some((segment) => segment.length > 1 && segment.startsWith('.'));
+}
+
+const INITIAL_PROJECTS_SHOWN = 10;
+
+function lastActivityOf(project: Project): string {
+  const sessions = project.sessions ?? [];
+  let latest = '';
+  for (const session of sessions) {
+    const stamp = String(
+      (session as { lastActivity?: string; updated_at?: string }).lastActivity
+      ?? (session as { updated_at?: string }).updated_at
+      ?? '',
+    );
+    if (stamp > latest) {
+      latest = stamp;
+    }
+  }
+  return latest;
+}
+
 export default function SidebarProjectsSection({
   projects,
   projectListProps,
   searchQuery,
   t,
 }: SidebarProjectsSectionProps) {
-  const orderedProjects = useMemo(() => projects, [projects]);
+  const [showAll, setShowAll] = useState(false);
+  const orderedProjects = useMemo(() => {
+    const real = projects.filter((project) => !isTechnicalProjectPath(project.fullPath));
+    // Живые сверху: по последней активности чатов внутри, при равенстве —
+    // исходный порядок сервера.
+    return real
+      .map((project, index) => ({ project, index, activity: lastActivityOf(project) }))
+      .sort((a, b) => (b.activity.localeCompare(a.activity)) || (a.index - b.index))
+      .map((entry) => entry.project);
+  }, [projects]);
 
   if (orderedProjects.length === 0) {
     return null;
   }
+
+  const visibleProjects = showAll ? orderedProjects : orderedProjects.slice(0, INITIAL_PROJECTS_SHOWN);
+  const hiddenCount = orderedProjects.length - visibleProjects.length;
 
   return (
     <div className="px-1 pb-1">
@@ -142,7 +199,7 @@ export default function SidebarProjectsSection({
           {orderedProjects.length}
         </span>
       </div>
-      {orderedProjects.map((project) => (
+      {visibleProjects.map((project) => (
         <ProjectFolderRow
           key={project.projectId}
           project={project}
@@ -151,6 +208,24 @@ export default function SidebarProjectsSection({
           t={t}
         />
       ))}
+      {hiddenCount > 0 && (
+        <button
+          type="button"
+          onClick={() => setShowAll(true)}
+          className="mt-0.5 flex w-full items-center justify-center rounded-lg py-1.5 text-[12px] font-medium text-muted-foreground transition-colors hover:bg-accent/60 hover:text-foreground"
+        >
+          {t('projects.showMore', { defaultValue: 'Ещё' })} · {hiddenCount}
+        </button>
+      )}
+      {showAll && orderedProjects.length > INITIAL_PROJECTS_SHOWN && (
+        <button
+          type="button"
+          onClick={() => setShowAll(false)}
+          className="mt-0.5 flex w-full items-center justify-center rounded-lg py-1.5 text-[12px] font-medium text-muted-foreground transition-colors hover:bg-accent/60 hover:text-foreground"
+        >
+          {t('projects.showLess', { defaultValue: 'Свернуть' })}
+        </button>
+      )}
     </div>
   );
 }
