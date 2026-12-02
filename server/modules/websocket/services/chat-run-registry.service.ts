@@ -57,6 +57,9 @@ type ChatRun = {
   lastErrorText: string | null;
   /** О «давно без вывода» уже сказали — повторять раз в обход нельзя. */
   stallNotified: boolean;
+  /** Человек нажал «остановить» — исход «aborted» даже если терминальный
+   * complete пришёл от рантайма раньше пометки и без флага отмены. */
+  abortRequested: boolean;
 };
 
 /** Message accepted from a user, remembered until the provider has it. */
@@ -284,7 +287,7 @@ const runCompletionListeners = new Set<(appSessionId: string) => void>();
  */
 function persistRunOutcome(run: ChatRun, completeEvent: NormalizedMessage): void {
   const status =
-    completeEvent.aborted === true
+    completeEvent.aborted === true || run.abortRequested === true
       ? 'aborted'
       : completeEvent.success === false || (typeof completeEvent.exitCode === 'number' && completeEvent.exitCode !== 0)
         ? 'failed'
@@ -416,6 +419,7 @@ export const chatRunRegistry = {
       lastActivityAt: Date.now(),
       lastErrorText: null,
       stallNotified: false,
+      abortRequested: false,
     };
 
     // Ход пишется на диск ДО старта: процесс, умерший посреди сборки,
@@ -678,6 +682,18 @@ export const chatRunRegistry = {
    * marked running. Used when a provider runtime throws or resolves without
    * having produced its own terminal event, and by the abort path.
    */
+  /**
+   * Пометить ход как останавливаемый человеком ДО сигнала рантайму: гонка
+   * «worker умер от SIGTERM раньше, чем обработчик остановки эмитировал свой
+   * complete» больше не превращает осознанную остановку в «ошибку» в журнале.
+   */
+  markAbortRequested(appSessionId: string): void {
+    const run = runs.get(appSessionId);
+    if (run && run.status === 'running') {
+      run.abortRequested = true;
+    }
+  },
+
   completeRun(appSessionId: string, opts: { exitCode: number; aborted?: boolean }): void {
     const run = runs.get(appSessionId);
     if (!run || run.status !== 'running') {

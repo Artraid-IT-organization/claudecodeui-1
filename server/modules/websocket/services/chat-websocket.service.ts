@@ -1091,6 +1091,7 @@ async function handleChatAbort(
     return;
   }
 
+  chatRunRegistry.markAbortRequested(sessionId);
   const success = await dependencies.runtime.abort(run.provider, sessionId);
 
   chatRunRegistry.completeRun(sessionId, {

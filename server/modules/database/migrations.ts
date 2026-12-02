@@ -474,6 +474,36 @@ const addProviderSessionIdMapping = (db: Database): void => {
  * the provider-native lookup for sessions the app has never sent on, so a
  * backfilled guess would only mask the real value.
  */
+/**
+ * Разовая миграция залипшей модели codex (02.12.26): до обновления бинаря
+ * каталог состоял из одних 5.6 — каждая запись 'gpt-5.6-sol' на строке сессии
+ * это не выбор человека, а осадок эпохи; после появления 6.x она побеждала
+ * каталожный дефолт, и чат молча работал на старой модели. Прогон одноразовый
+ * (флаг в app_config): осознанный выбор 5.6 после миграции не затирается.
+ */
+const migrateLegacyCodexSol56SessionModels = (db: Database): void => {
+  if (!tableExists(db, 'sessions') || !tableExists(db, 'app_config')) {
+    return;
+  }
+  const columns = (db.prepare('PRAGMA table_info(sessions)').all() as { name: string }[]).map((column) => column.name);
+  if (!columns.includes('model')) {
+    return;
+  }
+  const flagKey = 'migration_codex_56_models_done';
+  const already = db.prepare('SELECT value FROM app_config WHERE key = ?').get(flagKey) as { value: string } | undefined;
+  if (already) {
+    return;
+  }
+  const result = db.prepare(
+    `UPDATE sessions
+       SET model = 'gpt-6.2-sol'
+     WHERE provider = 'codex'
+       AND model = 'gpt-5.6-sol'`,
+  ).run();
+  db.prepare('INSERT OR REPLACE INTO app_config (key, value) VALUES (?, ?)').run(flagKey, '1');
+  console.log(`Running migration: legacy codex gpt-5.6-sol session models → gpt-6.2-sol (${result.changes} rows)`);
+};
+
 const addSessionModelColumn = (db: Database): void => {
   const sessionsTableInfo = getTableInfo(db, 'sessions');
   const columnNames = sessionsTableInfo.map((column) => column.name);
@@ -768,6 +798,7 @@ export const runMigrations = (db: Database) => {
     migrateLegacySessionNames(db);
     addProviderSessionIdMapping(db);
     addSessionModelColumn(db);
+    migrateLegacyCodexSol56SessionModels(db);
     addSessionEffortColumn(db);
     addSessionTitleSourceColumn(db);
     addSessionGroupColumns(db);

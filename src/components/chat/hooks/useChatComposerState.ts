@@ -1371,13 +1371,21 @@ export function useChatComposerState({
       const currentAttachments = attachedFiles;
       const previouslyUploadedAttachments = carriedUploadedRef.current;
       if (
-        (
-          !currentInput.trim()
-          && currentAttachments.length === 0
-          && previouslyUploadedAttachments.length === 0
-        )
-        || !selectedProject
+        !currentInput.trim()
+        && currentAttachments.length === 0
+        && previouslyUploadedAttachments.length === 0
       ) {
+        return;
+      }
+      // Без выбранного проекта отправлять некуда — но молчать нельзя:
+      // до этой правки клик выглядел мёртвым, и человек не понимал, чего
+      // не хватает (владелец 02.12.26: «жму отправить — ничего не происходит»).
+      if (!selectedProject) {
+        addMessage({
+          type: 'error',
+          content: 'Не выбран проект — выберите проект слева и отправьте снова.',
+          timestamp: new Date(),
+        });
         return;
       }
 
