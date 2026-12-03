@@ -33,8 +33,10 @@ export function useSelectedDevinConnectionId(): number | null {
 }
 
 /**
- * Включённые каналы Devin для пикера. Эндпоинт админки отвечает 403 всем, кроме
- * владельца площадки — для них список пуст и пункты Devin в меню не появляются.
+ * Включённые каналы Devin для пикера. Список читают все пользователи (решение
+ * владельца 03.12.26 — сотрудник видит состояние подписок и переключается сам);
+ * на случай 403 (самохост без платформенного входа) пустой список сворачивает
+ * меню в обобщённый пункт «корпоративный».
  */
 export function useDevinConnections(): { connections: DevinConnectionOption[]; reload: () => Promise<void> } {
   const [connections, setConnections] = useState<DevinConnectionOption[]>([]);
