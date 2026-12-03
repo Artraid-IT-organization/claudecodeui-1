@@ -202,8 +202,11 @@ function mapPermissionModeToCodexOptions(permissionMode) {
     case 'default':
     default:
       return {
+        // 03.12.26: 'untrusted' удалён из codex-cli 0.159 — ходы падали с
+        // «approval_policy = "untrusted" is no longer supported». Наследник
+        // семантики «спрашивать разрешение на выход за пределы» — 'on-request'.
         sandboxMode: 'workspace-write',
-        approvalPolicy: 'untrusted'
+        approvalPolicy: 'on-request'
       };
   }
 }
