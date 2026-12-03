@@ -583,6 +583,14 @@ const MODEL_FALLBACK_TAG = '__devinModelFallback';
 
 /** Сколько всего попыток у хода: по одной на подписку, с запасом на будущие. */
 const MAX_TURN_ATTEMPTS = 4;
+/**
+ * Бесплатная модель Devin: живая проба сторожа проходит на ней даже в окне
+ * полной платной блокировки (замер 02.12.26 — 16:30 проба ok, в 16:31 чат на
+ * swe-2-1-medium уже падал с weekly quota). Она же — последний рубеж хода:
+ * когда платная квота кончилась на всех подписках, ход дособирается на ней
+ * вместо мёртвой ошибки в ленте.
+ */
+const DEVIN_FREE_FALLBACK_MODEL = 'swe-2-medium';
 
 /**
  * Итоговый текст хода, когда подписки кончились. Сбой модели — уже готовая
@@ -593,6 +601,11 @@ function finalTurnFailureText(error) {
   if (error && classifyDevinFailure(error.message || '') === 'model') {
     const model = error.requestedModel ? `«${error.requestedModel}» ` : '';
     return `Модель ${model}сейчас недоступна на подписках Devin. Повторите сообщение позже или выберите другую модель в списке чата.`;
+  }
+  // Квота — на подписку, не на человека: «я сделал один запрос» роли не играет,
+  // неделю жгут все процессы аккаунта суммарно (Денис 02.12.26).
+  if (error && classifyDevinFailure(error.message || '') === 'rate_limit') {
+    return 'Недельная квота подписки Devin исчерпана. Квота общая на всех пользователей и автоматику аккаунта — она не отмеряет лично ваши запросы. Ходы возобновятся при обновлении квоты в начале следующей недели; до тех пор выберите в списке моделей бесплатную swe-2-medium.';
   }
   return `Devin недоступен: ${error?.message || 'no usable connection'}`;
 }
@@ -718,6 +731,34 @@ async function queryDevin(command, options = {}, ws, context) {
         kind: 'status',
         text: `${reason} — продолжаю на другой подписке`,
       }));
+    }
+  }
+  // Последний рубеж: недельная квота кончилась на всех подписках — ход
+  // дособирается на бесплатной модели вместо мёртвой ошибки. Уже на ней —
+  // повторять нечего, отдаём исходную ошибку.
+  const finalClass = classifyDevinFailure(lastError?.message || '');
+  const activeModel = turnOptions.forceModel || options.model || null;
+  if (finalClass === 'rate_limit' && activeModel !== DEVIN_FREE_FALLBACK_MODEL) {
+    try {
+      sendMessage(ws, createNormalizedMessage({
+        provider: 'devin',
+        sessionId: sessionId || providerSessionId || null,
+        kind: 'status',
+        text: 'Недельная квота платных моделей на подписках Devin исчерпана — продолжаю на бесплатной swe-2-medium. Она слабее платных: для сложной работы дождитесь обновления квоты.',
+      }));
+      const rescueConnection = lane != null
+        ? devinConnectionsService.pickCredentialForLane(lane, [], preferredConnectionId)
+        : devinConnectionsService.pickConnection([], preferredConnectionId);
+      const rescueDataHome = devinConnectionsService.prepareTurnDataHome(lane ?? rescueConnection, rescueConnection);
+      console.log(`[Devin] ход чата ${sessionId || '-'}: квота исчерпана на всех подписках — спасательный заход на ${DEVIN_FREE_FALLBACK_MODEL}`);
+      await attemptDevinTurn(
+        command, { ...turnOptions, forceModel: DEVIN_FREE_FALLBACK_MODEL }, ws, context,
+        { lane: lane ?? rescueConnection, credential: rescueConnection, dataHome: rescueDataHome },
+        providerSessionId, false,
+      );
+      return;
+    } catch (rescueError) {
+      console.warn(`[Devin] ход чата ${sessionId || '-'}: спасательный заход на ${DEVIN_FREE_FALLBACK_MODEL} тоже не прошёл:`, rescueError instanceof Error ? rescueError.message : rescueError);
     }
   }
   sendMessage(ws, createNormalizedMessage({
