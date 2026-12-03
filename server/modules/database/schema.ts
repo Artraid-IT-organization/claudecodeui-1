@@ -303,6 +303,7 @@ CREATE TABLE IF NOT EXISTS devin_connections (
     xdg_data_home TEXT NOT NULL UNIQUE,
     health_status TEXT NOT NULL DEFAULT 'unknown',
     cooldown_until DATETIME,
+    paid_quota_since DATETIME,
     last_error TEXT,
     last_health_check_at DATETIME,
     account_email TEXT,

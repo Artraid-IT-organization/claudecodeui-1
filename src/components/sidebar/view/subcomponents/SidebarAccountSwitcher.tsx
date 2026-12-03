@@ -21,6 +21,7 @@ function devinConnectionStatus(connection: DevinConnectionOption): string {
     const time = new Date(cooldownEnd).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
     return `лимит до ${time}`;
   }
+  if (connection.paidQuotaExhausted) return 'платная квота исчерпана';
   return 'Devin';
 }
 

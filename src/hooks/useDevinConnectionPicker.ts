@@ -15,6 +15,8 @@ export type DevinConnectionOption = {
   health: string;
   cooldownUntil: string | null;
   accountEmail: string | null;
+  /** Платная квота исчерпана (сервер считает свежесть отметки); бесплатные модели работают. */
+  paidQuotaExhausted?: boolean;
 };
 
 /** Реактивная версия readSelectedDevinConnectionId для отметки в меню. */

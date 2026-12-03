@@ -806,6 +806,16 @@ export const runMigrations = (db: Database) => {
       'account_email',
       'TEXT',
     );
+    // 03.12.26: память «платная квота исчерпана» — платные ходы обходят мёртвые
+    // каналы, бесплатные SWE-2 продолжают ими пользоваться. Живёт сутки и
+    // самолечится: после реального сброса первый платный заход проходит.
+    addColumnToTableIfNotExists(
+      db,
+      'devin_connections',
+      (db.prepare('PRAGMA table_info(devin_connections)').all() as { name: string }[]).map((column) => column.name),
+      'paid_quota_since',
+      'TEXT',
+    );
     db.exec(LOGIN_TOKEN_ALIASES_TABLE_SCHEMA_SQL);
 
     db.exec(PROJECTS_TABLE_SCHEMA_SQL);

@@ -338,6 +338,8 @@ export type DevinConnectionView = {
   boundSessions: number;
   hasCredentials: boolean;
   accountEmail: string | null;
+  /** Платная квота канала исчерпана (отметка моложе суток). Бесплатные модели при этом работают. */
+  paidQuotaExhausted: boolean;
 };
 
 function toView(row: DevinConnectionRow): DevinConnectionView {
@@ -360,7 +362,17 @@ function toView(row: DevinConnectionRow): DevinConnectionView {
     boundSessions: devinConnectionsDb.countBoundSessions(row.id),
     hasCredentials,
     accountEmail: row.account_email,
+    paidQuotaExhausted: isPaidQuotaFresh(row.paid_quota_since),
   };
+}
+
+/** Отметка смерти платной квоты актуальна сутки — дальше протухла, квота могла сброситься. */
+function isPaidQuotaFresh(paidQuotaSince: string | null): boolean {
+  if (!paidQuotaSince) {
+    return false;
+  }
+  const ts = Date.parse(`${paidQuotaSince.replace(' ', 'T')}Z`);
+  return Number.isFinite(ts) && Date.now() - ts < 24 * 60 * 60 * 1000;
 }
 
 /** Каналы корпоративного Devin. Потребители: provider.routes (админка), devin-runtime (выбор), watchers/synchronizers (каталоги). */
@@ -690,7 +702,12 @@ export const devinConnectionsService = {
     // бесплатные SWE-2 отвечают. Пауза на всю подписку блокировала и SWE-чаты (69 отказов за
     // час, пока платные чаты сами возвращали ход в очередь и снова ставили паузу). Платный ход
     // получает свою ошибку в ленте, подписка остаётся годной.
+    // 03.12.26: но нулевая память о смерти квоты стоила шторма проб — каждый платный ход
+    // заново тычется во все мёртвые подписки (~5 с на каждую), а в меню все каналы
+    // выглядят живыми. Теперь смерть квоты запоминается отдельно (не блокируя канал):
+    // мёртвые идут в конец очереди выбора, а меню показывает «платная квота исчерпана».
     if (cls === 'rate_limit' && /usage quota/i.test(errorMessage ?? '')) {
+      devinConnectionsDb.markPaidQuotaDead(id);
       return;
     }
     if (cls === 'auth') {
