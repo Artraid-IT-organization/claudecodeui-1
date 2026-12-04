@@ -29,12 +29,27 @@ type CodexUsageWindow = {
   expired: boolean;
 };
 
+type CodexCredits = {
+  /** `false` = платёжный ресурс подписки исчерпан (инцидент 04.12.26 у Дениса). */
+  hasCredits: boolean | null;
+  unlimited: boolean;
+  balance: string | null;
+};
+
 type CodexAccountLimits = {
   available: boolean;
   email: string | null;
   planType: string | null;
   fetchedAtMs: number | null;
   limits: CodexUsageWindow[];
+  /** Платёжные кредиты аккаунта; `null` — Codex не сообщил. */
+  credits: CodexCredits | null;
+  /** `ordinaryUsageAllowed` из app-server: можно ли сейчас работать вообще. */
+  usageAllowed: boolean | null;
+  /** Какой лимит достигнут (`rateLimitReachedType`), пока не сброшен. */
+  reachedType: string | null;
+  /** Бесплатные ресет-кредиты от OpenAI («Full reset»), сколько доступно. */
+  resetsAvailable: number | null;
   error?: string;
 };
 
@@ -47,6 +62,9 @@ type RateLimitWindowPayload = {
 type RateLimitSnapshotPayload = {
   primary?: RateLimitWindowPayload | null;
   secondary?: RateLimitWindowPayload | null;
+  credits?: { hasCredits?: boolean; unlimited?: boolean; balance?: string | null } | null;
+  planType?: string | null;
+  rateLimitReachedType?: string | null;
 };
 
 type JsonRpcMessage = {
@@ -122,7 +140,17 @@ function queryAppServer(): Promise<CodexAccountLimits> {
       env: room.env,
       stdio: ['pipe', 'pipe', 'ignore'],
     });
-    const result: CodexAccountLimits = { available: false, email: null, planType: null, fetchedAtMs: null, limits: [] };
+    const result: CodexAccountLimits = {
+      available: false,
+      email: null,
+      planType: null,
+      fetchedAtMs: null,
+      limits: [],
+      credits: null,
+      usageAllowed: null,
+      reachedType: null,
+      resetsAvailable: null,
+    };
     let buffer = '';
     let settled = false;
     let pending = 2;
@@ -172,6 +200,24 @@ function queryAppServer(): Promise<CodexAccountLimits> {
             const now = Date.now();
             result.limits = [toUsageWindow(snapshot?.primary, now), toUsageWindow(snapshot?.secondary, now)]
               .filter((window): window is CodexUsageWindow => window !== null);
+            if (snapshot?.credits) {
+              result.credits = {
+                hasCredits: typeof snapshot.credits.hasCredits === 'boolean' ? snapshot.credits.hasCredits : null,
+                unlimited: Boolean(snapshot.credits.unlimited),
+                balance: snapshot.credits.balance ?? null,
+              };
+            }
+            result.reachedType = snapshot?.rateLimitReachedType ?? null;
+            if (typeof message.result?.ordinaryUsageAllowed === 'boolean') {
+              result.usageAllowed = message.result.ordinaryUsageAllowed;
+            }
+            const resets = message.result?.rateLimitResetCredits as { availableCount?: number } | undefined;
+            if (typeof resets?.availableCount === 'number') {
+              result.resetsAvailable = resets.availableCount;
+            }
+            if (!result.planType && snapshot?.planType) {
+              result.planType = snapshot.planType;
+            }
             result.fetchedAtMs = now;
           }
           pending -= 1;
@@ -282,7 +328,17 @@ export async function readCodexModelList(): Promise<CodexModelList | null> {
 export async function readCodexAccountLimits(): Promise<CodexAccountLimits> {
   if (!existsSync(path.join(codexHome(), 'auth.json'))) {
     cached = null;
-    return { available: false, email: null, planType: null, fetchedAtMs: null, limits: [] };
+    return {
+      available: false,
+      email: null,
+      planType: null,
+      fetchedAtMs: null,
+      limits: [],
+      credits: null,
+      usageAllowed: null,
+      reachedType: null,
+      resetsAvailable: null,
+    };
   }
   if (cached?.fetchedAtMs && Date.now() - cached.fetchedAtMs < CACHE_TTL_MS) {
     return cached;

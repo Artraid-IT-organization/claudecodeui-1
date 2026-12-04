@@ -6,6 +6,7 @@ import { CodexMcpProvider } from '@/modules/providers/list/codex/codex-mcp.provi
 import { CodexSessionSynchronizer } from '@/modules/providers/list/codex/codex-session-synchronizer.provider.js';
 import { CodexSessionsProvider } from '@/modules/providers/list/codex/codex-sessions.provider.js';
 import { CodexSkillsProvider } from '@/modules/providers/list/codex/codex-skills.provider.js';
+import { checkCodexSdkVersion } from '@/modules/providers/list/codex/codex-sdk-version.js';
 import type {
   IProviderAuth,
   IProviderModels,
@@ -26,5 +27,6 @@ export class CodexProvider extends AbstractProvider {
 
   constructor() {
     super('codex');
+    checkCodexSdkVersion();
   }
 }

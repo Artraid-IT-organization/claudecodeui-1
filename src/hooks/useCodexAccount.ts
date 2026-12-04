@@ -28,6 +28,14 @@ export type CodexAccount = {
   planType: string | null;
   fetchedAtMs: number | null;
   limits: CodexUsageWindow[];
+  /** Платёжные кредиты подписки; `hasCredits: false` — ресурс исчерпан. */
+  credits: { hasCredits: boolean | null; unlimited: boolean; balance: string | null } | null;
+  /** `ordinaryUsageAllowed`: Codex сам отвечает, можно ли работать сейчас. */
+  usageAllowed: boolean | null;
+  /** Какой лимит достигнут (null = ни одного). */
+  reachedType: string | null;
+  /** Бесплатных ресет-кредитов подписки доступно. */
+  resetsAvailable: number | null;
 };
 
 /** Сервер держит ответ две минуты; чаще спрашивать бессмысленно. */

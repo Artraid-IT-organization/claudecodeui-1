@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 
-import { closeConnection, initializeDatabase, sessionsDb } from '@/modules/database/index.js';
+import { chatMessagesDb, closeConnection, initializeDatabase, sessionsDb } from '@/modules/database/index.js';
 import { CodexSessionSynchronizer } from '@/modules/providers/list/codex/codex-session-synchronizer.provider.js';
 import { CodexSessionsProvider } from '@/modules/providers/list/codex/codex-sessions.provider.js';
 
@@ -295,4 +295,129 @@ test('Codex live command failure is visible as an error result', () => {
   assert.equal(messages[1]?.kind, 'tool_result');
   assert.equal(messages[1]?.content, 'test failed');
   assert.equal(messages[1]?.isError, true);
+});
+
+test('Codex history reads user prompts from response_item (SDK >=0.172 format)', { concurrency: false }, async () => {
+  const tempRoot = await mkdtemp(path.join(os.tmpdir(), 'codex-history-172-'));
+  const workspacePath = path.join(tempRoot, 'workspace');
+  await mkdir(workspacePath, { recursive: true });
+  const restoreHomeDir = patchHomeDir(tempRoot);
+
+  try {
+    const providerSessionId = 'codex-172-1';
+    const sessionsDir = path.join(tempRoot, '.codex', 'sessions', '2026', '12', '04');
+    await mkdir(sessionsDir, { recursive: true });
+    const transcriptPath = path.join(sessionsDir, `rollout-${providerSessionId}.jsonl`);
+    const ri = (text: unknown, ts: string) => JSON.stringify({
+      timestamp: ts,
+      type: 'response_item',
+      payload: { type: 'message', role: 'user', content: text },
+    });
+    // Новый формат: промпты лежат только в response_item; рядом — служебные
+    // вставки (env_context + AGENTS.md в одной записи), которые в ленту
+    // попадать не должны.
+    await writeFile(transcriptPath, `${[
+      JSON.stringify({ type: 'session_meta', payload: { id: providerSessionId, cwd: workspacePath, originator: 'codex_sdk_ts', cli_version: '0.172.0' } }),
+      ri([
+        { type: 'input_text', text: `# AGENTS.md instructions for ${workspacePath}\n<INSTRUCTIONS>\nsystem\n` },
+        { type: 'input_text', text: `<environment_context>\n  <cwd>${workspacePath}</cwd>\n</environment_context>` },
+      ], '2026-12-04T12:08:22.745Z'),
+      ri([{ type: 'input_text', text: 'Почини логин на сайте' }], '2026-12-04T12:08:22.781Z'),
+      ri([{ type: 'input_text', text: 'А теперь добавь тесты' }], '2026-12-04T12:21:03.009Z'),
+      JSON.stringify({ timestamp: '2026-12-04T12:21:30.000Z', type: 'response_item', payload: { type: 'message', role: 'assistant', phase: 'final_answer', content: [{ type: 'output_text', text: 'Готово' }] } }),
+    ].join('\n')}\n`, 'utf8');
+
+    await withIsolatedDatabase(async () => {
+      const appSessionId = sessionsDb.createSession(providerSessionId, 'codex', workspacePath, 'test', undefined, undefined, transcriptPath);
+      const history = await new CodexSessionsProvider().fetchHistory(appSessionId);
+      const userTexts = history.messages.filter((m) => m.role === 'user').map((m) => m.content);
+
+      assert.deepEqual(userTexts, ['Почини логин на сайте', 'А теперь добавь тесты']);
+      assert.ok(!history.messages.some((m) => String(m.content).includes('environment_context')));
+      assert.ok(!history.messages.some((m) => String(m.content).includes('AGENTS.md instructions')));
+      assert.equal(history.messages.filter((m) => m.role === 'assistant').length, 1);
+    });
+  } finally {
+    restoreHomeDir();
+    await rm(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test('Codex history does not double-count prompts written in both old and new formats', { concurrency: false }, async () => {
+  const tempRoot = await mkdtemp(path.join(os.tmpdir(), 'codex-history-dual-'));
+  const workspacePath = path.join(tempRoot, 'workspace');
+  await mkdir(workspacePath, { recursive: true });
+  const restoreHomeDir = patchHomeDir(tempRoot);
+
+  try {
+    const providerSessionId = 'codex-dual-1';
+    const sessionsDir = path.join(tempRoot, '.codex', 'sessions', '2026', '12', '01');
+    await mkdir(sessionsDir, { recursive: true });
+    const transcriptPath = path.join(sessionsDir, `rollout-${providerSessionId}.jsonl`);
+    const promptText = 'Один и тот же промпт';
+    await writeFile(transcriptPath, `${[
+      JSON.stringify({ type: 'session_meta', payload: { id: providerSessionId, cwd: workspacePath, cli_version: '0.146.0' } }),
+      JSON.stringify({ timestamp: '2026-12-01T14:00:00.000Z', type: 'event_msg', payload: { type: 'user_message', message: promptText } }),
+      JSON.stringify({ timestamp: '2026-12-01T14:00:00.050Z', type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: promptText }] } }),
+      // Повторная отправка того же текста позже окна дедупликации — легитимна.
+      JSON.stringify({ timestamp: '2026-12-01T14:05:30.000Z', type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: promptText }] } }),
+    ].join('\n')}\n`, 'utf8');
+
+    await withIsolatedDatabase(async () => {
+      const appSessionId = sessionsDb.createSession(providerSessionId, 'codex', workspacePath, 'test', undefined, undefined, transcriptPath);
+      const history = await new CodexSessionsProvider().fetchHistory(appSessionId);
+      const userTexts = history.messages.filter((m) => m.role === 'user').map((m) => m.content);
+
+      assert.deepEqual(userTexts, [promptText, promptText]);
+    });
+  } finally {
+    restoreHomeDir();
+    await rm(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test('Codex history restores accepted prompts missing from the transcript (chat_messages backstop)', { concurrency: false }, async () => {
+  const tempRoot = await mkdtemp(path.join(os.tmpdir(), 'codex-history-backstop-'));
+  const workspacePath = path.join(tempRoot, 'workspace');
+  await mkdir(workspacePath, { recursive: true });
+  const restoreHomeDir = patchHomeDir(tempRoot);
+
+  try {
+    const providerSessionId = 'codex-backstop-1';
+    const sessionsDir = path.join(tempRoot, '.codex', 'sessions', '2026', '12', '04');
+    await mkdir(sessionsDir, { recursive: true });
+    const transcriptPath = path.join(sessionsDir, `rollout-${providerSessionId}.jsonl`);
+    // Транскрипт «старый»: только один промпт, второй потерян (ран умер до
+    // записи, как у Дениса при обрыве кредитов).
+    await writeFile(transcriptPath, `${[
+      JSON.stringify({ type: 'session_meta', payload: { id: providerSessionId, cwd: workspacePath, cli_version: '0.146.0' } }),
+      JSON.stringify({ timestamp: '2026-12-04T12:00:00.000Z', type: 'event_msg', payload: { type: 'user_message', message: 'Первый вопрос' } }),
+      JSON.stringify({ timestamp: '2026-12-04T12:00:10.000Z', type: 'response_item', payload: { type: 'message', role: 'assistant', phase: 'final_answer', content: [{ type: 'output_text', text: 'Ответ' }] } }),
+    ].join('\n')}\n`, 'utf8');
+
+    await withIsolatedDatabase(async () => {
+      const appSessionId = sessionsDb.createSession(providerSessionId, 'codex', workspacePath, 'test', undefined, undefined, transcriptPath);
+
+      // Платформа приняла ОБА сообщения: первое в транскрипте есть (дубля не
+      // будет), второго нет — его строка придёт из chat_messages.
+      chatMessagesDb.recordUserMessage({
+        clientMessageId: 'cm_1', sessionId: appSessionId, provider: 'codex', content: 'Первый вопрос',
+      });
+      chatMessagesDb.recordUserMessage({
+        clientMessageId: 'cm_2', sessionId: appSessionId, provider: 'codex', content: 'Второй, потерянный вопрос',
+      });
+      // Повтор того же clientMessageId — идемпотентность записи.
+      chatMessagesDb.recordUserMessage({
+        clientMessageId: 'cm_2', sessionId: appSessionId, provider: 'codex', content: 'Второй, потерянный вопрос',
+      });
+
+      const history = await new CodexSessionsProvider().fetchHistory(appSessionId);
+      const userTexts = history.messages.filter((m) => m.role === 'user').map((m) => m.content);
+
+      assert.deepEqual(userTexts, ['Первый вопрос', 'Второй, потерянный вопрос']);
+    });
+  } finally {
+    restoreHomeDir();
+    await rm(tempRoot, { recursive: true, force: true });
+  }
 });
