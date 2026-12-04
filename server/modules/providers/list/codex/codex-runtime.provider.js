@@ -327,13 +327,20 @@ export async function queryCodex(command, options = {}, ws, context) {
 
     for await (const event of followCodexWorkerEvents(workerHandle)) {
       if (event.type === 'worker.error') {
-        terminalFailure = new Error(event.message || 'Codex worker failed');
-        sendMessage(ws, createNormalizedMessage({
-          kind: 'error',
-          content: terminalFailure.message,
-          sessionId: capturedSessionId || sessionId || null,
-          provider: 'codex',
-        }));
+        // Структурированная причина из turn.failed/error важнее generic-текста
+        // «Codex Exec exited with code 1» — не перезаписываем её, а воркерный
+        // текст сохраняем как техническую деталь.
+        if (!terminalFailure) {
+          terminalFailure = new Error(event.message || 'Codex worker failed');
+          sendMessage(ws, createNormalizedMessage({
+            kind: 'error',
+            content: terminalFailure.message,
+            sessionId: capturedSessionId || sessionId || null,
+            provider: 'codex',
+          }));
+        } else if (event.message && !terminalFailure.workerDetail) {
+          terminalFailure.workerDetail = event.message;
+        }
         notifyRunFailed({
           userId: ws?.userId || null,
           provider: 'codex',

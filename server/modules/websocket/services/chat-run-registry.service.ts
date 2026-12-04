@@ -1,6 +1,6 @@
 import path from 'node:path';
 
-import { chatGroupsDb, chatMessageQueueDb, chatRunsDb, projectsDb, sessionsDb } from '@/modules/database/index.js';
+import { chatGroupsDb, chatMessageQueueDb, chatMessagesDb, chatRunsDb, projectsDb, sessionsDb } from '@/modules/database/index.js';
 import { isRecordedAgentAlive, isSurvivorRunning, listSurvivors } from '@/modules/providers/index.js';
 import { generateDisplayName } from '@/modules/projects/index.js';
 import { ChatSessionWriter } from '@/modules/websocket/services/chat-session-writer.service.js';
@@ -265,6 +265,22 @@ function decorateAndRecordEvent(run: ChatRun, message: NormalizedMessage): Norma
     run.events.splice(0, run.events.length - MAX_BUFFERED_EVENTS_PER_RUN);
   }
 
+  // Платформенная копия события: (run_id, seq) — повторная запись идемпотентна.
+  // История перестаёт зависеть от формата транскрипта провайдера (инцидент
+  // с исчезнувшими промптами Codex 0.172).
+  try {
+    chatMessagesDb.recordRunEvent({
+      runId: run.runId,
+      sessionId: run.appSessionId,
+      provider: run.provider,
+      seq: outbound.seq as number,
+      message: outbound,
+    });
+  } catch {
+    // Копия не должна ломать живой поток — провайдерский транскрипт остаётся
+    // резервным источником до полного переезда чтения на chat_messages.
+  }
+
   return outbound;
 }
 
@@ -425,6 +441,16 @@ export const chatRunRegistry = {
     // Ход пишется на диск ДО старта: процесс, умерший посреди сборки,
     // оставляет строку «running» — сверка при подъёме закроет её с причиной
     // и вернёт сообщение в очередь, а не оставит чат мёртвым навсегда.
+    // Принятое сообщение привязываем к рану: для стоявшего в очереди у строки
+    // chat_messages ещё не было run_id — теперь связь «промпт → ран» точная.
+    if (run.pendingMessage) {
+      try {
+        chatMessagesDb.bindUserMessageToRun(run.pendingMessage.id, runId);
+      } catch {
+        // Журнал сообщений — страховка, не тело хода: сбой записи ход не отменяет.
+      }
+    }
+
     try {
       chatRunsDb.begin({
         runId,

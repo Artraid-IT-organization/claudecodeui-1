@@ -50,10 +50,13 @@ export function UsageLimitsView({
   rows,
   fetchedAtMs,
   t,
+  banner,
 }: {
   rows: UsageLimit[];
   fetchedAtMs: number | null;
   t: Translate;
+  /** Состояние «работать нельзя» (лимит/кредиты исчерпаны) — строка над полосами. */
+  banner?: string | null;
 }) {
   const isStale = fetchedAtMs ? Date.now() - fetchedAtMs > STALE_AFTER_MS : false;
 
@@ -71,6 +74,11 @@ export function UsageLimitsView({
       className="flex-shrink-0 space-y-1 border-b border-border/60 px-3 py-1.5"
       title={isStale ? t('usage.stale', { defaultValue: 'данные не свежие' }) : undefined}
     >
+      {banner && (
+        <p className="text-[10px] font-medium text-destructive">
+          {banner}
+        </p>
+      )}
       {rows.map((limit) => {
         const resetsIn = formatResetsIn(limit.resetsAt);
         return (
