@@ -1,7 +1,7 @@
 import fsSync from 'node:fs';
 import readline from 'node:readline';
 
-import { sessionsDb } from '@/modules/database/index.js';
+import { chatMessagesDb, sessionsDb } from '@/modules/database/index.js';
 import { classifyCodexError } from '@/modules/providers/list/codex/codex-errors.js';
 import { parseFilesInputTag, toImageAttachments } from '@/shared/image-attachments.js';
 import type { IProviderSessions } from '@/shared/interfaces.js';
@@ -766,6 +766,74 @@ async function getCodexSessionMessages(
   }
 }
 
+/**
+ * Подмешивает в историю промпты из chat_messages, которых транскрипт
+ * провайдера не содержит (SDK 0.172 до фикса парсера; ран, упавший до записи
+ * rollout). Дефицит считается ПО ТЕКСТУ: у каждого текста добавляем
+ * (принято платформой − уже есть в транскрипте), поэтому легитимные
+ * одинаковые сообщения сохраняются, а технического дубля нет — источник
+ * копии журнал принятых, а не схожесть строк.
+ */
+function mergeStoredUserMessages(sessionId: string, normalized: NormalizedMessage[]): void {
+  const stored = chatMessagesDb.listUserMessages(sessionId);
+  if (stored.length === 0) {
+    return;
+  }
+
+  const transcriptCounts = new Map<string, number>();
+  for (const msg of normalized) {
+    if (msg.role === 'user' && typeof msg.content === 'string') {
+      transcriptCounts.set(msg.content, (transcriptCounts.get(msg.content) ?? 0) + 1);
+    }
+  }
+
+  const storedByText = new Map<string, typeof stored>();
+  for (const row of stored) {
+    const text = row.content ?? '';
+    if (!text.trim()) {
+      continue;
+    }
+    const list = storedByText.get(text) ?? [];
+    list.push(row);
+    storedByText.set(text, list);
+  }
+
+  const additions: NormalizedMessage[] = [];
+  for (const [text, rows] of storedByText) {
+    const deficit = rows.length - (transcriptCounts.get(text) ?? 0);
+    // Берём самые поздние из принятых — если часть копий в транскрипте есть,
+    // недостающие по смыслу последние.
+    for (const row of rows.slice(Math.max(0, rows.length - deficit))) {
+      additions.push(createNormalizedMessage({
+        id: `stored_${row.messageKey}`,
+        sessionId,
+        timestamp: row.timestamp ?? undefined,
+        provider: PROVIDER,
+        kind: 'text',
+        role: 'user',
+        content: text,
+      }));
+    }
+  }
+  if (additions.length === 0) {
+    return;
+  }
+
+  additions.sort((a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp));
+  for (const addition of additions) {
+    const ts = Date.parse(addition.timestamp);
+    let index = normalized.length;
+    if (Number.isFinite(ts)) {
+      const found = normalized.findIndex((msg) => {
+        const msgTs = Date.parse(msg.timestamp);
+        return Number.isFinite(msgTs) && msgTs > ts;
+      });
+      index = found === -1 ? normalized.length : found;
+    }
+    normalized.splice(index, 0, addition);
+  }
+}
+
 export class CodexSessionsProvider implements IProviderSessions {
   /**
    * Normalizes a persisted Codex JSONL entry.
@@ -1109,6 +1177,17 @@ export class CodexSessionsProvider implements IProviderSessions {
     const normalized: NormalizedMessage[] = [];
     for (const raw of rawMessages) {
       normalized.push(...this.normalizeHistoryEntry(raw, sessionId));
+    }
+
+    // Страховка истории: промпты, принятые платформой (chat_messages), которых
+    // в транскрипте провайдера нет (SDK 0.172 их не пишет до фикса парсера;
+    // ран, умерший до записи rollout). Добавляем только ДЕФИЦИТ по тексту —
+    // легитимные повторные одинаковые сообщения сохраняются, технический дубль
+    // невозможен: копия идёт из журнала принятых, не из эвристики схожести.
+    try {
+      mergeStoredUserMessages(sessionId, normalized);
+    } catch (mergeError) {
+      console.warn(`[CodexProvider] подмешивание сохранённых промптов не сработало (${sessionId}):`, mergeError);
     }
 
     const toolResultMap = new Map<string, NormalizedMessage>();

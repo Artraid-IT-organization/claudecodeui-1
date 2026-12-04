@@ -2,7 +2,7 @@ import path from 'node:path';
 
 import type { WebSocket } from 'ws';
 
-import { chatMessageQueueDb, chatRunsDb, devinConnectionsDb, sessionsDb, type StoredQueuedChatMessage } from '@/modules/database/index.js';
+import { chatMessageQueueDb, chatMessagesDb, chatRunsDb, devinConnectionsDb, sessionsDb, type StoredQueuedChatMessage } from '@/modules/database/index.js';
 import {
   getSurvivorPhase,
   getSurvivorProvider,
@@ -278,6 +278,34 @@ function readRequiredSessionId(data: AnyRecord): string | null {
 }
 
 /**
+ * Промпт человека — в собственную историю платформы (chat_messages) в момент
+ * приёма, до любого ответа провайдера. Страховка против транскрипта
+ * провайдера: SDK Codex 0.172 перестал писать user_message, и промпты
+ * исчезали из истории. Сбой записи не отменяет отправку — журнал страховочный.
+ */
+function recordAcceptedUserMessage(input: {
+  clientMessageId: string;
+  sessionId: string;
+  runId?: string | null;
+  provider: string;
+  userId: string | number | null;
+  content: string;
+}): void {
+  try {
+    chatMessagesDb.recordUserMessage({
+      clientMessageId: input.clientMessageId,
+      sessionId: input.sessionId,
+      runId: input.runId ?? null,
+      provider: input.provider,
+      userId: input.userId === null ? null : String(input.userId),
+      content: input.content,
+    });
+  } catch (error) {
+    console.error('[Chat] копия сообщения в chat_messages не записалась:', error instanceof Error ? error.message : error);
+  }
+}
+
+/**
  * Handles `chat.send`: resolves the session row (provider, project path, and
  * provider-native id all come from the database — never from the client),
  * registers the run, and dispatches to the provider runtime.
@@ -444,6 +472,7 @@ async function handleChatSend(
     if (steered) {
       if (clientMessageId) {
         rememberAcceptedSend(sessionId, clientMessageId);
+        recordAcceptedUserMessage({ clientMessageId, sessionId, provider, userId, content: command });
         sendJson(ws, { kind: 'chat_send_ack', sessionId, clientMessageId, timestamp: new Date().toISOString() });
       }
       return;
@@ -469,6 +498,9 @@ async function handleChatSend(
       options: clientOptions,
     });
     console.log(`[Очередь чата] сообщение ${queueId} ждёт своего хода (чат ${sessionId})`);
+    // Копия в собственной истории платформы: сообщение принято — оно в
+    // chat_messages даже если ран ещё не начался (и даже если не начнётся).
+    recordAcceptedUserMessage({ clientMessageId: queueId, sessionId, provider, userId, content: command });
 
     if (clientMessageId) {
       // Расписка нужна и здесь: без неё телефон считает сообщение недошедшим и
@@ -524,6 +556,14 @@ async function handleChatSend(
   if (clientMessageId) {
     rememberAcceptedSend(sessionId, clientMessageId);
     console.log(`[Chat] принято сообщение ${clientMessageId} (чат ${sessionId})`);
+    recordAcceptedUserMessage({
+      clientMessageId: run.pendingMessage?.id ?? clientMessageId,
+      sessionId,
+      runId: run.runId,
+      provider,
+      userId,
+      content: command,
+    });
     sendJson(ws, {
       kind: 'chat_send_ack',
       sessionId,

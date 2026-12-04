@@ -8,6 +8,7 @@ export { chatGroupsDb } from '@/modules/database/repositories/chat-groups.js';
 export { chatMessageQueueDb, type StoredQueuedChatMessage } from '@/modules/database/repositories/chat-message-queue.js';
 // chatRunsDb: журнал ходов — терминальный исход каждого хода на диске (WebSocket: реестр, подписка; server/index.ts: сверка при старте).
 export { chatRunsDb, type StoredChatRun, type StoredRunPendingMessage } from '@/modules/database/repositories/chat-runs.js';
+export { chatMessagesDb, type StoredChatMessage } from '@/modules/database/repositories/chat-messages.js';
 export { credentialsDb } from '@/modules/database/repositories/credentials.js';
 export { githubTokensDb } from '@/modules/database/repositories/github-tokens.js';
 export { invitesDb } from '@/modules/database/repositories/invites.js';

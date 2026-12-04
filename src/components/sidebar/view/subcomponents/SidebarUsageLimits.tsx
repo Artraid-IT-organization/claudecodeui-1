@@ -107,12 +107,17 @@ export default function SidebarUsageLimits() {
         modelName: null,
         expired: limit.expired,
       }));
-    const blocked = codexAccount.usageAllowed === false;
+    // `hasCredits:false` сам по себе работу не останавливает — это платёжный
+    // резерв ПОВЕРХ окон, а не сама квота (04.12: кредитов нет, но
+    // ordinaryUsageAllowed=true и окна свободны). Блокирует только
+    // usageAllowed=false / достигнутый лимит; отсутствие кредитов тогда —
+    // пояснение «запасного ресурса нет», а не самостоятельная тревога.
+    const blocked = codexAccount.usageAllowed === false || Boolean(codexAccount.reachedType);
     const banner = blocked
-      ? t('usage.codexBlocked', { defaultValue: 'Лимит Codex исчерпан — работа недоступна до сброса' })
-      : codexAccount.credits?.hasCredits === false
-        ? t('usage.codexCreditsOut', { defaultValue: 'Кредиты подписки исчерпаны' })
-        : null;
+      ? codexAccount.credits?.hasCredits === false
+        ? t('usage.codexBlockedNoCredits', { defaultValue: 'Лимит Codex исчерпан, кредитов для продолжения нет — работа до сброса окна' })
+        : t('usage.codexBlocked', { defaultValue: 'Лимит Codex исчерпан — работа недоступна до сброса' })
+      : null;
     if (codexRows.length === 0 && !banner) {
       return null;
     }

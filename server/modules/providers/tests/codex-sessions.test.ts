@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 
-import { closeConnection, initializeDatabase, sessionsDb } from '@/modules/database/index.js';
+import { chatMessagesDb, closeConnection, initializeDatabase, sessionsDb } from '@/modules/database/index.js';
 import { CodexSessionSynchronizer } from '@/modules/providers/list/codex/codex-session-synchronizer.provider.js';
 import { CodexSessionsProvider } from '@/modules/providers/list/codex/codex-sessions.provider.js';
 
@@ -369,6 +369,52 @@ test('Codex history does not double-count prompts written in both old and new fo
       const userTexts = history.messages.filter((m) => m.role === 'user').map((m) => m.content);
 
       assert.deepEqual(userTexts, [promptText, promptText]);
+    });
+  } finally {
+    restoreHomeDir();
+    await rm(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test('Codex history restores accepted prompts missing from the transcript (chat_messages backstop)', { concurrency: false }, async () => {
+  const tempRoot = await mkdtemp(path.join(os.tmpdir(), 'codex-history-backstop-'));
+  const workspacePath = path.join(tempRoot, 'workspace');
+  await mkdir(workspacePath, { recursive: true });
+  const restoreHomeDir = patchHomeDir(tempRoot);
+
+  try {
+    const providerSessionId = 'codex-backstop-1';
+    const sessionsDir = path.join(tempRoot, '.codex', 'sessions', '2026', '12', '04');
+    await mkdir(sessionsDir, { recursive: true });
+    const transcriptPath = path.join(sessionsDir, `rollout-${providerSessionId}.jsonl`);
+    // Транскрипт «старый»: только один промпт, второй потерян (ран умер до
+    // записи, как у Дениса при обрыве кредитов).
+    await writeFile(transcriptPath, `${[
+      JSON.stringify({ type: 'session_meta', payload: { id: providerSessionId, cwd: workspacePath, cli_version: '0.146.0' } }),
+      JSON.stringify({ timestamp: '2026-12-04T12:00:00.000Z', type: 'event_msg', payload: { type: 'user_message', message: 'Первый вопрос' } }),
+      JSON.stringify({ timestamp: '2026-12-04T12:00:10.000Z', type: 'response_item', payload: { type: 'message', role: 'assistant', phase: 'final_answer', content: [{ type: 'output_text', text: 'Ответ' }] } }),
+    ].join('\n')}\n`, 'utf8');
+
+    await withIsolatedDatabase(async () => {
+      const appSessionId = sessionsDb.createSession(providerSessionId, 'codex', workspacePath, 'test', undefined, undefined, transcriptPath);
+
+      // Платформа приняла ОБА сообщения: первое в транскрипте есть (дубля не
+      // будет), второго нет — его строка придёт из chat_messages.
+      chatMessagesDb.recordUserMessage({
+        clientMessageId: 'cm_1', sessionId: appSessionId, provider: 'codex', content: 'Первый вопрос',
+      });
+      chatMessagesDb.recordUserMessage({
+        clientMessageId: 'cm_2', sessionId: appSessionId, provider: 'codex', content: 'Второй, потерянный вопрос',
+      });
+      // Повтор того же clientMessageId — идемпотентность записи.
+      chatMessagesDb.recordUserMessage({
+        clientMessageId: 'cm_2', sessionId: appSessionId, provider: 'codex', content: 'Второй, потерянный вопрос',
+      });
+
+      const history = await new CodexSessionsProvider().fetchHistory(appSessionId);
+      const userTexts = history.messages.filter((m) => m.role === 'user').map((m) => m.content);
+
+      assert.deepEqual(userTexts, ['Первый вопрос', 'Второй, потерянный вопрос']);
     });
   } finally {
     restoreHomeDir();
