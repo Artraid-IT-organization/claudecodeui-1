@@ -4,7 +4,8 @@ import { useTranslation } from 'react-i18next';
 import { useCodexAccount, useSelectedChatProvider } from '../../../../hooks/useCodexAccount';
 import { api } from '../../../../utils/api';
 
-import { UsageLimitsView, type UsageLimitsPayload, type UsageLimit } from './UsageLimitsView';
+import CodexUsageDialog from './CodexUsageDialog';
+import { UsageLimitsView, type UsageLimitsPayload } from './UsageLimitsView';
 
 /**
  * Сервер берёт проценты у Anthropic (как `/usage`) и держит их минуту,
@@ -23,15 +24,8 @@ const VISIBLE_KINDS = ['session', 'weekly_all'];
  * Числа даёт сервер (`GET /api/user/usage-limits`: официальный запрос по входу
  * именно этого пользователя, запасной путь — кэш CLI). Окно, которое уже
  * сбросилось, не показывается вовсе: лучше ничего, чем неверное число.
- * Показывается только при выбранном Claude — у Devin и Codex таких окон нет.
- */
-function codexSeverity(percent: number): string {
-  return percent >= 100 ? 'critical' : percent >= 75 ? 'warning' : 'normal';
-}
-
-/**
- * Панель «Расход»: окна выбранного помощника — 5 ч и неделя.
  *
+ * Панель «Расход»: окна выбранного помощника — 5 ч и неделя.
  * Claude — `GET /api/user/usage-limits` (официальный запрос по входу).
  * Codex — `useCodexAccount` (`account/rateLimits/read` через app-server):
  * кроме процентов там `ordinaryUsageAllowed` и `credits`, то есть видно и
@@ -91,44 +85,15 @@ export default function SidebarUsageLimits() {
     return () => document.removeEventListener('visibilitychange', onVisible);
   }, [load]);
 
-  // Codex: окна того же вида из `account/rateLimits/read` + флаг «работать
-  // нельзя», который проценты окон сами по себе не показывают.
+  // Codex: тонкая кнопка → модалка по центру с окнами 5 ч / неделя,
+  // кредитами и флагом «работать нельзя» (`account/rateLimits/read` через
+  // app-server). Процент окна сам по себе доступность не показывает
+  // (инцидент Дениса 04.12.26: работа стояла при 97%).
   if (isCodexSelected) {
     if (!codexAccount?.available) {
       return null;
     }
-    const codexRows: UsageLimit[] = (codexAccount.limits ?? [])
-      .filter((limit) => !limit.expired && VISIBLE_KINDS.includes(limit.kind))
-      .map((limit) => ({
-        kind: limit.kind,
-        percent: limit.percent,
-        severity: codexSeverity(limit.percent),
-        resetsAt: limit.resetsAt,
-        modelName: null,
-        expired: limit.expired,
-      }));
-    // `hasCredits:false` сам по себе работу не останавливает — это платёжный
-    // резерв ПОВЕРХ окон, а не сама квота (04.12: кредитов нет, но
-    // ordinaryUsageAllowed=true и окна свободны). Блокирует только
-    // usageAllowed=false / достигнутый лимит; отсутствие кредитов тогда —
-    // пояснение «запасного ресурса нет», а не самостоятельная тревога.
-    const blocked = codexAccount.usageAllowed === false || Boolean(codexAccount.reachedType);
-    const banner = blocked
-      ? codexAccount.credits?.hasCredits === false
-        ? t('usage.codexBlockedNoCredits', { defaultValue: 'Лимит Codex исчерпан, кредитов для продолжения нет — работа до сброса окна' })
-        : t('usage.codexBlocked', { defaultValue: 'Лимит Codex исчерпан — работа недоступна до сброса' })
-      : null;
-    if (codexRows.length === 0 && !banner) {
-      return null;
-    }
-    return (
-      <UsageLimitsView
-        rows={codexRows}
-        fetchedAtMs={codexAccount.fetchedAtMs}
-        t={t}
-        banner={banner}
-      />
-    );
+    return <CodexUsageDialog account={codexAccount} />;
   }
 
   if (!isClaudeSelected || !hasRows) {
