@@ -134,9 +134,40 @@ export function providerSpaceOf(provider: string | null | undefined): ProviderSp
 
 export function scopeProjectsToProvider(
   projects: Project[],
-  space: ProviderSpace,
+  space: ProviderSpace | undefined,
   serverScope?: ServerScope,
 ): Project[] {
+  // Без среза по помощнику (undefined) панель показывает все чаты вместе —
+  // единый список по решению владельца 02.12.26: переключение Codex/Devin в
+  // меню аккаунтов выбирает мозг НОВОГО чата, а не прячет чужие переписки.
+  if (space === undefined) {
+    return projects.map((project) => {
+      const allSessions = project.sessions ?? [];
+      if (!serverScope) {
+        return project;
+      }
+      // «Есть ли ещё» считается суммой всех корзин помощников этого блока —
+      // scopeTotals ключами `${providerBucket}:${serverScope}`.
+      const totals = project.sessionMeta?.scopeTotals ?? {};
+      const suffix = `:${serverScope}`;
+      const scopedTotal = Object.entries(totals).reduce<number>(
+        (sum, [key, value]) => (key.endsWith(suffix) ? sum + value : sum),
+        0,
+      );
+      const hasScopedTotals = Object.keys(totals).some((key) => key.endsWith(suffix));
+      if (!hasScopedTotals) {
+        return project;
+      }
+      return {
+        ...project,
+        sessionMeta: {
+          hasMore: allSessions.length < scopedTotal,
+          total: scopedTotal,
+          scopeTotals: project.sessionMeta?.scopeTotals,
+        },
+      };
+    });
+  }
   return projects.map((project) => {
     const allSessions = project.sessions ?? [];
     // Чаты закреплённого проекта («Промпты») живут в пространстве Devin при

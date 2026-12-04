@@ -10,6 +10,7 @@ import type { RealtimeClientConnection, ServerScope } from '@/shared/types.js';
 import {
   AppError,
   PINNED_PROJECT_PROVIDERS,
+  canSeeSharedHostSessions,
   isCodexAllowedForWebUser,
   isPlatformOwnerWebUser,
   normalizeProjectPath,
@@ -187,7 +188,7 @@ function readProjectSessionsIncludingArchived(projectPath: string): ProjectSessi
     || isCodexAllowedForWebUser(requestContext.userId);
   const rows = sessionsDb.getSessionsByProjectPathIncludingArchived(
     projectPath,
-    canUseCodex ? 'shared-codex' : 'hide-codex',
+    canSeeSharedHostSessions(requestContext?.userId) ? 'shared-codex' : 'hide-codex',
   ) as SessionRepositoryRow[];
 
   return {
@@ -208,7 +209,7 @@ function readProjectSessionsPageByPath(
   const requestContext = getRequestRuntimeContext();
   const canUseCodex = requestContext === undefined
     || isCodexAllowedForWebUser(requestContext.userId);
-  const accountVisibility = canUseCodex ? 'shared-codex' : 'hide-codex';
+  const accountVisibility = canSeeSharedHostSessions(requestContext?.userId) ? 'shared-codex' : 'hide-codex';
   const scope = { providerSpace: options.providerSpace, serverScope: options.serverScope };
   const rows = sessionsDb.getSessionsByProjectPathPage(
     projectPath,
@@ -240,9 +241,7 @@ function providerBucket(provider: string): 'codex' | 'devin' | 'claude' {
 
 function readProjectSessionScopeTotals(projectPath: string): Record<string, number> {
   const requestContext = getRequestRuntimeContext();
-  const canUseCodex = requestContext === undefined
-    || isCodexAllowedForWebUser(requestContext.userId);
-  const accountVisibility = canUseCodex ? 'shared-codex' : 'hide-codex';
+  const accountVisibility = canSeeSharedHostSessions(requestContext?.userId) ? 'shared-codex' : 'hide-codex';
   const rows = sessionsDb.countSessionsByProjectPathGrouped(projectPath, accountVisibility);
   // Закреплённый проект («Промпты») целиком живёт в пространстве Devin —
   // счётчики кладём в его корзину при любом провайдере сессии, иначе
@@ -366,9 +365,7 @@ export async function getProjectsWithSessions(
   // отвечал секундами (14.10.26). Один запрос на всё — и порядок не меняется.
   const projectPaths = projectRows.map((r) => r.project_path);
   const requestContext = getRequestRuntimeContext();
-  const canUseCodex = requestContext === undefined
-    || isCodexAllowedForWebUser(requestContext.userId);
-  const visibility = canUseCodex ? 'shared-codex' : 'hide-codex';
+  const visibility = canSeeSharedHostSessions(requestContext?.userId) ? 'shared-codex' : 'hide-codex';
   const pagination = normalizeSessionPagination({
     limit: options.sessionsLimit,
     offset: options.sessionsOffset,

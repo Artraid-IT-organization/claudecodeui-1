@@ -173,6 +173,7 @@ router.post(
       projectPath,
       customName,
       serverScope: normalizeServerScope(requestBody.serverScope),
+      createdByUserId: getRequestRuntimeContext()?.userId != null ? Number(getRequestRuntimeContext()?.userId) : null,
     });
 
     res.json({

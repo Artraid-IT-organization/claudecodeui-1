@@ -107,7 +107,9 @@ CREATE TABLE IF NOT EXISTS projects (
     isArchived BOOLEAN DEFAULT 0,
     -- Какому серверу принадлежит папка: 'main' (этот) или 'second' (второй
     -- блок верхней панели). Значение по умолчанию для чатов внутри папки.
-    server_scope TEXT NOT NULL DEFAULT 'main'
+    server_scope TEXT NOT NULL DEFAULT 'main',
+    -- Кто завёл папку (веб-пользователь); NULL — папка владельца/старой эры.
+    created_by_user_id INTEGER
 );
 `;
 
@@ -303,6 +305,7 @@ CREATE TABLE IF NOT EXISTS devin_connections (
     xdg_data_home TEXT NOT NULL UNIQUE,
     health_status TEXT NOT NULL DEFAULT 'unknown',
     cooldown_until DATETIME,
+    paid_quota_since DATETIME,
     last_error TEXT,
     last_health_check_at DATETIME,
     account_email TEXT,

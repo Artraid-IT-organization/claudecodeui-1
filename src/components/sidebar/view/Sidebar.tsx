@@ -117,7 +117,9 @@ function Sidebar({
   // Панель показывает дела одного блока за раз (правило отбора — в
   // scopeProjectsToServer, общее с главным экраном).
   // Сверху — отбор по помощнику: чаты Codex и чаты Claude не мешаются.
-  const providerSpace = providerSpaceOf(useSelectedChatProvider());
+  // Единый список: чаты всех помощников вместе (владелец 02.12.26) — см.
+  // useSidebarController. Выбор в меню аккаунтов остаётся про новые чаты.
+  const providerSpace = undefined;
   const scopedProjects = useMemo(
     () => scopeProjectsToProvider(
       scopeProjectsToServer(projects, serverScope, Boolean(secondServerLabel)),

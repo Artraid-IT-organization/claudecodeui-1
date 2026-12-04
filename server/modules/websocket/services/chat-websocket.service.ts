@@ -353,6 +353,11 @@ async function handleChatSend(
     return;
   }
 
+  // Write-ahead сработал: раз сообщение доехало через сокет — серверная
+  // страховочная копия первого сообщения больше не нужна (иначе при
+  // открытии чата клиент отправил бы её повторно).
+  sessionsDb.clearPendingFirstMessage(sessionId);
+
   let provider = session.provider as LLMProvider;
 
   // Чат привязанного проекта («Промпты»): человек выбрал другого помощника
@@ -1131,6 +1136,7 @@ async function handleChatAbort(
     return;
   }
 
+  chatRunRegistry.markAbortRequested(sessionId);
   const success = await dependencies.runtime.abort(run.provider, sessionId);
 
   chatRunRegistry.completeRun(sessionId, {

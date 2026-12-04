@@ -21,6 +21,7 @@ function devinConnectionStatus(connection: DevinConnectionOption): string {
     const time = new Date(cooldownEnd).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
     return `лимит до ${time}`;
   }
+  if (connection.paidQuotaExhausted) return 'платная квота исчерпана';
   return 'Devin';
 }
 
@@ -69,10 +70,13 @@ export default function SidebarAccountSwitcher({
   // Каналы Devin — все подключённые аккаунты (владелец); новый появился в реестре — появился и тут.
   const { connections: devinConnections, reload: reloadDevinConnections } = useDevinConnections();
   const selectedDevinId = useSelectedDevinConnectionId();
-  const devinSelected = selectedProvider === 'devin' && devinConnections.length > 0;
-  const nonClaudeSelected = codexSelected || devinSelected;
+  const devinSelected = selectedProvider === 'devin';
   const selectedDevin = devinConnections.find((connection) => connection.id === selectedDevinId) ?? null;
-  const canSwitch = available.length + (codexReady ? 1 : 0) + devinConnections.length > 1;
+  // У не-владельца реестр каналов пуст (endpoint админки отдаёт 403), но
+  // корпоративный Devin работает и для него — считаем его обобщённым пунктом,
+  // иначе меню сворачивалось в немой бейдж и до Codex было не добраться.
+  const devinEntryCount = Math.max(devinConnections.length, 1);
+  const canSwitch = available.length + (codexReady ? 1 : 0) + devinEntryCount > 1;
   // Один и тот же ящик бывает у двух каналов (личный и серверный путь к одной
   // подписке). Без пометки имени канала два одинаковых email выглядят дублем.
   const duplicatedDevinEmails = new Set(
@@ -156,7 +160,7 @@ export default function SidebarAccountSwitcher({
       ? 'flex w-full items-center gap-3 rounded-xl border border-violet-300/60 bg-violet-50/80 px-3.5 py-2 dark:border-violet-700/40 dark:bg-violet-900/15'
       : 'flex w-full items-center gap-2.5 rounded-lg border border-violet-300/60 bg-violet-50/80 px-2.5 py-2 dark:border-violet-700/40 dark:bg-violet-900/15';
 
-  if (hideWithoutEmail && !activeEmail) {
+  if (hideWithoutEmail && !activeEmail && !codexReady && !devinSelected) {
     return null;
   }
 
@@ -181,7 +185,7 @@ export default function SidebarAccountSwitcher({
         onClick={openMenu}
         aria-haspopup="menu"
         aria-expanded={isOpen}
-        title="Чья подписка оплачивает ответы агента. Нажмите — выбрать другой аккаунт или канал (Devin, Codex, Claude)."
+        title="Чья подписка оплачивает ответы агента. Нажмите — выбрать другой аккаунт или канал (Devin, Codex)."
         className={`${shell} transition-colors hover:bg-violet-100/80 active:scale-[0.99] dark:hover:bg-violet-900/25`}
       >
         {badgeInner}
@@ -199,38 +203,24 @@ export default function SidebarAccountSwitcher({
                 <div className="border-b border-border/60 px-3 py-2 text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
                   Ваши аккаунты
                 </div>
-                {available.map((account) => {
-                  const isActive = account.slot === activeSlot && !codexSelected && !devinSelected;
-                  const isBusy = pendingSlot === account.slot;
-                  return (
-                    <button
-                      key={account.slot}
-                      type="button"
-                      role="menuitem"
-                      disabled={isActive || pendingSlot !== null}
-                      onClick={() => {
-                        if (nonClaudeSelected) switchChatProvider('claude');
-                        if (account.slot === activeSlot) {
-                          // Слот уже этот — вернуться с Codex на Claude.
-                          setIsOpen(false);
-                          return;
-                        }
-                        void activateSlot(account.slot);
-                      }}
-                      className="flex w-full items-center gap-2 px-3 py-2.5 text-left text-sm transition-colors hover:bg-accent/60 disabled:cursor-default"
-                    >
-                      <span className="flex h-4 w-4 flex-shrink-0 items-center justify-center">
-                        {isActive && <Check className="h-4 w-4 text-green-600 dark:text-green-400" />}
-                      </span>
-                      <span className="min-w-0 flex-1 truncate">
-                        {account.email ?? `Account ${account.slot}`}
-                      </span>
-                      {isBusy
-                        ? <span className="text-xs text-muted-foreground">…</span>
-                        : <span className="flex-shrink-0 text-[10px] text-muted-foreground">Claude</span>}
-                    </button>
-                  );
-                })}
+                {devinConnections.length === 0 && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      reportProviderProbe('prov-menu', { to: 'devin', conn: 0, cur: selectedProvider });
+                      selectDevinConnection(0);
+                      setIsOpen(false);
+                    }}
+                    className="flex w-full items-center gap-2 px-3 py-2.5 text-left text-sm transition-colors hover:bg-accent/60"
+                  >
+                    <span className="flex h-4 w-4 flex-shrink-0 items-center justify-center">
+                      {devinSelected && selectedDevinId === null && <Check className="h-4 w-4 text-green-600 dark:text-green-400" />}
+                    </span>
+                    <span className="min-w-0 flex-1 truncate">Devin</span>
+                    <span className="flex-shrink-0 text-[10px] text-muted-foreground">корпоративный</span>
+                  </button>
+                )}
                 {devinConnections.map((connection) => {
                   const isActive = devinSelected && connection.id === selectedDevinId;
                   return (
@@ -255,11 +245,9 @@ export default function SidebarAccountSwitcher({
                     </button>
                   );
                 })}
-                {devinConnections.length > 0 && (
-                  <div className="px-3 pb-2 pt-0.5 text-[10px] leading-snug text-muted-foreground">
-                    Подписка Devin платит за следующий ответ — и в новом, и в открытом чате. Кончился лимит — чат сам продолжится на другой.
-                  </div>
-                )}
+                <div className="px-3 pb-2 pt-0.5 text-[10px] leading-snug text-muted-foreground">
+                  Подписка Devin платит за следующий ответ — и в новом, и в открытом чате. Кончился лимит — чат сам продолжится на другой.
+                </div>
                 {codexReady && (
                   <button
                     type="button"

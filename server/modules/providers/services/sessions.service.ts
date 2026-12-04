@@ -17,6 +17,7 @@ import { getActiveAccountDir } from '@/shared/session-scope.js';
 import { ensureJpegForHeic } from '@/shared/image-attachments.js';
 import {
   AppError,
+  canSeeSharedHostSessions,
   isCodexAllowedForWebUser,
   isPlatformOwnerWebUser,
   normalizeServerScope,
@@ -288,7 +289,7 @@ export const sessionsService = {
       // внутри hide-codex (sessions.db.ts), пустоту отдавать нельзя.
       return { conversations: [], total: 0, hasMore: false };
     }
-    const accountVisibility = canUseCodex ? 'shared-codex' : 'hide-codex';
+    const accountVisibility = canSeeSharedHostSessions(requestContext?.userId) ? 'shared-codex' : 'hide-codex';
     const page = sessionsDb.getRecentSessionsPage(
       limit,
       offset,
@@ -414,6 +415,11 @@ export const sessionsService = {
     const sessionId = randomUUID();
     const sessionName = buildCloudCliSessionName(initialMessage);
     sessionsDb.createAppSession(sessionId, pinnedBrain.provider, normalizedProjectPath, sessionName);
+    // Write-ahead: первое сообщение хранится на сервере с момента создания
+    // строки — вкладка может умереть до отправки по сокету, текст не потерян.
+    if (initialMessage.trim()) {
+      sessionsDb.setPendingFirstMessage(sessionId, initialMessage);
+    }
     if (pinnedBrain.model) {
       sessionsDb.setSessionModel(sessionId, pinnedBrain.model);
     }
@@ -434,6 +440,22 @@ export const sessionsService = {
    * поэтому чат остаётся тем же самым, его можно продолжить и вернуть
    * обратно одним нажатием.
    */
+  /**
+   * Страховочная копия первого сообщения (write-ahead) — читает только
+   * владелец строки, guard общий с остальными чтениями сессии.
+   */
+  getPendingFirstMessage(sessionId: string): string | null {
+    const session = sessionsDb.getSessionById(sessionId);
+    if (!session) {
+      throw new AppError(`Session "${sessionId}" was not found.`, {
+        code: 'SESSION_NOT_FOUND',
+        statusCode: 404,
+      });
+    }
+    assertSessionReadable(session);
+    return sessionsDb.getPendingFirstMessage(sessionId);
+  },
+
   setSessionServerScope(sessionId: string, serverScope: ServerScope | null): { serverScope: ServerScope | null } {
     const session = sessionsDb.getSessionById(sessionId);
     if (!session) {
@@ -705,10 +727,8 @@ export const sessionsService = {
    */
   listArchivedSessions(): ArchivedSessionListItem[] {
     const requestContext = getRequestRuntimeContext();
-    const canUseCodex = requestContext === undefined
-      || isCodexAllowedForWebUser(requestContext.userId);
     const archivedSessions = sessionsDb.getArchivedSessions(
-      canUseCodex ? 'shared-codex' : 'hide-codex',
+      canSeeSharedHostSessions(requestContext?.userId) ? 'shared-codex' : 'hide-codex',
     );
     const projectCache = new Map<string, ReturnType<typeof projectsDb.getProjectPath>>();
 

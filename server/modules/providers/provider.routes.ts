@@ -393,11 +393,20 @@ const isDevinSessionRowVisible = (row: { account_dir?: string | null; initiated_
   return row.account_dir != null && row.account_dir === getActiveAccountDir();
 };
 
-// Админка каналов — строго владельцу; идёт первой, чтобы /devin/connections
-// не перехватывался общим правилом ниже.
-router.use('/devin/connections', (_req: Request, _res: Response, next: express.NextFunction) => {
+// Админка каналов (создание/правка/удаление/креды) — строго владельцу; идёт
+// первой, чтобы /devin/connections не перехватывался общим правилом ниже.
+// Чтение списка — всем пользователям: сотрудник видит состояние подписок
+// («лимит до …») и переключается сам, как владелец (решение владельца
+// 03.12.26 — скрытие состояния подписок мешало контролировать ситуацию;
+// до этого список был owner-only и меню сотрудника сворачивалось в одну
+// обобщённую строку «корпоративный»). Секретов в выдаче нет — toView
+// отдаёт метаданные и здоровье, креды лежат в файлах каналов.
+router.use('/devin/connections', (req: Request, _res: Response, next: express.NextFunction) => {
   try {
-    assertDevinAdminAccess();
+    const isCollectionRead = req.method === 'GET' && (req.path === '/' || req.path === '');
+    if (!isCollectionRead) {
+      assertDevinAdminAccess();
+    }
     next();
   } catch (error) {
     next(error);
@@ -927,6 +936,21 @@ router.post(
     const initialMessage = typeof body.initialMessage === 'string' ? body.initialMessage : '';
     const result = await sessionsService.createAppSession(provider, projectPath, initialMessage, getRequestRuntimeContext()?.userId);
     res.status(201).json(createApiSuccessResponse(result));
+  }),
+);
+
+/**
+ * Страховочная копия первого сообщения (write-ahead): клиент открывает
+ * чат, видит его пустым и забирает недоставленный текст для повторной
+ * отправки. Отдаётся только владельцу строки — обычный gate сессии.
+ */
+router.get(
+  '/sessions/:sessionId/pending-first-message',
+  asyncHandler(async (req: Request, res: Response) => {
+    const sessionId = String(req.params.sessionId ?? '');
+    res.json(createApiSuccessResponse({
+      pendingFirstMessage: sessionsService.getPendingFirstMessage(sessionId),
+    }));
   }),
 );
 

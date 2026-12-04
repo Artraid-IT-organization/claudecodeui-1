@@ -15,6 +15,7 @@ import SidebarFooter from './SidebarFooter';
 import SidebarHeader from './SidebarHeader';
 import { type SidebarProjectListProps } from './SidebarProjectList';
 import SidebarProjectSessions from './SidebarProjectSessions';
+import SidebarProjectsSection from './SidebarProjectsSection';
 import SidebarPromptsPinned from './SidebarPromptsPinned';
 import SidebarRecentConversations from './SidebarRecentConversations';
 import SidebarUsageLimits from './SidebarUsageLimits';
@@ -225,6 +226,32 @@ export default function SidebarContent({
     () => resolveMainChatProject(projectListProps.projects, serverScope),
     [projectListProps.projects, serverScope],
   );
+  /*
+   * Проекты — раскрывающиеся папки в общей ленте, над недавними (владелец
+   * 30.11.26, образец — панель Artraid AI). Плоская лента без папок была
+   * требованием Егора 14.10.26 — смена владельца продукта отменяет её:
+   * «текущий ui не позволяет тупо работать с проектами».
+   *
+   * В секцию не идут: основная папка обычных чатов (её чаты и есть лента
+   * недавних), служебные «Промпты» (своя закреплённая панель), папки чужого
+   * блока. Чаты показанных папок вычитаются из ленты недавних — один чат
+   * не живёт в двух местах. При поиске секция прячется, а лента не режется:
+   * иначе чаты папок выпадали бы из результатов.
+   */
+  const sidebarProjects = useMemo(() => {
+    return projectListProps.projects.filter((candidate) => {
+      if ((candidate.serverScope ?? 'main') !== serverScope) return false;
+      if (isPromptsProject(candidate)) return true; // «Промпты» — первая строка секции (владелец 02.12.26)
+      if (newChatProject && candidate.projectId === newChatProject.projectId) return false;
+      return true;
+    });
+  }, [projectListProps.projects, serverScope, promptsProject, newChatProject]);
+
+  const sidebarProjectIds = useMemo(
+    () => new Set(sidebarProjects.map((candidate) => candidate.projectId)),
+    [sidebarProjects],
+  );
+
   const [promptsExpanded, setPromptsExpanded] = useState(readPromptsPinnedExpanded);
   const togglePromptsExpanded = () => {
     setPromptsExpanded((previous) => {
@@ -347,18 +374,11 @@ export default function SidebarContent({
 
       <SidebarUsageLimits />
 
-      {searchMode === 'projects' && promptsProject && (
-        <SidebarPromptsPinned
-          project={promptsProject}
-          expanded={promptsExpanded}
-          onToggle={togglePromptsExpanded}
-        />
-      )}
 
       {/* Кнопка «Новый чат» прячется, пока открыта панель «Промптов»: там
           своя «Новый сеанс», и две одинаковые кнопки подряд Егору неудобны
           (15.10.26: «должно оставаться что-то одно»). */}
-      {searchMode === 'projects' && newChatProject && !promptsExpanded && (
+      {searchMode === 'projects' && newChatProject && (
         <div className="flex-shrink-0 px-2 pb-1.5 pt-1.5 md:px-2.5">
           <button
             type="button"
@@ -643,47 +663,29 @@ export default function SidebarContent({
           // «Промпты», если секция развёрнута (её шапка закреплена над
           // областью прокрутки, строкой выше).
           <div className="pb-safe-area-inset-bottom">
-            {promptsExpanded && promptsProject && (
-              /* Раскрытая панель «Промптов» отделена янтарной рамкой в цвет
-                 звёздочки: чаты внутри такие же карточки, как общая лента,
-                 и без обводки панель сливалась с ней (Егор 15.10.26). */
-              <div className="mx-1 mb-1 rounded-lg border border-amber-500/30 bg-amber-500/[0.04]">
-                <SidebarProjectSessions
-                  flat
-                  project={promptsProject}
-                  isExpanded={true}
-                  sessions={projectListProps.getProjectSessions(promptsProject)}
-                  selectedSession={projectListProps.selectedSession}
-                  initialSessionsLoaded={projectListProps.initialSessionsLoaded.has(promptsProject.projectId)}
-                  hasMoreSessions={Boolean(promptsProject.sessionMeta?.hasMore)}
-                  isLoadingMoreSessions={projectListProps.loadingMoreProjects.has(promptsProject.projectId)}
-                  activeSessions={projectListProps.activeSessions}
-                  attentionSessionIds={projectListProps.attentionSessionIds}
-                  currentTime={projectListProps.currentTime}
-                  editingSession={projectListProps.editingSession}
-                  editingSessionName={projectListProps.editingSessionName}
-                  onEditingSessionNameChange={projectListProps.onEditingSessionNameChange}
-                  onStartEditingSession={projectListProps.onStartEditingSession}
-                  onCancelEditingSession={projectListProps.onCancelEditingSession}
-                  onSaveEditingSession={projectListProps.onSaveEditingSession}
-                  onProjectSelect={projectListProps.onProjectSelect}
-                  onSessionSelect={projectListProps.onSessionSelect}
-                  onDeleteSession={projectListProps.onDeleteSession}
-                  onLoadMoreSessions={projectListProps.onLoadMoreSessions}
-                  onNewSession={projectListProps.onNewSession}
-                  searchQuery={searchFilter}
-                  t={t}
-                />
-              </div>
+
+            {sidebarProjects.length > 0 && (
+              <SidebarProjectsSection
+                projects={sidebarProjects}
+                projectListProps={projectListProps}
+                searchQuery={searchFilter}
+                t={t}
+              />
             )}
             <SidebarRecentConversations
-              conversations={visibleConversations}
+              conversations={searchFilter.trim()
+                ? visibleConversations
+                : visibleConversations.filter((conversation) =>
+                    !conversation.projectId || !sidebarProjectIds.has(conversation.projectId))}
               internalShown={showInternalChats}
               onToggleInternal={searchFilter.trim() ? undefined : onToggleInternalChats}
               searchQuery={searchFilter}
               searching={isSearching}
               projects={projectListProps.projects}
-              total={searchFilter.trim() ? visibleConversations.length : recentConversationsTotal}
+              total={searchFilter.trim()
+                ? visibleConversations.length
+                : visibleConversations.filter((conversation) =>
+                    !conversation.projectId || !sidebarProjectIds.has(conversation.projectId)).length}
               hasMore={recentConversationsHasMore && !searchFilter.trim()}
               isLoading={isRecentConversationsLoading}
               isLoadingMore={isLoadingMoreRecentConversations}

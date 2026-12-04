@@ -139,7 +139,10 @@ export function useSidebarController({
   const paletteOps = usePaletteOps();
   // Открытый блок верхней панели: по нему делится и архив.
   const [serverScope] = useServerScope();
-  const providerSpace = providerSpaceOf(useSelectedChatProvider());
+  // Единый список чатов всех помощников (владелец 02.12.26): выбор в меню
+  // аккаунтов направляет новые чаты, а лента и папки показывают переписку
+  // вместе — иначе ушедшие в Codex пользователи теряли из виду чаты Devin.
+  const providerSpace = undefined;
   const [expandedProjects, setExpandedProjects] = useState<Set<string>>(new Set());
   const [editingProject, setEditingProject] = useState<string | null>(null);
   const [showNewProject, setShowNewProject] = useState(false);
@@ -770,6 +773,9 @@ export function useSidebarController({
       const sessionProject = archivedProjects.find(
         (project) => project.projectId === session.projectId,
       );
+      if (providerSpace === undefined) {
+        return true;
+      }
       if (sessionProject && isPromptsProject(sessionProject)) {
         return providerSpace === 'devin';
       }

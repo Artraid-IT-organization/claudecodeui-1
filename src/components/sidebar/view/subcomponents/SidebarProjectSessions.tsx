@@ -250,7 +250,7 @@ export default function SidebarProjectSessions({
     <div className={flat ? 'space-y-1' : 'ml-3 space-y-1 border-l border-border pl-3'}>
       <div className="px-3 pb-1 pt-1 md:hidden">
         <button
-          className="flex h-8 w-full items-center justify-center gap-2 rounded-md bg-primary text-xs font-medium text-primary-foreground transition-all duration-150 hover:bg-primary/90 active:scale-[0.98]"
+          className="flex h-8 w-full items-center justify-center gap-2 rounded-md border border-border/60 bg-muted/30 text-xs font-medium text-muted-foreground transition-all duration-150 hover:bg-accent hover:text-foreground active:scale-[0.98]"
           onClick={() => {
             onProjectSelect(project);
             onNewSession(project);
@@ -264,7 +264,7 @@ export default function SidebarProjectSessions({
       <Button
         variant="default"
         size="sm"
-        className="hidden h-8 w-full justify-start gap-2 bg-primary text-xs font-medium text-primary-foreground transition-colors hover:bg-primary/90 md:flex"
+        className="hidden h-8 w-full justify-start gap-2 border border-border/60 bg-muted/30 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground md:flex"
         onClick={() => onNewSession(project)}
       >
         <Plus className="h-3 w-3" />

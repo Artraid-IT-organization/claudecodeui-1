@@ -11,7 +11,7 @@
     "starred": "Избранное",
     "all": "Все",
     "untitledSession": "Безымянный сеанс",
-    "newSession": "Новый сеанс",
+    "newSession": "Новый чат",
     "codexSession": "Сеанс Codex",
     "fetchingProjects": "Получение ваших проектов и сеансов Claude",
     "projects": "проекты",
@@ -29,7 +29,7 @@
   },
   "sessions": {
     "title": "Сеансы",
-    "newSession": "Новый сеанс",
+    "newSession": "Новый чат",
     "deleteSession": "Удалить сеанс",
     "renameSession": "Переименовать сеанс",
     "noSessions": "Сеансов пока нет",

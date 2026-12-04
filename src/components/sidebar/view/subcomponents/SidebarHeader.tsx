@@ -159,12 +159,16 @@ export default function SidebarHeader({
     );
   };
 
-  const scopeTabs = (
+  // Без второго сервера строка режимов не рисуется вовсе: единственная
+  // кнопка «Проекты» ничего не переключала и путала — секция проектов и так
+  // всегда в ленте (владелец 02.12.26). С двумя серверами переключатель
+  // блоков остаётся как был.
+  const scopeTabs = secondServerLabel ? (
     <>
       {renderScopeButton('main', t('search.modeProjects'), Folder)}
-      {secondServerLabel ? renderScopeButton('second', secondServerLabel, Server) : null}
+      {renderScopeButton('second', secondServerLabel, Server)}
     </>
-  );
+  ) : null;
 
   const showSearchTools = (projectsCount > 0 || pulseSessionsCount > 0 || archivedSessionsCount > 0 || isArchivedSessionsLoading) && !isLoading;
   const searchPlaceholder = searchMode === 'archived'

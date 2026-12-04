@@ -3,8 +3,6 @@ import type { MainContentHeaderProps } from '../../types/types';
 import MobileMenuButton from './MobileMenuButton';
 import MainContentTitle from './MainContentTitle';
 import ConnectionStatus from './ConnectionStatus';
-import ChatGroupSelector from './ChatGroupSelector';
-import ChatPromptsMenu from './ChatPromptsMenu';
 
 export default function MainContentHeader({
   activeTab,
@@ -31,21 +29,12 @@ export default function MainContentHeader({
           terminalProjectName={terminalProjectName}
         />
         {/*
-          На этом месте раньше был переключатель пресетов. Егор попросил вместо
-          него группу чата и архив: это нужно каждый день, а пресеты — редко,
-          и включаются теперь в настройках.
+          Шапка разговора чистая (владелец 30.11.26): дропдауны «Промпты» и
+          «Без группы» убраны — два непонятных переключателя подряд читались
+          как противоречие и дубль, а место таким фичам в настройках, не у
+          пользователя перед глазами. Группы продолжают раскладываться
+          сервером сами; архивирование осталось в меню «…» строки чата.
         */}
-        {activeTab === 'chat' && !terminalTitle && (!isMobile || !selectedSession?.id) && (
-          <ChatPromptsMenu hasSession={Boolean(selectedSession?.id)} />
-        )}
-        {activeTab === 'chat' && !terminalTitle && (
-          <ChatGroupSelector
-            sessionId={selectedSession?.id ?? null}
-            sessionGroupId={selectedSession ? (selectedSession.groupId ?? null) : undefined}
-            onArchived={onSessionArchived}
-            onRestored={onSessionRestored}
-          />
-        )}
         <ConnectionStatus />
       </div>
     </header>

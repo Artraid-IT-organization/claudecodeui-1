@@ -474,6 +474,36 @@ const addProviderSessionIdMapping = (db: Database): void => {
  * the provider-native lookup for sessions the app has never sent on, so a
  * backfilled guess would only mask the real value.
  */
+/**
+ * Разовая миграция залипшей модели codex (02.12.26): до обновления бинаря
+ * каталог состоял из одних 5.6 — каждая запись 'gpt-5.6-sol' на строке сессии
+ * это не выбор человека, а осадок эпохи; после появления 6.x она побеждала
+ * каталожный дефолт, и чат молча работал на старой модели. Прогон одноразовый
+ * (флаг в app_config): осознанный выбор 5.6 после миграции не затирается.
+ */
+const migrateLegacyCodexSol56SessionModels = (db: Database): void => {
+  if (!tableExists(db, 'sessions') || !tableExists(db, 'app_config')) {
+    return;
+  }
+  const columns = (db.prepare('PRAGMA table_info(sessions)').all() as { name: string }[]).map((column) => column.name);
+  if (!columns.includes('model')) {
+    return;
+  }
+  const flagKey = 'migration_codex_56_models_done';
+  const already = db.prepare('SELECT value FROM app_config WHERE key = ?').get(flagKey) as { value: string } | undefined;
+  if (already) {
+    return;
+  }
+  const result = db.prepare(
+    `UPDATE sessions
+       SET model = 'gpt-6.2-sol'
+     WHERE provider = 'codex'
+       AND model = 'gpt-5.6-sol'`,
+  ).run();
+  db.prepare('INSERT OR REPLACE INTO app_config (key, value) VALUES (?, ?)').run(flagKey, '1');
+  console.log(`Running migration: legacy codex gpt-5.6-sol session models → gpt-6.2-sol (${result.changes} rows)`);
+};
+
 const addSessionModelColumn = (db: Database): void => {
   const sessionsTableInfo = getTableInfo(db, 'sessions');
   const columnNames = sessionsTableInfo.map((column) => column.name);
@@ -580,6 +610,15 @@ const addServerScopeColumns = (db: Database): void => {
       projectColumnNames,
       'server_scope',
       "TEXT NOT NULL DEFAULT 'main'"
+    );
+    // createProjectPath пишет владельца папки — на свежей базе столбца нет,
+    // а прод уже получил его из более ранней сборки. NULL = без владельца.
+    addColumnToTableIfNotExists(
+      db,
+      'projects',
+      projectColumnNames,
+      'created_by_user_id',
+      'INTEGER'
     );
   }
 
@@ -712,8 +751,26 @@ const ensureProjectsForSessionPaths = (db: Database): void => {
   `);
 };
 
+
+/**
+ * Добавляет `pending_first_message` — текст первого сообщения нового чата,
+ * записанный на сервере в момент создания строки (write-ahead 02.12.26:
+ * чат Винса умер в браузере до первой отправки, и на сервере не осталось
+ * ничего). Колонка очищается, когда первое сообщение реально доезжает
+ * через сокет; до тех пор клиент при открытии пустого чата может
+ * восстановить отправку с серверной копии.
+ */
+const addPendingFirstMessageColumn = (db: Database): void => {
+  if (!tableExists(db, 'sessions')) {
+    return;
+  }
+  const columnNames = getTableInfo(db, 'sessions').map((column) => column.name);
+  addColumnToTableIfNotExists(db, 'sessions', columnNames, 'pending_first_message', 'TEXT');
+};
+
 export const runMigrations = (db: Database) => {
   try {
+    addPendingFirstMessageColumn(db);
     const usersTableInfo = db.prepare('PRAGMA table_info(users)').all() as { name: string }[];
     const userColumnNames = usersTableInfo.map((column) => column.name);
 
@@ -758,6 +815,16 @@ export const runMigrations = (db: Database) => {
       'account_email',
       'TEXT',
     );
+    // 03.12.26: память «платная квота исчерпана» — платные ходы обходят мёртвые
+    // каналы, бесплатные SWE-2 продолжают ими пользоваться. Живёт сутки и
+    // самолечится: после реального сброса первый платный заход проходит.
+    addColumnToTableIfNotExists(
+      db,
+      'devin_connections',
+      (db.prepare('PRAGMA table_info(devin_connections)').all() as { name: string }[]).map((column) => column.name),
+      'paid_quota_since',
+      'TEXT',
+    );
     db.exec(LOGIN_TOKEN_ALIASES_TABLE_SCHEMA_SQL);
 
     db.exec(PROJECTS_TABLE_SCHEMA_SQL);
@@ -768,6 +835,7 @@ export const runMigrations = (db: Database) => {
     migrateLegacySessionNames(db);
     addProviderSessionIdMapping(db);
     addSessionModelColumn(db);
+    migrateLegacyCodexSol56SessionModels(db);
     addSessionEffortColumn(db);
     addSessionTitleSourceColumn(db);
     addSessionGroupColumns(db);

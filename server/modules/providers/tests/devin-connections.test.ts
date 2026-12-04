@@ -215,6 +215,22 @@ test('recordOutcome: usage quota of paid models does not pause the subscription;
     assert.equal(quotaRow.cooldown_until, null);
     assert.notEqual(quotaRow.health_status, 'rate_limited');
     assert.equal(devinConnectionsDb.isEligible(conn.id), true);
+    // 03.12.26: смерть платной квоты запоминается отдельно — канал не блокируется,
+    // но уходит в конец очереди выбора, а view показывает «платная квота исчерпана».
+    assert.ok(quotaRow.paid_quota_since, 'quota death must be remembered');
+    assert.equal(devinConnectionsService.listConnections().find((c) => c.id === conn.id)?.paidQuotaExhausted, true);
+    // Протухшая отметка (старше суток) не считается — квота могла сброситься.
+    getConnection().prepare("UPDATE devin_connections SET paid_quota_since = datetime('now', '-2 days') WHERE id = ?").run(conn.id);
+    assert.equal(devinConnectionsService.listConnections().find((c) => c.id === conn.id)?.paidQuotaExhausted, false);
+    getConnection().prepare("UPDATE devin_connections SET paid_quota_since = datetime('now') WHERE id = ?").run(conn.id);
+    // Порядок выбора: мёртвая платная квота — в конец очереди, даже при лучшем приоритете.
+    getConnection().prepare('UPDATE devin_connections SET priority = 0 WHERE id = ?').run(conn.id);
+    const alive = devinConnectionsDb.create({ name: 'alive', priority: 5, xdgDataHome: '/tmp/xdg-alive' });
+    assert.equal(devinConnectionsDb.pickAvailable()?.id, alive.id);
+    assert.equal(devinConnectionsDb.pickAvailableExcluding([alive.id])?.id, conn.id);
+    // Замена креды снимает и отметку квоты.
+    devinConnectionsDb.resetHealth(conn.id);
+    assert.equal(devinConnectionsDb.getById(conn.id)!.paid_quota_since, null);
     // Обычный лимит без срока — короткий отдых, повтор — удвоенный.
     const daily = devinConnectionsDb.create({ name: 'daily', xdgDataHome: '/tmp/xdg-daily' });
     devinConnectionsService.recordOutcome(daily.id, 'failed', 'Reached free model rate limit.');

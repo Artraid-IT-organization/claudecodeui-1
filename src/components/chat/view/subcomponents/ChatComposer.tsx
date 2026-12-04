@@ -98,6 +98,7 @@ interface ChatComposerProps {
   attachedFiles: File[];
   onRemoveAttachment: (index: number) => void;
   uploadingFiles: Map<string, number>;
+  isUploadingAttachments?: boolean;
   fileErrors: Map<string, string>;
   showFileDropdown: boolean;
   filteredFiles: MentionableFile[];
@@ -168,6 +169,7 @@ export default function ChatComposer({
   attachedFiles,
   onRemoveAttachment,
   uploadingFiles,
+  isUploadingAttachments = false,
   fileErrors,
   showFileDropdown,
   filteredFiles,
@@ -717,15 +719,15 @@ export default function ChatComposer({
                   ? false
                   : isRecording
                     ? false
-                    : isTranscribing
+                    : isTranscribing || isUploadingAttachments
                       ? true
                       : !input.trim() && attachedFiles.length === 0
               }
               aria-label={submitAriaLabel}
-              title={submitAriaLabel}
+              title={isUploadingAttachments ? 'Загружаются файлы…' : submitAriaLabel}
               className="h-10 w-10 sm:h-10 sm:w-10"
             >
-              {isTranscribing ? (
+              {isTranscribing || isUploadingAttachments ? (
                 <Loader2 className="h-4 w-4 animate-spin" />
               ) : canQueueDraft ? (
                 <ArrowUpIcon className="h-4 w-4" />
