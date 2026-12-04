@@ -37,6 +37,10 @@ import { AppError, getDevinConnectionsRoot, resolveDevinCliCommand } from '@/sha
 
 /** Как долго канал с rate limit отдыхает, прежде чем его снова выберут. */
 const RATE_LIMIT_COOLDOWN_MINUTES = 15;
+/** Недельная квота без названного срока сброса: 15 минут её не отпускает. */
+const WEEKLY_RATE_LIMIT_COOLDOWN_MINUTES = 6 * 60;
+/** Потолок отдыха при повторном rate limit подряд на том же канале. */
+const RATE_LIMIT_COOLDOWN_MAX_MINUTES = 12 * 60;
 /** Проба здоровья канала — живой вызов CLI, не «файл на месте». */
 const HEALTH_CHECK_TIMEOUT_MS = 20_000;
 
@@ -44,7 +48,7 @@ const HEALTH_CHECK_TIMEOUT_MS = 20_000;
  * 'session_locked' — сессию держит другой процесс devin (предыдущий ход чата
  * ещё жив): подписка ни при чём, перебор подписок ничего не даст.
  */
-export type DevinFailureClass = 'auth' | 'rate_limit' | 'session_locked' | 'transient';
+export type DevinFailureClass = 'auth' | 'rate_limit' | 'session_locked' | 'model' | 'transient';
 
 const DEVIN_CONNECTION_NAME_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
 
@@ -99,11 +103,25 @@ export function classifyDevinFailure(message: string): DevinFailureClass {
   // Хвост «(trace ID: …) — журнал CLI» отбрасываем: в нём случайный hex и тайминги
   // вида `time.busy=403µs`, которые читались как HTTP 403 — и лимит становился
   // вечным auth_failed (бывший local-patch 0010). Коды статусов — целым словом.
-  const text = message.toLowerCase().replace(/\(trace id:[\s\S]*$/, '');
+  // 09.11.26: тот же дефект через другой формат хвоста — «…timed out — <ISO>
+  // INFO …: close time.busy=401µs time.idle=1.26ms»; таймаут session/load у
+  // npotpz стал auth_failed из-за `401µs`. Чистим весь журнальный хвост за
+  // « — <ISO-дата>» и любые тайминги вида `key=<число><единица>` до проверки
+  // кодов — HTTP-статус в таком поле быть записан не может.
+  const text = message.toLowerCase()
+    .replace(/\(trace id:[\s\S]*$/, '')
+    .replace(/\s[-–—]+\s*\d{4}-\d{2}-\d{2}t[\s\S]*$/i, '')
+    .replace(/[\w.]+\s*=\s*\d[\d.]*\s*(?:ns|µs|us|ms|s|min)\b/g, '');
   // Живой текст 10.10.26: «Session 'x' is already open in another process (PID n)»,
   // errorKind session_locked. Проверка первой: в хвосте stderr бывают и «403».
   if (/already open in another process|session_locked/.test(message.toLowerCase())) {
     return 'session_locked';
+  }
+  // Живой текст 13.10.26 (adaptive в чате с историей SWE-2): «Protocol error (invalid_argument):
+  // There is an issue with this request, please try a different model». Подписка здорова —
+  // не принимает запрос сама модель; лечится повтором на другой модели, не сменой аккаунта.
+  if (/invalid_argument|please try a different model|модел[ьи][^.\n]{0,80}недоступн/.test(text)) {
+    return 'model';
   }
   if (
     /\b40[13]\b|unauthori[sz]ed|not authenticated|authentication required|invalid (service key|token|credential)|no credentials|devin auth login/.test(text)
@@ -121,6 +139,32 @@ export function isFailoverableFailure(cls: DevinFailureClass): boolean {
   // auth-тоже годится для фоллбэка: у следующего канала может быть живая креда.
   // session_locked — нет: замок на сессии в линии, его держит не подписка.
   return cls === 'auth' || cls === 'rate_limit' || cls === 'transient';
+}
+
+/**
+ * Сбой хода Devin словами человека — для журнала chat_runs и плашки в ленте.
+ * Сырой текст Devin (trace id, журнальные строки ACP) наружу не годится:
+ * 14.10.26 лента показывала триста знаков журнала вместо «кончился лимит».
+ * null — готовой формулировки нет, показываем исходный текст как есть.
+ */
+export function describeDevinFailureForUser(message: string): string | null {
+  const cls = classifyDevinFailure(message);
+  if (cls === 'rate_limit') {
+    const resetMin = parseRateLimitResetMinutes(message);
+    return resetMin === null
+      ? 'У Devin кончился лимит бесплатной модели. Когда он обновится, отправьте сообщение снова.'
+      : `У Devin кончился лимит бесплатной модели — обновится примерно через ${resetMin} мин. Тогда отправьте сообщение снова.`;
+  }
+  if (cls === 'auth') {
+    return 'Devin не пустил по подписке — проверьте вход аккаунта в «Настройки → Агенты».';
+  }
+  if (cls === 'model') {
+    return 'Выбранная модель Devin не приняла запрос — попробуйте другую модель из списка чата.';
+  }
+  if (cls === 'session_locked') {
+    return 'Этот чат занят незавершённым прошлым ходом — подождите его конца и отправьте сообщение снова.';
+  }
+  return null;
 }
 
 /**
@@ -147,11 +191,60 @@ function getCredentialOverlaysRoot(): string {
 }
 
 /**
+ * «Остров» в тени: реальная запись, у которой в линии уже есть одноимённая
+ * (процесс создал её напрямую раньше, чем линия обзавелась своей — гонка
+ * первого прогона). Содержимое возвращается в линию: отсутствующие там
+ * записи переезжают целиком, конфликтующие файлы сохраняются суффиксом
+ * `.detached-<ts>` рядом с оригиналом линии — данные тени не теряются,
+ * а освободившееся место занимает симлинк.
+ */
+function mergeShadowEntryIntoSource(overlayEntry: string, sourceEntry: string): void {
+  const stat = fsSync.lstatSync(overlayEntry);
+  if (stat.isDirectory()) {
+    for (const child of fsSync.readdirSync(overlayEntry)) {
+      mergeShadowChild(path.join(overlayEntry, child), path.join(sourceEntry, child));
+    }
+    fsSync.rmdirSync(overlayEntry);
+    return;
+  }
+  preserveDetachedShadowEntry(overlayEntry, sourceEntry);
+}
+
+function mergeShadowChild(overlayEntry: string, sourceEntry: string): void {
+  const stat = fsSync.lstatSync(overlayEntry);
+  if (!fsSync.existsSync(sourceEntry)) {
+    // В линии такой записи нет — возвращаем как есть (симлинк переезжает
+    // симлинком: его цель уже указывает внутрь линии).
+    fsSync.renameSync(overlayEntry, sourceEntry);
+    return;
+  }
+  if (stat.isDirectory()) {
+    mergeShadowEntryIntoSource(overlayEntry, sourceEntry);
+    return;
+  }
+  if (stat.isSymbolicLink()) {
+    // Ссылка острова на уже существующую запись линии лишняя — цель в линии.
+    fsSync.unlinkSync(overlayEntry);
+    return;
+  }
+  preserveDetachedShadowEntry(overlayEntry, sourceEntry);
+}
+
+function preserveDetachedShadowEntry(overlayEntry: string, sourceEntry: string): void {
+  const detached = `${sourceEntry}.detached-${Date.now()}`;
+  fsSync.renameSync(overlayEntry, detached);
+  console.warn(`[Devin] overlay: запись тени сохранена в линии как ${path.basename(detached)}`);
+}
+
+/**
  * Зеркалит каталог `sourceDir` в `overlayDir` симлинками (кроме `skip`).
  * Сначала возвращает в источник то, что процесс создал прямо в тени
  * (новые каталоги MCP-серверов, файлы CLI) — иначе эти данные жили бы
  * только в тени конкретной пары «линия + подписка». Висячие ссылки убираются,
  * иначе открытие с O_CREAT создало бы файл по старому адресу.
+ * Реальная запись при живой одноимённой в источнике — «остров»: её
+ * содержимое сливается обратно в источник, иначе тень навсегда хранит
+ * свой невидимый линии стор (инцидент 18.11.26).
  */
 function mirrorDirectoryWithSymlinks(sourceDir: string, overlayDir: string, skip: Set<string>): void {
   fsSync.mkdirSync(overlayDir, { recursive: true, mode: 0o700 });
@@ -175,6 +268,13 @@ function mirrorDirectoryWithSymlinks(sourceDir: string, overlayDir: string, skip
         // Другая ФС или гонка с соседним ходом — запись остаётся в тени, ход не ломаем.
         console.warn(`[Devin] overlay: не вернул ${overlayEntry} в линию:`, (error as Error).message);
       }
+      continue;
+    }
+    try {
+      mergeShadowEntryIntoSource(overlayEntry, sourceEntry);
+      console.warn(`[Devin] overlay: остров ${overlayEntry} слит обратно в линию`);
+    } catch (error) {
+      console.warn(`[Devin] overlay: остров ${overlayEntry} не слит в линию:`, (error as Error).message);
     }
   }
   for (const entry of fsSync.readdirSync(sourceDir)) {
@@ -238,6 +338,8 @@ export type DevinConnectionView = {
   boundSessions: number;
   hasCredentials: boolean;
   accountEmail: string | null;
+  /** Платная квота канала исчерпана (отметка моложе суток). Бесплатные модели при этом работают. */
+  paidQuotaExhausted: boolean;
 };
 
 function toView(row: DevinConnectionRow): DevinConnectionView {
@@ -260,7 +362,17 @@ function toView(row: DevinConnectionRow): DevinConnectionView {
     boundSessions: devinConnectionsDb.countBoundSessions(row.id),
     hasCredentials,
     accountEmail: row.account_email,
+    paidQuotaExhausted: isPaidQuotaFresh(row.paid_quota_since),
   };
+}
+
+/** Отметка смерти платной квоты актуальна сутки — дальше протухла, квота могла сброситься. */
+function isPaidQuotaFresh(paidQuotaSince: string | null): boolean {
+  if (!paidQuotaSince) {
+    return false;
+  }
+  const ts = Date.parse(`${paidQuotaSince.replace(' ', 'T')}Z`);
+  return Number.isFinite(ts) && Date.now() - ts < 24 * 60 * 60 * 1000;
 }
 
 /** Каналы корпоративного Devin. Потребители: provider.routes (админка), devin-runtime (выбор), watchers/synchronizers (каталоги). */
@@ -285,9 +397,12 @@ export const devinConnectionsService = {
     if (preferredId != null && !excludedIds.includes(preferredId) && devinConnectionsDb.isEligible(preferredId)) {
       return devinConnectionsDb.getById(preferredId)!;
     }
-    const row = excludedIds.length === 0
+    // Годные без паузы — первыми; если все на паузе, берём ту, что вернётся раньше:
+    // SWE-модели бесплатны и квотой не ограничены, блокировать их паузой нельзя (Егор 22.10.26).
+    const row = (excludedIds.length === 0
       ? devinConnectionsDb.pickAvailable()
-      : devinConnectionsDb.pickAvailableExcluding(excludedIds);
+      : devinConnectionsDb.pickAvailableExcluding(excludedIds))
+      ?? devinConnectionsDb.pickIgnoringCooldownExcluding(excludedIds);
     if (!row) {
       throw new AppError(
         'No enabled Devin connection is currently available (all are disabled, in cooldown, or unauthenticated).',
@@ -383,6 +498,33 @@ export const devinConnectionsService = {
       }
     }
     return null;
+  },
+
+  /**
+   * Есть ли сессия в sessions.db данного XDG-каталога — линии или её тени.
+   * Сторож против «острова»: тень с отклеенным стором честно отвечает
+   * session_not_found на беседу, которая жива в линии. Рантайм перед ходом
+   * сверяет оба стора и пересобирает тень, вместо того чтобы заводить
+   * фантомную session/new без истории (инцидент 18.11.26).
+   */
+  sessionExistsInDataHome(xdgDataHome: string | null | undefined, providerSessionId: string | null | undefined): boolean {
+    if (!xdgDataHome || !providerSessionId) {
+      return false;
+    }
+    const dbPath = path.join(xdgDataHome, 'devin', 'cli', 'sessions.db');
+    try {
+      if (!fsSync.existsSync(dbPath)) {
+        return false;
+      }
+      const db = new Database(dbPath, { readonly: true, fileMustExist: true });
+      try {
+        return Boolean(db.prepare('SELECT 1 FROM sessions WHERE id = ?').get(providerSessionId));
+      } finally {
+        db.close();
+      }
+    } catch {
+      return false;
+    }
   },
 
   createConnection(input: { name: string; description?: string; priority?: number }): DevinConnectionView {
@@ -553,14 +695,34 @@ export const devinConnectionsService = {
     }
     const cls = classifyDevinFailure(errorMessage ?? '');
     const clipped = (errorMessage ?? '').slice(0, 500);
-    if (cls === 'session_locked') {
-      return; // подписка здорова — занят чат, а не она
+    if (cls === 'session_locked' || cls === 'model') {
+      return; // подписка здорова — занят чат или модель не приняла запрос, а не она
+    }
+    // 22.10.26: «weekly/daily usage quota has been exhausted» — квота только ПЛАТНЫХ моделей,
+    // бесплатные SWE-2 отвечают. Пауза на всю подписку блокировала и SWE-чаты (69 отказов за
+    // час, пока платные чаты сами возвращали ход в очередь и снова ставили паузу). Платный ход
+    // получает свою ошибку в ленте, подписка остаётся годной.
+    // 03.12.26: но нулевая память о смерти квоты стоила шторма проб — каждый платный ход
+    // заново тычется во все мёртвые подписки (~5 с на каждую), а в меню все каналы
+    // выглядят живыми. Теперь смерть квоты запоминается отдельно (не блокируя канал):
+    // мёртвые идут в конец очереди выбора, а меню показывает «платная квота исчерпана».
+    if (cls === 'rate_limit' && /usage quota/i.test(errorMessage ?? '')) {
+      devinConnectionsDb.markPaidQuotaDead(id);
+      return;
     }
     if (cls === 'auth') {
       devinConnectionsDb.markHealth(id, 'auth_failed', { lastError: clipped });
     } else if (cls === 'rate_limit') {
-      // Devin называет время сброса — подписка отдыхает ровно до него, а не 15 мин наугад.
-      const cooldownMinutes = parseRateLimitResetMinutes(errorMessage ?? '') ?? RATE_LIMIT_COOLDOWN_MINUTES;
+      // Devin называет время сброса — подписка отдыхает ровно до него.
+      const namedReset = parseRateLimitResetMinutes(errorMessage ?? '');
+      // Без срока в тексте: недельная квота отдыхает дольше, а повторный
+      // rate limit на канале удваивает отдых — иначе севшая подписка
+      // пробовалась заново каждые 15 минут, добавляя лишний заход на старте.
+      const repeated = namedReset == null
+        && devinConnectionsDb.getById(id)?.health_status === 'rate_limited';
+      const base = namedReset
+        ?? (/weekly/i.test(errorMessage ?? '') ? WEEKLY_RATE_LIMIT_COOLDOWN_MINUTES : RATE_LIMIT_COOLDOWN_MINUTES);
+      const cooldownMinutes = repeated ? Math.min(base * 2, RATE_LIMIT_COOLDOWN_MAX_MINUTES) : base;
       devinConnectionsDb.markHealth(id, 'rate_limited', { lastError: clipped, cooldownMinutes });
     } else {
       devinConnectionsDb.markHealth(id, 'error', { lastError: clipped });

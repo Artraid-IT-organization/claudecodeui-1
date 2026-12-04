@@ -4,6 +4,8 @@ import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 
+import { wrapInAgentRoom } from '@/shared/agent-rooms.js';
+
 /**
  * Codex subscription account and its usage windows, read from Codex itself.
  *
@@ -27,12 +29,27 @@ type CodexUsageWindow = {
   expired: boolean;
 };
 
+type CodexCredits = {
+  /** `false` = платёжный ресурс подписки исчерпан (инцидент 04.12.26 у Дениса). */
+  hasCredits: boolean | null;
+  unlimited: boolean;
+  balance: string | null;
+};
+
 type CodexAccountLimits = {
   available: boolean;
   email: string | null;
   planType: string | null;
   fetchedAtMs: number | null;
   limits: CodexUsageWindow[];
+  /** Платёжные кредиты аккаунта; `null` — Codex не сообщил. */
+  credits: CodexCredits | null;
+  /** `ordinaryUsageAllowed` из app-server: можно ли сейчас работать вообще. */
+  usageAllowed: boolean | null;
+  /** Какой лимит достигнут (`rateLimitReachedType`), пока не сброшен. */
+  reachedType: string | null;
+  /** Бесплатные ресет-кредиты от OpenAI («Full reset»), сколько доступно. */
+  resetsAvailable: number | null;
   error?: string;
 };
 
@@ -45,6 +62,9 @@ type RateLimitWindowPayload = {
 type RateLimitSnapshotPayload = {
   primary?: RateLimitWindowPayload | null;
   secondary?: RateLimitWindowPayload | null;
+  credits?: { hasCredits?: boolean; unlimited?: boolean; balance?: string | null } | null;
+  planType?: string | null;
+  rateLimitReachedType?: string | null;
 };
 
 type JsonRpcMessage = {
@@ -60,7 +80,7 @@ const REQUEST_TIMEOUT_MS = 20 * 1000;
 let cached: CodexAccountLimits | null = null;
 let inFlight: Promise<CodexAccountLimits> | null = null;
 
-function codexHome(): string {
+export function codexHome(): string {
   return process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
 }
 
@@ -69,7 +89,7 @@ function codexHome(): string {
  * reader never drifts to another Codex version than the one chatting.
  * Falls back to `codex` on PATH when the platform package is not installed.
  */
-function resolveCodexBinary(): string {
+export function resolveCodexBinary(): string {
   try {
     const sdkRequire = createRequire(import.meta.url);
     const codexRequire = createRequire(sdkRequire.resolve('@openai/codex/package.json'));
@@ -111,11 +131,26 @@ function toUsageWindow(window: RateLimitWindowPayload | null | undefined, now: n
 /** One short-lived app-server: initialize, read account + limits, exit. */
 function queryAppServer(): Promise<CodexAccountLimits> {
   return new Promise((resolve) => {
-    const child = spawn(resolveCodexBinary(), ['app-server'], {
-      env: { ...process.env, CODEX_HOME: codexHome() },
+    // Своя комната (agent-rooms): app-server — отдельный процесс, без
+    // обёртки ел потолок группы сайта (стреи 14–15.11.26).
+    const room = wrapInAgentRoom(resolveCodexBinary(), ['app-server'], {
+      ...process.env, CODEX_HOME: codexHome(),
+    }, 'codexlim');
+    const child = spawn(room.command, room.args, {
+      env: room.env,
       stdio: ['pipe', 'pipe', 'ignore'],
     });
-    const result: CodexAccountLimits = { available: false, email: null, planType: null, fetchedAtMs: null, limits: [] };
+    const result: CodexAccountLimits = {
+      available: false,
+      email: null,
+      planType: null,
+      fetchedAtMs: null,
+      limits: [],
+      credits: null,
+      usageAllowed: null,
+      reachedType: null,
+      resetsAvailable: null,
+    };
     let buffer = '';
     let settled = false;
     let pending = 2;
@@ -165,6 +200,24 @@ function queryAppServer(): Promise<CodexAccountLimits> {
             const now = Date.now();
             result.limits = [toUsageWindow(snapshot?.primary, now), toUsageWindow(snapshot?.secondary, now)]
               .filter((window): window is CodexUsageWindow => window !== null);
+            if (snapshot?.credits) {
+              result.credits = {
+                hasCredits: typeof snapshot.credits.hasCredits === 'boolean' ? snapshot.credits.hasCredits : null,
+                unlimited: Boolean(snapshot.credits.unlimited),
+                balance: snapshot.credits.balance ?? null,
+              };
+            }
+            result.reachedType = snapshot?.rateLimitReachedType ?? null;
+            if (typeof message.result?.ordinaryUsageAllowed === 'boolean') {
+              result.usageAllowed = message.result.ordinaryUsageAllowed;
+            }
+            const resets = message.result?.rateLimitResetCredits as { availableCount?: number } | undefined;
+            if (typeof resets?.availableCount === 'number') {
+              result.resetsAvailable = resets.availableCount;
+            }
+            if (!result.planType && snapshot?.planType) {
+              result.planType = snapshot.planType;
+            }
             result.fetchedAtMs = now;
           }
           pending -= 1;
@@ -179,6 +232,91 @@ function queryAppServer(): Promise<CodexAccountLimits> {
   });
 }
 
+type CodexModelList = { ids: string[]; defaultId: string | null };
+
+const MODEL_LIST_TTL_MS = 10 * 60 * 1000;
+let modelListCache: { at: number; list: CodexModelList } | null = null;
+let modelListInFlight: Promise<CodexModelList | null> | null = null;
+
+/** One short-lived app-server: `model/list` - the models THIS login may use. */
+function queryModelList(): Promise<CodexModelList | null> {
+  return new Promise((resolve) => {
+    const room = wrapInAgentRoom(resolveCodexBinary(), ['app-server'], {
+      ...process.env, CODEX_HOME: codexHome(),
+    }, 'codexmod');
+    const child = spawn(room.command, room.args, {
+      env: room.env,
+      stdio: ['pipe', 'pipe', 'ignore'],
+    });
+    let buffer = '';
+    let settled = false;
+    const finish = (list: CodexModelList | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      child.kill();
+      resolve(list);
+    };
+    const timer = setTimeout(() => finish(null), REQUEST_TIMEOUT_MS);
+    const send = (message: Record<string, unknown>) => child.stdin.write(`${JSON.stringify(message)}\n`);
+    child.on('error', () => finish(null));
+    child.on('exit', () => finish(null));
+    child.stdout.on('data', (chunk: Buffer) => {
+      buffer += chunk.toString();
+      let newline: number;
+      while ((newline = buffer.indexOf('\n')) >= 0) {
+        const line = buffer.slice(0, newline);
+        buffer = buffer.slice(newline + 1);
+        let message: JsonRpcMessage;
+        try {
+          message = JSON.parse(line) as JsonRpcMessage;
+        } catch {
+          continue;
+        }
+        if (message.id === 1) {
+          send({ method: 'initialized' });
+          send({ id: 2, method: 'model/list', params: {} });
+        } else if (message.id === 2) {
+          const data = (message.result?.data ?? []) as Array<{ id?: string; hidden?: boolean; isDefault?: boolean }>;
+          const visible = data.filter((model) => typeof model.id === 'string' && !model.hidden);
+          finish(visible.length > 0
+            ? { ids: visible.map((model) => model.id as string), defaultId: visible.find((model) => model.isDefault)?.id ?? null }
+            : null);
+        }
+      }
+    });
+    send({ id: 1, method: 'initialize', params: { clientInfo: { name: 'cloudcli-models', version: '1' } } });
+  });
+}
+
+/**
+ * Models the signed-in Codex account accepts, from Codex itself (10 min cache).
+ * A ChatGPT login refuses API-only models (29.09.26: `gpt-5.4` → 400 "not
+ * supported when using Codex with a ChatGPT account"), so the picker must not
+ * offer them. `null` - no login or no answer: the caller keeps its catalog.
+ *
+ * Consumer: codex-models.provider.ts (model picker catalog).
+ */
+export async function readCodexModelList(): Promise<CodexModelList | null> {
+  if (!existsSync(path.join(codexHome(), 'auth.json'))) {
+    return null;
+  }
+  if (modelListCache && Date.now() - modelListCache.at < MODEL_LIST_TTL_MS) {
+    return modelListCache.list;
+  }
+  if (!modelListInFlight) {
+    modelListInFlight = queryModelList()
+      .then((list) => {
+        if (list) modelListCache = { at: Date.now(), list };
+        return list ?? modelListCache?.list ?? null;
+      })
+      .finally(() => {
+        modelListInFlight = null;
+      });
+  }
+  return modelListInFlight;
+}
+
 /**
  * Codex account (email, plan) and its 5-hour / weekly windows, cached for two
  * minutes with one read in flight at a time. Without ~/.codex/auth.json it
@@ -190,7 +328,17 @@ function queryAppServer(): Promise<CodexAccountLimits> {
 export async function readCodexAccountLimits(): Promise<CodexAccountLimits> {
   if (!existsSync(path.join(codexHome(), 'auth.json'))) {
     cached = null;
-    return { available: false, email: null, planType: null, fetchedAtMs: null, limits: [] };
+    return {
+      available: false,
+      email: null,
+      planType: null,
+      fetchedAtMs: null,
+      limits: [],
+      credits: null,
+      usageAllowed: null,
+      reachedType: null,
+      resetsAvailable: null,
+    };
   }
   if (cached?.fetchedAtMs && Date.now() - cached.fetchedAtMs < CACHE_TTL_MS) {
     return cached;

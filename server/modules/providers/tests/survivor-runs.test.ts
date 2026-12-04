@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { appendFile, mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -7,11 +8,13 @@ import test from 'node:test';
 import {
   adoptSurvivors,
   getSurvivorPhase,
+  getSurvivorProvider,
   isSurvivorRunning,
   markShuttingDown,
   noteSurvivorProviderSession,
   pollSurvivors,
   readTranscriptPhase,
+  readCodexEventPhase,
   resetSurvivorsForTests,
   spawnSurvivableClaude,
   stopSurvivor,
@@ -82,6 +85,40 @@ test('при остановке сервера уборка SDK не убива�
   });
 });
 
+test('копия сайта со своей базой не усыновляет живые ходы боя (19.10.26: «чат ещё занят»)', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'runs-per-db-'));
+  const previousDir = process.env.CLOUDCLI_LIVE_RUNS_DIR;
+  const previousDb = process.env.DATABASE_PATH;
+  delete process.env.CLOUDCLI_LIVE_RUNS_DIR;
+  resetSurvivorsForTests();
+  try {
+    process.env.DATABASE_PATH = path.join(root, 'prod', 'auth.db');
+    const child = spawnSurvivableClaude(fakeAgent(60000), { appSessionId: 'prod-chat' });
+    assert.equal((await readdir(path.join(root, 'prod', 'live-runs'))).length, 1, 'запись — рядом с базой боя');
+    markShuttingDown();
+
+    // Пробная копия: та же домашняя папка, своя база.
+    resetSurvivorsForTests();
+    process.env.DATABASE_PATH = path.join(root, 'test-copy', 'auth.db');
+    assert.deepEqual(adoptSurvivors({ pollMs: 0 }), [], 'копия чужой ход не видит');
+    assert.equal(isSurvivorRunning('prod-chat'), false);
+
+    // Сам бой после перезапуска свой ход находит.
+    resetSurvivorsForTests();
+    process.env.DATABASE_PATH = path.join(root, 'prod', 'auth.db');
+    assert.deepEqual(adoptSurvivors({ pollMs: 0 }).map((run) => run.sessionId), ['prod-chat']);
+    assert.equal(stopSurvivor('prod-chat'), true);
+    await waitFor(() => !alive(child.pid as number));
+  } finally {
+    resetSurvivorsForTests();
+    if (previousDir === undefined) delete process.env.CLOUDCLI_LIVE_RUNS_DIR;
+    else process.env.CLOUDCLI_LIVE_RUNS_DIR = previousDir;
+    if (previousDb === undefined) delete process.env.DATABASE_PATH;
+    else process.env.DATABASE_PATH = previousDb;
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('обычное завершение агента убирает запись, мёртвые записи не усыновляются', async () => {
   await withLiveDir(async (dir) => {
     const child = spawnSurvivableClaude(fakeAgent(200), { appSessionId: 'chat-2' });
@@ -104,6 +141,107 @@ test('когда переживший агент закончил, сервер 
     pollSurvivors({ onGone: (id: string) => gone.push(id) });
     assert.deepEqual(gone, ['chat-3']);
     assert.equal(isSurvivorRunning('chat-3'), false);
+  });
+});
+
+test('Codex worker живёт после выхода запустившего процесса и усыновляется новым сайтом', async () => {
+  await withLiveDir(async (dir) => {
+    const eventPath = path.join(dir, 'codex-events.jsonl');
+    const providerSessionId = 'codex-provider-1';
+    await writeFile(eventPath,
+      line({ type: 'thread.started', thread_id: providerSessionId })
+      + line({ type: 'item.started', item: { type: 'reasoning', text: 'thinking' } }));
+
+    const codexHome = path.join(dir, 'codex-home');
+    const transcript = path.join(codexHome, 'sessions', '2026', '10', `rollout-${providerSessionId}.jsonl`);
+    await mkdir(path.dirname(transcript), { recursive: true });
+    await writeFile(transcript, '{}\n');
+
+    // The launcher exits immediately. Only its detached grandchild remains,
+    // exactly like a Codex worker after the website process is replaced.
+    const launcher = `
+      const { spawn } = require('node:child_process');
+      const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)', 'codex-worker.provider.js', '--cloudcli-codex-worker'], { detached: true, stdio: 'ignore' });
+      child.unref();
+      process.stdout.write(String(child.pid));
+    `;
+    const pid = Number(execFileSync(process.execPath, ['-e', launcher], { encoding: 'utf8' }));
+    assert.equal(alive(pid), true, 'осиротевший worker жив');
+
+    await writeFile(path.join(dir, `${pid}.json`), JSON.stringify({
+      pid,
+      provider: 'codex',
+      appSessionId: 'codex-chat-1',
+      providerSessionId: null,
+      configDir: codexHome,
+      eventPath,
+      startedAt: Date.now(),
+    }));
+
+    const mappings: unknown[] = [];
+    const adopted = adoptSurvivors({
+      pollMs: 0,
+      onProviderSession: (appSessionId: string, nativeId: string, provider: 'claude' | 'codex', jsonlPath: string | null) => {
+        mappings.push({ appSessionId, nativeId, provider, jsonlPath });
+      },
+    });
+    assert.deepEqual(adopted.map((run) => run.provider), ['codex']);
+    assert.equal(getSurvivorProvider('codex-chat-1'), 'codex');
+    assert.deepEqual(getSurvivorPhase('codex-chat-1'), { phase: 'thinking', detail: null });
+    assert.deepEqual(mappings, [{
+      appSessionId: 'codex-chat-1',
+      nativeId: providerSessionId,
+      provider: 'codex',
+      jsonlPath: transcript,
+    }]);
+
+    assert.equal(stopSurvivor('codex-chat-1'), true);
+    assert.equal(await waitFor(() => !alive(pid)), true);
+  });
+});
+
+test('этап Codex читается из журнала worker', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'codex-phase-'));
+  try {
+    const file = path.join(dir, 'events.jsonl');
+    await writeFile(file, line({ type: 'turn.started' }));
+    assert.deepEqual(readCodexEventPhase(file), { phase: 'thinking', detail: null });
+    await appendFile(file, line({ type: 'item.started', item: { type: 'command_execution', command: 'pwd' } }));
+    assert.deepEqual(readCodexEventPhase(file), { phase: 'tool', detail: 'Bash' });
+    await appendFile(file, line({ type: 'item.completed', item: { type: 'agent_message', text: 'готово' } }));
+    assert.deepEqual(readCodexEventPhase(file), { phase: 'writing', detail: null });
+    await appendFile(file, line({ type: 'turn.completed', usage: {} }));
+    assert.equal(readCodexEventPhase(file), null);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('завершившийся во время простоя сайта Codex восстанавливает mapping до уборки мёртвой записи', async () => {
+  await withLiveDir(async (dir) => {
+    const eventPath = path.join(dir, 'finished-codex.jsonl');
+    await writeFile(eventPath,
+      line({ type: 'thread.started', thread_id: 'finished-native-id' })
+      + line({ type: 'turn.completed', usage: {} })
+      + line({ type: 'worker.completed', exitCode: 0 }));
+    const deadPid = 999_999_999;
+    await writeFile(path.join(dir, `${deadPid}.json`), JSON.stringify({
+      pid: deadPid,
+      provider: 'codex',
+      appSessionId: 'finished-app-id',
+      providerSessionId: null,
+      eventPath,
+      startedAt: Date.now(),
+    }));
+
+    const mappings: string[] = [];
+    const adopted = adoptSurvivors({
+      pollMs: 0,
+      onProviderSession: (appSessionId: string, nativeId: string) => mappings.push(`${appSessionId}:${nativeId}`),
+    });
+    assert.deepEqual(adopted, []);
+    assert.deepEqual(mappings, ['finished-app-id:finished-native-id']);
+    assert.deepEqual(await readdir(dir), ['finished-codex.jsonl']);
   });
 });
 
@@ -184,7 +322,7 @@ test('переживший агент: этап известен сразу по
       await new Promise((resolve) => setTimeout(resolve, 20));
       await appendFile(transcript, toolResult('a1'));
       const phases: unknown[] = [];
-      pollSurvivors({ onPhase: (_id: string, _provider: string, phase: { phase: string; detail: string | null } | null) => { phases.push(phase); } });
+      pollSurvivors({ onPhase: (_id: string, phase: { phase: string; detail: string | null } | null, _provider: string) => { phases.push(phase); } });
       assert.deepEqual(phases, [{ phase: 'reading', detail: null }]);
 
       let repeats = 0;

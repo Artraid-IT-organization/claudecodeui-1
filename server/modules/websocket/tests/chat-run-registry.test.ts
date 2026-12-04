@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 
-import { closeConnection, initializeDatabase, sessionsDb } from '@/modules/database/index.js';
+import { chatMessageQueueDb, closeConnection, initializeDatabase, sessionsDb } from '@/modules/database/index.js';
 import { chatRunRegistry } from '@/modules/websocket/services/chat-run-registry.service.js';
 import { connectedClients } from '@/modules/websocket/services/websocket-state.service.js';
 
@@ -283,6 +283,85 @@ test('startRun rejects a second concurrent run for the same session', async () =
   });
 });
 
+test('shutdown drain lets the active run finish but rejects every new run', async () => {
+  await withIsolatedDatabase(() => {
+    sessionsDb.createAppSession('app-run-drain-active', 'codex', '/workspace/demo');
+    sessionsDb.createAppSession('app-run-drain-new', 'codex', '/workspace/demo');
+    const connection = new FakeConnection();
+    const active = chatRunRegistry.startRun({
+      appSessionId: 'app-run-drain-active',
+      provider: 'codex',
+      providerSessionId: null,
+      connection,
+      userId: null,
+    });
+    assert.ok(active);
+
+    chatRunRegistry.beginShutdownDrain();
+    assert.equal(chatRunRegistry.isShutdownDraining(), true);
+    assert.equal(chatRunRegistry.isProcessing('app-run-drain-active'), true);
+
+    const rejected = chatRunRegistry.startRun({
+      appSessionId: 'app-run-drain-new',
+      provider: 'codex',
+      providerSessionId: null,
+      connection,
+      userId: null,
+    });
+    assert.equal(rejected, null);
+
+    chatRunRegistry.completeRun('app-run-drain-active', { exitCode: 0 });
+    assert.equal(chatRunRegistry.isProcessing('app-run-drain-active'), false);
+  });
+});
+
+test('ожидание перед выкладкой держит только неживучих и само истекает без продления', async () => {
+  await withIsolatedDatabase(() => {
+    sessionsDb.createAppSession('app-predrain-claude', 'claude', '/workspace/demo');
+    sessionsDb.createAppSession('app-predrain-devin', 'devin', '/workspace/demo');
+    sessionsDb.createAppSession('app-predrain-opencode', 'opencode', '/workspace/demo');
+    const connection = new FakeConnection();
+    const realNow = Date.now;
+    let now = realNow();
+    Date.now = () => now;
+    try {
+      assert.equal(chatRunRegistry.beginPreRestartDrain(), true);
+      assert.equal(chatRunRegistry.beginPreRestartDrain(), false, 'продление — не новое ожидание');
+      assert.equal(chatRunRegistry.isShutdownDraining(), true);
+
+      const opencodeBlocked = chatRunRegistry.startRun({
+        appSessionId: 'app-predrain-opencode', provider: 'opencode', providerSessionId: null, connection, userId: null,
+      });
+      assert.equal(opencodeBlocked, null, 'неживучий провайдер ждёт перезапуска');
+
+      const claudeRun = chatRunRegistry.startRun({
+        appSessionId: 'app-predrain-claude', provider: 'claude', providerSessionId: null, connection, userId: null,
+      });
+      assert.ok(claudeRun, 'Claude переживает перезапуск — его чат не держим');
+      chatRunRegistry.completeRun('app-predrain-claude', { exitCode: 0 });
+
+      // Devin тоже переживает: ход держит devin-acp-supervisor, новый сервер
+      // подключается к его сокету обратно (isRestartSafeProvider).
+      const devinRun = chatRunRegistry.startRun({
+        appSessionId: 'app-predrain-devin', provider: 'devin', providerSessionId: null, connection, userId: null,
+      });
+      assert.ok(devinRun, 'Devin переживает перезапуск через супервизора — его чат не держим');
+      chatRunRegistry.completeRun('app-predrain-devin', { exitCode: 0 });
+
+      // Скрипт выкладки оборвался и больше не продлевает аренду.
+      now += 121_000;
+      assert.equal(chatRunRegistry.isShutdownDraining(), false);
+      const opencodeAfter = chatRunRegistry.startRun({
+        appSessionId: 'app-predrain-opencode', provider: 'opencode', providerSessionId: null, connection, userId: null,
+      });
+      assert.ok(opencodeAfter, 'вход открылся сам');
+      chatRunRegistry.completeRun('app-predrain-opencode', { exitCode: 0 });
+    } finally {
+      Date.now = realNow;
+    }
+  });
+});
+
 test('каждое событие работы несёт метку этой работы', async () => {
   await withIsolatedDatabase(() => {
     sessionsDb.createAppSession('app-run-stamp', 'claude', '/workspace/demo');
@@ -305,5 +384,118 @@ test('каждое событие работы несёт метку этой р
       // новой как «уже виденные» — и не показывала плашку «работает».
       assert.equal(event.runStartedAt, run.startedAt);
     }
+  });
+});
+
+test('незаякоренный ход держит перезапуск; заякоренный живучий — нет', async () => {
+  await withIsolatedDatabase(() => {
+    sessionsDb.createAppSession('app-anchor-1', 'devin', '/workspace/demo');
+    sessionsDb.createAppSession('app-anchor-2', 'opencode', '/workspace/demo');
+    const connection = new FakeConnection();
+
+    const devinRun = chatRunRegistry.startRun({
+      appSessionId: 'app-anchor-1',
+      provider: 'devin',
+      providerSessionId: null,
+      connection,
+      userId: null,
+    });
+    assert.ok(devinRun);
+
+    // Живучий провайдер в сборке (session/new ещё идёт, prompt не отправлен) —
+    // перезапуск сейчас убил бы и агента, и принятое сообщение: мешает.
+    assert.deepEqual(
+      chatRunRegistry.listRestartBlockingRuns().map((run) => run.sessionId),
+      ['app-anchor-1'],
+    );
+
+    chatRunRegistry.markRunPromptAnchored(devinRun);
+    assert.deepEqual(chatRunRegistry.listRestartBlockingRuns(), []);
+
+    // Неживучий провайдер мешает до конца хода — якорь на него не действует.
+    const opencodeRun = chatRunRegistry.startRun({
+      appSessionId: 'app-anchor-2',
+      provider: 'opencode',
+      providerSessionId: null,
+      connection,
+      userId: null,
+    });
+    assert.ok(opencodeRun);
+    chatRunRegistry.markRunPromptAnchored(opencodeRun);
+    assert.deepEqual(
+      chatRunRegistry.listRestartBlockingRuns().map((run) => run.sessionId),
+      ['app-anchor-2'],
+    );
+  });
+});
+
+test('щит незаякоренного хода ограничен по времени — зависшая сборка не вечна', async () => {
+  await withIsolatedDatabase(() => {
+    sessionsDb.createAppSession('app-anchor-old', 'devin', '/workspace/demo');
+    const run = chatRunRegistry.startRun({
+      appSessionId: 'app-anchor-old',
+      provider: 'devin',
+      providerSessionId: null,
+      connection: new FakeConnection(),
+      userId: null,
+    });
+    assert.ok(run);
+    run.startedAt = Date.now() - 10 * 60 * 1000;
+
+    assert.deepEqual(chatRunRegistry.listRestartBlockingRuns(), []);
+  });
+});
+
+test('гашение возвращает недоставленное сообщение в очередь', async () => {
+  await withIsolatedDatabase(() => {
+    sessionsDb.createAppSession('app-requeue-1', 'devin', '/workspace/demo');
+    sessionsDb.createAppSession('app-requeue-2', 'devin', '/workspace/demo');
+    const connection = new FakeConnection();
+
+    const lostRun = chatRunRegistry.startRun({
+      appSessionId: 'app-requeue-1',
+      provider: 'devin',
+      providerSessionId: null,
+      connection,
+      userId: 'u-9',
+      pendingMessage: {
+        id: 'msg-lost-1',
+        userId: 'u-9',
+        content: '# Роль Ты — помощник',
+        options: { model: 'swe-2-high' },
+      },
+    });
+    assert.ok(lostRun);
+
+    const deliveredRun = chatRunRegistry.startRun({
+      appSessionId: 'app-requeue-2',
+      provider: 'devin',
+      providerSessionId: null,
+      connection,
+      userId: 'u-9',
+      pendingMessage: {
+        id: 'msg-safe-1',
+        userId: 'u-9',
+        content: 'дошло до агента',
+        options: {},
+      },
+    });
+    assert.ok(deliveredRun);
+    chatRunRegistry.markRunPromptAnchored(deliveredRun);
+
+    assert.equal(chatRunRegistry.requeueUnanchoredRuns(), 1);
+
+    const queued = chatMessageQueueDb.list('app-requeue-1');
+    assert.equal(queued.length, 1);
+    assert.equal(queued[0]?.id, 'msg-lost-1');
+    assert.equal(queued[0]?.content, '# Роль Ты — помощник');
+    assert.deepEqual(queued[0]?.options, { model: 'swe-2-high' });
+
+    // Заякоренный ход не возвращается — его сообщение уже у агента.
+    assert.equal(chatMessageQueueDb.list('app-requeue-2').length, 0);
+
+    // Повторный вызов не дублирует строку.
+    assert.equal(chatRunRegistry.requeueUnanchoredRuns(), 0);
+    assert.equal(chatMessageQueueDb.list('app-requeue-1').length, 1);
   });
 });

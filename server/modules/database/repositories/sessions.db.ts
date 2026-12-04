@@ -1,10 +1,10 @@
 import { getConnection } from '@/modules/database/connection.js';
 import { appConfigDb } from '@/modules/database/repositories/app-config.js';
-import { getActiveAccountDir, type SessionOrigin } from '@/shared/session-scope.js';
 import { getRequestRuntimeContext } from '@/shared/request-context.js';
+import { getActiveAccountDir, type SessionOrigin } from '@/shared/session-scope.js';
 import { projectsDb } from '@/modules/database/repositories/projects.db.js';
 import type { ServerScope, SessionTitleSource } from '@/shared/types.js';
-import { normalizeProjectPath } from '@/shared/utils.js';
+import { normalizeProjectPath, pinnedProjectPathSql } from '@/shared/utils.js';
 
 const TITLE_SOURCE_RANK: Record<SessionTitleSource, number> = {
   naive: 0,
@@ -34,6 +34,10 @@ type SessionRow = {
   server_scope: ServerScope | null;
   /** Ярлык-флажок на чате: 1 — висит, 0 — нет. */
   is_flagged: number;
+  /** Галочка «сделано»: 1 — стоит, 0 — нет. Взаимоисключает флажок. */
+  is_done: number;
+  /** Промпт из чата «Промптов» уже ушёл кнопкой «В новый чат»: 1 — да. */
+  prompt_launched: number;
   /** Каталог аккаунта, которому принадлежит чат (изоляция пользователей). */
   account_dir: string | null;
   /** Кто из веб-пользователей инициировал чат (NULL у наследия и у строк с диска). */
@@ -51,7 +55,7 @@ type RecentSessionsPage = {
 };
 
 const SESSION_ROW_COLUMNS =
-  'session_id, provider, provider_session_id, project_path, jsonl_path, custom_name, title_source, model, effort, group_id, group_label, server_scope, is_flagged, account_dir, initiated_by_user_id, devin_connection_id, isArchived, created_at, updated_at';
+  'session_id, provider, provider_session_id, project_path, jsonl_path, custom_name, title_source, model, effort, group_id, group_label, server_scope, is_flagged, is_done, prompt_launched, account_dir, initiated_by_user_id, devin_connection_id, isArchived, created_at, updated_at';
 
 /**
  * Decides whether a freshly-derived title candidate should replace the
@@ -148,6 +152,97 @@ function normalizeProjectPathForProvider(provider: string, projectPath: string):
  */
 const ACCOUNT_SCOPE_SQL = ' AND (account_dir IS NULL OR account_dir = ?)';
 
+type SessionAccountVisibility = 'current' | 'shared-codex' | 'hide-codex' | 'all';
+
+/**
+ * Builds the account boundary used by session-list queries.
+ *
+ * Claude histories remain tied to the selected Claude account. Codex and
+ * Devin rows are visible by AUTHORSHIP, not by account: the corporate Devin
+ * layer serves every web user, and a row belongs to whoever initiated it
+ * (`initiated_by_user_id`), or to the host when nobody did (CLI runs).
+ * Owner-facing lists (`shared-codex`) therefore include only own and
+ * host-level Codex/Devin rows - before 30.11.26 they included every row,
+ * so the owner's sidebar filled up with employee chats. Guests (`hide-codex`)
+ * see rows they initiated regardless of `account_dir`: the Devin
+ * synchronizer used to stamp the owner's account dir onto web-authored rows
+ * (it is machine-global), which hid a guest's own chats from their sidebar.
+ * Calls without a request context (internal sync/classification) keep the
+ * wide host-level view - they act for the platform, not for a person.
+ */
+function accountVisibilitySql(
+  visibility: SessionAccountVisibility,
+  tableAlias = '',
+): string {
+  const prefix = tableAlias ? `${tableAlias}.` : '';
+  const currentAccount = `(${prefix}account_dir IS NULL OR ${prefix}account_dir = ?)`;
+
+  if (visibility === 'all') {
+    return '';
+  }
+  const initiatedBy = Number(getRequestRuntimeContext()?.userId);
+  const hasUser = Number.isFinite(initiatedBy);
+
+  if (visibility === 'shared-codex') {
+    if (!hasUser) {
+      // Внутренний вызов без человека (синхронизация, классификатор) — широкий
+      // хостовый обзор, как прежде: платформа видит всё, человек — нет.
+      return ` AND (${prefix}provider IN ('codex', 'devin') OR ${currentAccount})`;
+    }
+    // Владелец/привилегированный: свои Codex/Devin-чаты + безавторские строки
+    // хоста (CLI). Чужие чаты сотрудников в его ленту больше не попадают.
+    return ` AND ((${prefix}provider IN ('codex', 'devin') AND (${prefix}initiated_by_user_id IS NULL OR ${prefix}initiated_by_user_id = ${initiatedBy})) OR (${prefix}provider NOT IN ('codex', 'devin') AND ${currentAccount}))`;
+  }
+  if (visibility === 'hide-codex') {
+    // Гость видит свои же чаты любого помощника по авторству
+    // (initiated_by_user_id = я) независимо от account_dir — devin-строкам
+    // синхронизатор раньше штамповал каталог владельца и прятал чат от автора.
+    // Остальное — только не-codex/devin своего аккаунта.
+    const ownInitiated = hasUser
+      ? `${prefix}initiated_by_user_id = ${initiatedBy} OR `
+      : '';
+    return ` AND (${ownInitiated}(${prefix}provider NOT IN ('codex', 'devin') AND ${currentAccount}))`;
+  }
+  return ` AND ${currentAccount}`;
+}
+
+/**
+ * Срез списка чатов под открытый вид панели: помощник (Codex, Devin или все
+ * остальные) и блок верхней панели. Тот же отбор, что у ленты последних
+ * чатов (`getRecentSessionsPage`), — иначе «Показать ещё чаты» грузит
+ * страницы со всеми помощниками и в отфильтрованном списке почти ничего не
+ * добавляется.
+ */
+export type SessionListScope = {
+  providerSpace?: 'codex' | 'devin' | 'claude';
+  serverScope?: ServerScope;
+};
+
+function sessionListScopeSql(
+  scope: SessionListScope | undefined,
+  tableAlias = 'sessions',
+): { sql: string; params: unknown[] } {
+  const prefix = `${tableAlias}.`;
+  let sql = '';
+  const params: unknown[] = [];
+
+  if (scope?.providerSpace === 'codex' || scope?.providerSpace === 'devin') {
+    // Пространство devin у владельца включает и claude-чаты закреплённых
+    // проектов («Промпты» — мозги Claude, но видны в базе Devin; Егор 25.10.26).
+    const pinnedOr = scope.providerSpace === 'devin' ? ` OR ${pinnedProjectPathSql(prefix.slice(0, -1))}` : '';
+    sql += ` AND (${prefix}provider = '${scope.providerSpace}'${pinnedOr})`;
+  } else if (scope?.providerSpace === 'claude') {
+    sql += ` AND ${prefix}provider NOT IN ('codex', 'devin') AND NOT ${pinnedProjectPathSql(prefix.slice(0, -1))}`;
+  }
+
+  if (scope?.serverScope) {
+    sql += ` AND COALESCE(${prefix}server_scope, (SELECT projects.server_scope FROM projects WHERE projects.project_path = ${prefix}project_path), 'main') = ?`;
+    params.push(scope.serverScope);
+  }
+
+  return { sql, params };
+}
+
 export const sessionsDb = {
   /**
    * Upserts one session row discovered on disk by a provider synchronizer.
@@ -161,11 +256,13 @@ export const sessionsDb = {
    */
   /**
    * `titleSource` is opt-in: callers that know how to classify their
-   * candidate title (currently only the Claude synchronizer) pass it and get
-   * the tiered naive/ai/custom comparison from `resolveTitleUpdate()`.
-   * Callers that omit it (cursor/codex/opencode synchronizers) keep the
-   * original "freeze once any custom_name exists" behavior unchanged, so
-   * this fix stays scoped to the provider it was reported for.
+   * candidate title (the Claude synchronizer from transcript title events,
+   * the Devin synchronizer from the CLI's generated `sessions.title`) pass
+   * it and get the tiered naive/ai/custom comparison from
+   * `resolveTitleUpdate()`. Callers that omit it (cursor/codex/opencode
+   * synchronizers) keep the original "freeze once any custom_name exists"
+   * behavior unchanged, so this fix stays scoped to the provider it was
+   * reported for.
    */
   /*
    * `project_path` у рождённой в вебе строки (`origin='web'`) провайдер не
@@ -347,6 +444,51 @@ export const sessionsDb = {
     );
 
     return sessionId;
+  },
+
+  /**
+   * Write-ahead первого сообщения нового чата (02.12.26): текст ложится в
+   * строку сессии в момент создания — до первого хода чат уже нельзя
+   * потерять бесследно вместе с содержимым. Очищается приёмом первого
+   * сообщения через сокет.
+   */
+  setPendingFirstMessage(sessionId: string, text: string): void {
+    getConnection()
+      .prepare('UPDATE sessions SET pending_first_message = ? WHERE session_id = ?')
+      .run(text, sessionId);
+  },
+
+  clearPendingFirstMessage(sessionId: string): void {
+    getConnection()
+      .prepare('UPDATE sessions SET pending_first_message = NULL WHERE session_id = ? AND pending_first_message IS NOT NULL')
+      .run(sessionId);
+  },
+
+  getPendingFirstMessage(sessionId: string): string | null {
+    const row = getConnection()
+      .prepare('SELECT pending_first_message FROM sessions WHERE session_id = ?')
+      .get(sessionId) as { pending_first_message: string | null } | undefined;
+    const text = row?.pending_first_message;
+    return typeof text === 'string' && text.trim() ? text : null;
+  },
+
+  /**
+   * Последняя использованная в проекте пара «помощник+модель» — чем думал
+   * самый свежий по активности чат папки (Егор 26.10.26: закреплённая папка
+   * запоминает последнюю выбранную модель, новый чат наследует её). Чаты без
+   * записанной модели (созданные, но ещё не отправленные) пропускаются —
+   * «использованной» считается модель, с которой реально шёл ход.
+   */
+  getLatestProjectBrain(projectPath: string): { provider: string; model: string | null } | null {
+    const row = getConnection().prepare(
+      `SELECT provider, model FROM sessions
+       WHERE project_path = ?
+         AND provider IN ('claude', 'devin')
+         AND model IS NOT NULL AND model <> ''
+       ORDER BY updated_at DESC
+       LIMIT 1`
+    ).get(projectPath) as { provider: string; model: string | null } | undefined;
+    return row ?? null;
   },
 
   /**
@@ -547,16 +689,30 @@ export const sessionsDb = {
   },
 
   /**
-   * Вешает или снимает ярлык-флажок. `updated_at` не трогаем: ярлык — метка,
-   * а не активность, и чат не должен от него подниматься в списке.
+   * Вешает, снимает или переключает метку чата. `updated_at` не трогаем:
+   * метка — не активность, и чат не должен от неё подниматься в списке.
+   * Флажок и галочка взаимоисключаются.
    */
-  setSessionFlagged(sessionId: string, flagged: boolean): void {
+  setSessionMark(sessionId: string, mark: 'none' | 'flag' | 'done'): void {
     const db = getConnection();
     db.prepare(
       `UPDATE sessions
-       SET is_flagged = ?
+       SET is_flagged = ?, is_done = ?
        WHERE session_id = ?`
-    ).run(flagged ? 1 : 0, sessionId);
+    ).run(mark === 'flag' ? 1 : 0, mark === 'done' ? 1 : 0, sessionId);
+  },
+
+  /**
+   * Отмечает/снимает признак «промпт из этого чата «Промптов» уже ушёл
+   * кнопкой «В новый чат». `updated_at` не трогаем — метка не активность.
+   */
+  setSessionPromptLaunched(sessionId: string, launched: boolean): void {
+    const db = getConnection();
+    db.prepare(
+      `UPDATE sessions
+       SET prompt_launched = ?
+       WHERE session_id = ?`
+    ).run(launched ? 1 : 0, sessionId);
   },
 
   setSessionGroup(sessionId: string, groupId: string | null, groupLabel: string | null): void {
@@ -593,7 +749,8 @@ export const sessionsDb = {
 
   /**
    * Active (non-archived) sessions for a project that have no topic group
-   * yet, newest first - the candidate pool for "Organize by topic".
+   * yet, newest first - the candidate pool for "Organize by topic". Devin chats are
+   * left out: that pass asks Claude, and Devin mode must spend only Devin tokens.
    */
   getUngroupedSessionsByProjectPath(projectPath: string, limit: number): SessionRow[] {
     const db = getConnection();
@@ -605,6 +762,7 @@ export const sessionsDb = {
          WHERE project_path = ?
            AND isArchived = 0
            AND group_id IS NULL
+           AND provider <> 'devin'
          ORDER BY datetime(COALESCE(updated_at, created_at)) DESC, session_id DESC
          LIMIT ?`
       )
@@ -748,20 +906,49 @@ export const sessionsDb = {
    * and correctly ordered across projects instead of flattening only the
    * per-project slices already loaded by the client.
    */
-  getRecentSessionsPage(limit: number, offset: number, serverScope?: ServerScope): RecentSessionsPage {
+  getRecentSessionsPage(
+    limit: number,
+    offset: number,
+    serverScope?: ServerScope,
+    providerSpace?: 'codex' | 'devin' | 'claude',
+    accountVisibility: SessionAccountVisibility = 'current',
+    includeInternal = false,
+  ): RecentSessionsPage {
     const db = getConnection();
     // Лента отдаётся по одному блоку верхней панели за раз. Отбирать на
     // клиенте нельзя: страница берётся по 40 чатов, и при отборе после
     // выдачи страница второго сервера почти всегда оказывалась бы пустой,
     // а «показать ещё» не находило бы конца.
-    const scopeClause = serverScope
+    const scopeClause = (serverScope
       ? ` AND COALESCE(sessions.server_scope, projects.server_scope, 'main') = ?`
-      : '';
+      : '')
+      // Чаты Codex — свой список, как второй блок (Егор 29.09.26: «его чат
+      // находится среди других чатов — странно и неудобно»).
+      + (providerSpace === 'codex' ? ` AND sessions.provider = 'codex'` : '')
+      + (providerSpace === 'devin' ? ` AND (sessions.provider = 'devin' OR ${pinnedProjectPathSql('sessions')})` : '')
+      + (providerSpace === 'claude' ? ` AND sessions.provider NOT IN ('codex', 'devin') AND NOT ${pinnedProjectPathSql('sessions')}` : '');
+    // Лента — только чаты, запущенные человеком (Егор 15.10.26: «запуски
+    // нейросетей я не должен видеть, мне важен результат»). Служебные =
+    // origin='auto' + одноразовые папки (та же логика, что isMachineMadeChat
+    // в chat-groups). includeInternal возвращает служебные одним параметром —
+    // маленькая кнопка «показать служебные» внизу списка. Проект «Промпты»
+    // всегда остаётся только в своей закреплённой секции (Егор 19.10.26).
+    const internalClause = includeInternal ? '' : `
+      AND (sessions.origin IS NULL OR sessions.origin <> 'auto')
+      AND (sessions.project_path IS NULL OR (
+        sessions.project_path NOT LIKE '/tmp/%'
+        AND lower(sessions.project_path) NOT GLOB '*e2e[-_]*'
+        AND lower(sessions.project_path) NOT GLOB '*e2e'
+      ))
+    `;
+    const promptsClause = `
+      AND COALESCE(sessions.project_path, '') <> '/home/claude/prompts'
+      AND COALESCE(projects.custom_project_name, '') <> 'Промпты'
+    `;
     const visibilityClause = `
       sessions.isArchived = 0
       AND (projects.isArchived IS NULL OR projects.isArchived = 0)
-      AND (sessions.account_dir IS NULL OR sessions.account_dir = ?)
-    ` + scopeClause;
+    ` + internalClause + promptsClause + accountVisibilitySql(accountVisibility, 'sessions') + scopeClause;
     const accountDir = getActiveAccountDir();
     const scopeParams = serverScope ? [serverScope] : [];
     const rows = db
@@ -794,13 +981,13 @@ export const sessionsDb = {
    * Archived rows are intentionally queried separately so the caller can render
    * them in a dedicated view without reintroducing them into active session lists.
    */
-  getArchivedSessions(): SessionRow[] {
+  getArchivedSessions(accountVisibility: SessionAccountVisibility = 'current'): SessionRow[] {
     const db = getConnection();
     const rows = db
       .prepare(
         `SELECT ${SESSION_ROW_COLUMNS}
          FROM sessions
-         WHERE isArchived = 1` + ACCOUNT_SCOPE_SQL + `
+         WHERE isArchived = 1` + accountVisibilitySql(accountVisibility) + `
          ORDER BY datetime(COALESCE(updated_at, created_at)) DESC, session_id DESC`
       )
       .all(getActiveAccountDir()) as SessionRow[];
@@ -827,26 +1014,41 @@ export const sessionsDb = {
    * Permanent project deletion must see every session row for the path,
    * including archived ones, so their transcript files can be cleaned up.
    */
-  getSessionsByProjectPathIncludingArchived(projectPath: string): SessionRow[] {
+  getSessionsByProjectPathIncludingArchived(
+    projectPath: string,
+    accountVisibility: SessionAccountVisibility = 'current',
+  ): SessionRow[] {
     const db = getConnection();
     const normalizedProjectPath = normalizeProjectPath(projectPath);
     // Скоуп обязателен и здесь: путь проекта не уникален между аккаунтами
     // (симлинк/realpath дают один project_path у разных webuser-корней), и без
-    // него архивный вид показывал чужие сессии.
+    // него архивный вид показывал чужие сессии. Permanent project deletion
+    // передаёт 'all' явно — оно обязано вычистить транскрипты всех владельцев.
+    const visibilitySql = accountVisibility
+      ? accountVisibilitySql(accountVisibility)
+      : '';
+    const visibilityParams = accountVisibility ? [getActiveAccountDir()] : [];
     const rows = db
       .prepare(
         `SELECT ${SESSION_ROW_COLUMNS}
          FROM sessions
-         WHERE project_path = ?` + ACCOUNT_SCOPE_SQL
+         WHERE project_path = ?${visibilitySql}`
       )
-      .all(normalizedProjectPath, getActiveAccountDir()) as SessionRow[];
+      .all(normalizedProjectPath, ...visibilityParams) as SessionRow[];
 
     return normalizeSessionRows(rows);
   },
 
-  getSessionsByProjectPathPage(projectPath: string, limit: number, offset: number): SessionRow[] {
+  getSessionsByProjectPathPage(
+    projectPath: string,
+    limit: number,
+    offset: number,
+    accountVisibility: SessionAccountVisibility = 'current',
+    scope?: SessionListScope,
+  ): SessionRow[] {
     const db = getConnection();
     const normalizedProjectPath = normalizeProjectPath(projectPath);
+    const scopeSql = sessionListScopeSql(scope);
     // Чаты, перенесённые в другой блок поимённо (`server_scope` задан и не
     // совпадает с блоком папки), идут в первую порцию: панель делит папку по
     // блокам уже у себя, и старый перенесённый чат за пределами первых 20 не
@@ -858,7 +1060,7 @@ export const sessionsDb = {
         `SELECT ${SESSION_ROW_COLUMNS}
          FROM sessions
          WHERE project_path = ?
-           AND isArchived = 0` + ACCOUNT_SCOPE_SQL + `
+           AND isArchived = 0` + accountVisibilitySql(accountVisibility) + scopeSql.sql + `
          ORDER BY (
            sessions.server_scope IS NOT NULL
            AND sessions.server_scope <> COALESCE(
@@ -868,9 +1070,153 @@ export const sessionsDb = {
          ) DESC, datetime(COALESCE(updated_at, created_at)) DESC, session_id DESC
          LIMIT ? OFFSET ?`
       )
-      .all(normalizedProjectPath, getActiveAccountDir(), limit, offset) as SessionRow[];
+      .all(normalizedProjectPath, getActiveAccountDir(), ...scopeSql.params, limit, offset) as SessionRow[];
 
     return normalizeSessionRows(rows);
+  },
+
+  /**
+   * Порции чатов сразу для всех папок списка проектов: одна выборка с
+   * нумерацией строк внутри каждой папки вместо отдельного запроса на папку.
+   * Отбор и порядок — ровно как у getSessionsByProjectPathPage (перенесённые
+   * в другой блок чаты первыми, дальше по дате). 14.10.26 список проектов
+   * делал ~3 запроса на каждую из ~110 папок — на занятом процессоре это
+   * стоило больше секунды на запрос списка.
+   */
+  getSessionsByProjectPathsPage(
+    projectPaths: string[],
+    limit: number,
+    offset: number,
+    accountVisibility: SessionAccountVisibility = 'current',
+    scope?: SessionListScope,
+  ): Map<string, SessionRow[]> {
+    const result = new Map<string, SessionRow[]>();
+    if (projectPaths.length === 0) return result;
+    const db = getConnection();
+    const normalized = projectPaths.map((p) => normalizeProjectPath(p));
+    const visibilitySql = accountVisibilitySql(accountVisibility, 's');
+    const scopeSql = sessionListScopeSql(scope, 's');
+    const params: unknown[] = [...normalized];
+    if (visibilitySql.includes('?')) params.push(getActiveAccountDir());
+    params.push(...scopeSql.params, offset, offset + limit);
+    const columns = SESSION_ROW_COLUMNS.split(', ').map((c) => `s.${c}`).join(', ');
+    const rows = db
+      .prepare(
+        `SELECT * FROM (
+           SELECT ${columns},
+             ROW_NUMBER() OVER (
+               PARTITION BY s.project_path
+               ORDER BY (
+                 s.server_scope IS NOT NULL
+                 AND s.server_scope <> COALESCE(
+                   (SELECT projects.server_scope FROM projects WHERE projects.project_path = s.project_path),
+                   'main'
+                 )
+               ) DESC,
+               datetime(COALESCE(s.updated_at, s.created_at)) DESC,
+               s.session_id DESC
+             ) AS __rn
+           FROM sessions s
+           WHERE s.project_path IN (${normalized.map(() => '?').join(',')})
+             AND s.isArchived = 0` + visibilitySql + scopeSql.sql + `
+         )
+         WHERE __rn > ? AND __rn <= ?
+         ORDER BY project_path, __rn`
+      )
+      .all(...params) as Array<SessionRow & { __rn: number }>;
+
+    for (const row of rows) {
+      const key = normalizeProjectPath(row.project_path ?? '');
+      const list = result.get(key) ?? [];
+      list.push(row);
+      result.set(key, list);
+    }
+    for (const [key, list] of result) {
+      result.set(key, normalizeSessionRows(list));
+    }
+    return result;
+  },
+
+  /**
+   * «Сколько чатов» для всех папок одним GROUP BY — пара к
+   * getSessionsByProjectPathsPage.
+   */
+  countSessionsByProjectPaths(
+    projectPaths: string[],
+    accountVisibility: SessionAccountVisibility = 'current',
+    scope?: SessionListScope,
+  ): Map<string, number> {
+    const result = new Map<string, number>();
+    if (projectPaths.length === 0) return result;
+    const db = getConnection();
+    const normalized = projectPaths.map((p) => normalizeProjectPath(p));
+    const visibilitySql = accountVisibilitySql(accountVisibility, 's');
+    const scopeSql = sessionListScopeSql(scope, 's');
+    const params: unknown[] = [...normalized];
+    if (visibilitySql.includes('?')) params.push(getActiveAccountDir());
+    params.push(...scopeSql.params);
+    const rows = db
+      .prepare(
+        `SELECT s.project_path AS project_path, COUNT(*) AS count
+         FROM sessions s
+         WHERE s.project_path IN (${normalized.map(() => '?').join(',')})
+           AND s.isArchived = 0` + visibilitySql + scopeSql.sql + `
+         GROUP BY s.project_path`
+      )
+      .all(...params) as Array<{ project_path: string; count: number }>;
+
+    for (const row of rows) {
+      result.set(normalizeProjectPath(row.project_path), Number(row.count));
+    }
+    return result;
+  },
+
+  /**
+   * Раскладка чатов по помощнику и блоку для всех папок одним запросом —
+   * пакетная версия countSessionsByProjectPathGrouped.
+   */
+  countSessionsByProjectPathsGrouped(
+    projectPaths: string[],
+    accountVisibility: SessionAccountVisibility = 'current',
+  ): Map<string, Array<{ provider: string; serverScope: ServerScope; count: number }>> {
+    const result = new Map<string, Array<{ provider: string; serverScope: ServerScope; count: number }>>();
+    if (projectPaths.length === 0) return result;
+    const db = getConnection();
+    const normalized = projectPaths.map((p) => normalizeProjectPath(p));
+    const visibilitySql = accountVisibilitySql(accountVisibility, 's');
+    const params: unknown[] = [...normalized];
+    if (visibilitySql.includes('?')) params.push(getActiveAccountDir());
+    const rows = db
+      .prepare(
+        `SELECT s.project_path AS project_path,
+                s.provider AS provider,
+                COALESCE(s.server_scope,
+                  (SELECT projects.server_scope FROM projects WHERE projects.project_path = s.project_path),
+                  'main') AS effective_scope,
+                COUNT(*) AS count
+         FROM sessions s
+         WHERE s.project_path IN (${normalized.map(() => '?').join(',')})
+           AND s.isArchived = 0` + visibilitySql + `
+         GROUP BY s.project_path, s.provider, effective_scope`
+      )
+      .all(...params) as Array<{
+        project_path: string;
+        provider: string;
+        effective_scope: ServerScope;
+        count: number;
+      }>;
+
+    for (const row of rows) {
+      const key = normalizeProjectPath(row.project_path);
+      const list = result.get(key) ?? [];
+      list.push({
+        provider: row.provider,
+        serverScope: row.effective_scope,
+        count: Number(row.count),
+      });
+      result.set(key, list);
+    }
+    return result;
   },
 
   /**
@@ -919,19 +1265,100 @@ export const sessionsDb = {
     return result.changes;
   },
 
-  countSessionsByProjectPath(projectPath: string): number {
+  /**
+   * Moves indexed Devin sessions that never had an app row into the archive
+   * - once.
+   *
+   * Before 07.10.26 the Devin synchronizer stamped every session it found on
+   * disk as origin 'terminal' and left it in the active list, so one-shot
+   * probes and model loans (`devin -p`, external ACP runs) piled up in the
+   * regular sidebar. Foreign sessions now arrive as 'auto' and archive on
+   * insert; this is the one-off catch-up for the rows indexed before that.
+   *
+   * Discriminator: an app-owned chat's row keeps its own UUID `session_id`
+   * with the Devin slug in `provider_session_id`; a row indexed straight
+   * off disk repeats the slug in both columns. The origin is flipped to
+   * 'auto' too - 'terminal' was a placeholder that claimed these runs were
+   * typed by a person.
+   *
+   * Records that it ran, so a session the user later takes back OUT of the
+   * archive is never quietly re-archived behind them.
+   */
+  archiveForeignDevinSessionsOnce(accountDir: string): number {
+    const db = getConnection();
+    const flagKey = `devin_foreign_sessions_tidied:${accountDir}`;
+    if (appConfigDb.get(flagKey)) {
+      return 0;
+    }
+
+    const result = db
+      .prepare(
+        `UPDATE sessions SET isArchived = 1, origin = 'auto'
+         WHERE account_dir = ? AND provider = 'devin'
+           AND provider_session_id IS NOT NULL
+           AND session_id = provider_session_id`
+      )
+      .run(accountDir);
+
+    appConfigDb.set(flagKey, new Date().toISOString());
+    return result.changes;
+  },
+
+  countSessionsByProjectPath(
+    projectPath: string,
+    accountVisibility: SessionAccountVisibility = 'current',
+    scope?: SessionListScope,
+  ): number {
     const db = getConnection();
     const normalizedProjectPath = normalizeProjectPath(projectPath);
+    const scopeSql = sessionListScopeSql(scope);
     const row = db
       .prepare(
         `SELECT COUNT(*) AS count
          FROM sessions
          WHERE project_path = ?
-           AND isArchived = 0` + ACCOUNT_SCOPE_SQL
+           AND isArchived = 0` + accountVisibilitySql(accountVisibility) + scopeSql.sql
       )
-      .get(normalizedProjectPath, getActiveAccountDir()) as { count: number } | undefined;
+      .get(normalizedProjectPath, getActiveAccountDir(), ...scopeSql.params) as { count: number } | undefined;
 
     return Number(row?.count ?? 0);
+  },
+
+  /**
+   * Раскладка чатов папки по помощнику и блоку верхней панели — «сколько
+   * всего» в каждом из срезов, по которым панель делит список. Нужна, чтобы
+   * «Показать ещё чаты» знало конец списка внутри своего среза, а не всех
+   * помощников сразу.
+   */
+  countSessionsByProjectPathGrouped(
+    projectPath: string,
+    accountVisibility: SessionAccountVisibility = 'current',
+  ): Array<{ provider: string; serverScope: ServerScope; count: number }> {
+    const db = getConnection();
+    const normalizedProjectPath = normalizeProjectPath(projectPath);
+    const rows = db
+      .prepare(
+        `SELECT sessions.provider AS provider,
+                COALESCE(sessions.server_scope,
+                  (SELECT projects.server_scope FROM projects WHERE projects.project_path = sessions.project_path),
+                  'main') AS effective_scope,
+                COUNT(*) AS count
+         FROM sessions
+         WHERE sessions.project_path = ?
+           AND sessions.isArchived = 0` + accountVisibilitySql(accountVisibility, 'sessions') + `
+         GROUP BY sessions.provider, effective_scope`
+      )
+      .all(normalizedProjectPath, getActiveAccountDir()) as Array<{
+        provider: string;
+        effective_scope: ServerScope;
+        count: number;
+      }>;
+
+    return rows.map((row) => ({
+      provider: row.provider,
+      serverScope: row.effective_scope,
+      count: Number(row.count),
+    }));
   },
 
   deleteSessionsByProjectPath(projectPath: string): void {

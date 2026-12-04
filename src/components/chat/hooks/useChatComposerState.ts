@@ -11,7 +11,8 @@ import type {
 } from 'react';
 import { useDropzone } from 'react-dropzone';
 
-import { authenticatedFetch } from '../../../utils/api';
+import { CONTINUE_IN_PROVIDER_EVENT } from '../../../hooks/useCodexAccount';
+import { authenticatedFetch, getStoredAuthToken } from '../../../utils/api';
 import type { MarkSessionProcessing, SessionActivityMap } from '../../../hooks/useSessionProtection';
 import { readSelectedDevinConnectionId } from '../../../hooks/useDevinConnectionPicker';
 import { grantClaudeToolPermission } from '../utils/chatPermissions';
@@ -26,6 +27,15 @@ import {
   writeDraftInput,
 } from '../utils/chatStorage';
 import { clearAttachmentDraft, stashAttachmentDraft, takeAttachmentDraft } from '../utils/attachmentDrafts';
+import { INSERT_COMPOSER_TEXT_EVENT } from '../utils/composerInsert';
+import {
+  appendPendingSend,
+  clearPendingSends,
+  listPendingSends,
+  removePendingSend,
+  stampPendingSession,
+  type PendingSessionSend,
+} from '../utils/pendingSessionSends';
 import type {
   ChatAttachment,
   ChatMessage,
@@ -42,6 +52,7 @@ import { prepareStep } from '../utils/contextLevel';
 
 import { useFileMentions } from './useFileMentions';
 import { type SlashCommand, useSlashCommands } from './useSlashCommands';
+import { reportProviderProbe } from '../../../hooks/providerProbe';
 
 // Полоска ленты, которая остаётся видимой над полем ввода, и нижний предел
 // высоты поля (четыре строки), см. updateComposerRoom.
@@ -53,13 +64,30 @@ const COMPOSER_ROOM_FLOOR_PX = 96;
  * может пересоздать экран, а выжимка должна дожить до него.
  */
 let pendingHandoff: { projectId: string; message: string } | null = null;
+
+/*
+ * Постановка первого сообщения нового чата извне хука (кнопка «В новый чат»
+ * на промпт-блоке в ленте): кнопка не достаёт до состояния композера, поэтому
+ * пишет в тот же слот, что и выжимка handoff, а подписчик будит эффект —
+ * дальше текст уходит обычной посылкой с очередью и защитой от потери.
+ */
+const pendingFirstMessageListeners = new Set<() => void>();
+
+export function queuePendingFirstMessage(projectId: string, message: string) {
+  pendingHandoff = { projectId, message };
+}
+
+export function notifyPendingFirstMessage() {
+  for (const listener of pendingFirstMessageListeners) listener();
+}
+
 /** Идёт ли опрос задачи — один на вкладку, даже если экран чата пересоздан. */
 let handoffPolling = false;
 /** На каком десятке процентов окна этой вкладкой уже просили заготовку — по чатам. */
 const preparedHandoffSteps = new Map<string, number>();
 
 /** Начатая задача переноса — в браузере, чтобы пережить выгрузку вкладки. */
-type HandoffJobRecord = { sessionId: string; projectId: string; startedAt: number; goal?: string };
+type HandoffJobRecord = { sessionId: string; projectId: string; startedAt: number; goal?: string; target?: 'codex' };
 const HANDOFF_JOB_KEY = 'handoff_job';
 /** Сервер хранит задачу 30 минут после конца; дольше ждать нечего. */
 const HANDOFF_JOB_MAX_AGE_MS = 30 * 60 * 1000;
@@ -95,6 +123,12 @@ interface UseChatComposerStateArgs {
   selectedSession: ProjectSession | null;
   currentSessionId: string | null;
   provider: LLMProvider;
+  /** Мозг хода в чате привязанной вкладки («Промпты»); у остальных — null. */
+  pinnedBrainProvider?: LLMProvider | null;
+  /** Провайдер, под которым создаётся новая сессия в записи очереди: у
+   *  привязанной вкладки — мозг папки/явный выбор, не глобальный provider,
+   *  иначе свежий Claude-чат вспыхивал Devin до синхронизации сессии. */
+  sessionCreateProvider?: LLMProvider | null;
   permissionMode: PermissionMode | string;
   cyclePermissionMode: () => void;
   resolvePermissionModeForProvider: (provider: LLMProvider, requestedMode: PermissionMode | string) => PermissionMode;
@@ -123,6 +157,14 @@ interface UseChatComposerStateArgs {
    * /session/:id and records it as the current session.
    */
   onSessionEstablished?: (sessionId: string, context: SessionEstablishedContext) => void;
+  /**
+   * Пузыри отправленных в ещё не созданный чат сообщений: показ сразу
+   * (addPendingSendMessage), привязка к готовой сессии (bindPendingMessages),
+   * уборка при полном отказе доставки (discardPendingSendMessages).
+   */
+  addPendingSendMessage?: (msg: ChatMessage) => void;
+  bindPendingMessages?: (sessionId: string) => void;
+  discardPendingSendMessages?: () => void;
   onInputFocusChange?: (focused: boolean) => void;
   onFileOpen?: (filePath: string, diffInfo?: unknown) => void;
   onShowSettings?: () => void;
@@ -217,6 +259,51 @@ const createFakeSubmitEvent = () => {
 const MAX_ATTACHMENT_COUNT = 10;
 /** Сколько держать засов отправки, если запуск так и не начался (обрыв, отказ сервера). */
 const SUBMIT_LOCK_FAILSAFE_MS = 20_000;
+/**
+ * Один запрос создания сессии не должен висеть вечно: на просевшем сервере
+ * fetch молчал бы минутами. Полный отказ — после PENDING_SEND_GIVE_UP_MS
+ * повторов (просадки боя доходили до ~90 секунд, запас кратный).
+ */
+const SESSION_CREATE_TIMEOUT_MS = 30_000;
+const PENDING_SEND_GIVE_UP_MS = 10 * 60_000;
+
+/**
+ * POST /api/providers/sessions для очереди «нового чата» — с потолком
+ * ожидания, чтобы зависший запрос отпускал сторожа на следующий повтор.
+ */
+const createSessionForPendingSend = async (
+  record: PendingSessionSend,
+): Promise<{ sessionId: string; sessionName: string | null }> => {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), SESSION_CREATE_TIMEOUT_MS);
+  try {
+    const response = await authenticatedFetch('/api/providers/sessions', {
+      method: 'POST',
+      signal: controller.signal,
+      body: JSON.stringify({
+        provider: record.provider,
+        projectPath: record.projectPath,
+        initialMessage: record.content,
+      }),
+    });
+    if (!response.ok) {
+      throw new Error(`Failed to create session (${response.status})`);
+    }
+    const body = await response.json();
+    const sessionId = body?.data?.sessionId || null;
+    if (!sessionId) {
+      throw new Error('Session creation returned no session id');
+    }
+    // Пустое имя с сервера не затирает локальную выжимку — см. прежний путь.
+    const sessionName =
+      typeof body?.data?.sessionName === 'string' && body.data.sessionName.trim()
+        ? body.data.sessionName.trim()
+        : null;
+    return { sessionId, sessionName };
+  } finally {
+    clearTimeout(timer);
+  }
+};
 // Потолок на одно вложение. 10 МБ отсекали ровно тот случай, ради которого
 // вложения и нужны: скриншот экрана 2560x1440 весит около 11 МБ, и человек
 // получал отказ на самом обычном действии. Сервер принимает до 50 МБ
@@ -229,32 +316,66 @@ const isImageAttachment = (attachment: ChatAttachment) => {
   return /\.(gif|jpe?g|png|svg|webp)$/i.test(attachment.path || attachment.name || '');
 };
 
-const uploadAttachmentFiles = async (files: File[]): Promise<unknown[]> => {
+/*
+ * Загрузка — по одному файлу на запрос и через XHR: fetch не отдаёт прогресс
+ * тела запроса, а без процента по каждому файлу отправка выглядела мёртвой —
+ * человек жимкал «отправить» и минуту не понимал, что грузятся скрины
+ * (владелец 02.12.26). Порядок результата сохраняется по порядку files.
+ */
+const uploadOneAttachmentFile = (
+  file: File,
+  onProgress?: (fileName: string, percent: number) => void,
+): Promise<unknown> => new Promise((resolve, reject) => {
+  const xhr = new XMLHttpRequest();
+  xhr.open('POST', '/api/assets/files');
+  const token = getStoredAuthToken();
+  if (token) {
+    xhr.setRequestHeader('Authorization', `Bearer ${token}`);
+  }
+  xhr.upload.onprogress = (event) => {
+    if (event.lengthComputable && event.total > 0) {
+      onProgress?.(file.name, Math.min(99, Math.round((event.loaded / event.total) * 100)));
+    }
+  };
+  xhr.onload = () => {
+    if (xhr.status >= 200 && xhr.status < 300) {
+      try {
+        const result = JSON.parse(xhr.responseText);
+        const attachment = Array.isArray(result.attachments) ? result.attachments[0] : null;
+        if (!attachment) {
+          reject(new Error('File upload returned an incomplete result'));
+          return;
+        }
+        onProgress?.(file.name, 100);
+        resolve(attachment);
+      } catch {
+        reject(new Error('Bad upload response'));
+      }
+      return;
+    }
+    let message = 'Failed to upload files';
+    try {
+      message = JSON.parse(xhr.responseText)?.error || message;
+    } catch {
+      // Тело не json — остаётся общий текст.
+    }
+    reject(new Error(message));
+  };
+  xhr.onerror = () => reject(new Error('Network error during file upload'));
+  xhr.ontimeout = () => reject(new Error('File upload timed out'));
+  const formData = new FormData();
+  formData.append('files', file);
+  xhr.send(formData);
+});
+
+const uploadAttachmentFiles = async (
+  files: File[],
+  onProgress?: (fileName: string, percent: number) => void,
+): Promise<unknown[]> => {
   if (files.length === 0) {
     return [];
   }
-
-  const formData = new FormData();
-  files.forEach((file) => {
-    formData.append('files', file);
-  });
-
-  const response = await authenticatedFetch('/api/assets/files', {
-    method: 'POST',
-    headers: {},
-    body: formData,
-  });
-
-  if (!response.ok) {
-    const body = await response.json().catch(() => null);
-    throw new Error(body?.error || 'Failed to upload files');
-  }
-
-  const result = await response.json();
-  if (!Array.isArray(result.attachments) || result.attachments.length !== files.length) {
-    throw new Error('File upload returned an incomplete result');
-  }
-  return result.attachments;
+  return Promise.all(files.map((file) => uploadOneAttachmentFile(file, onProgress)));
 };
 
 export type QueuedDraft = {
@@ -271,6 +392,12 @@ export type QueuedDraft = {
    * permission settings while another session is being viewed.
    */
   options?: QueuedSendOptions;
+  /**
+   * Сервер сдался передавать строку агенту за все попытки — причина, которую
+   * док показывает под текстом. Решение (повторить, поправить, убрать) — за
+   * человеком.
+   */
+  error?: string;
 };
 
 const newDraftId = (): string => {
@@ -307,6 +434,8 @@ export function useChatComposerState({
   selectedSession,
   currentSessionId,
   provider,
+  pinnedBrainProvider = null,
+  sessionCreateProvider = null,
   permissionMode,
   cyclePermissionMode,
   resolvePermissionModeForProvider,
@@ -322,6 +451,9 @@ export function useChatComposerState({
   onStartNewChat,
   onSessionProcessing,
   onSessionEstablished,
+  addPendingSendMessage,
+  bindPendingMessages,
+  discardPendingSendMessages,
   onInputFocusChange,
   onFileOpen,
   onShowSettings,
@@ -330,21 +462,59 @@ export function useChatComposerState({
   setIsUserScrolledUp,
   setPendingPermissionRequests,
 }: UseChatComposerStateArgs) {
-  const [input, setInput] = useState(() => {
+  // Черновик читается ОДИН раз при создании поля — и текст, и вложения из
+  // одного снимка. Вложения обязаны входить в начальное состояние, а не
+  // подниматься эффектом: сквозная запись ниже на первом же прогоне пишет
+  // поле в карту, и пустое начальное состояние стирало черновик раньше,
+  // чем эффект восстановления успевал его прочитать.
+  const [initialDraft] = useState(() => {
     if (typeof window === 'undefined') {
-      return '';
+      return { input: '', files: [] as File[], uploaded: [] as unknown[] };
     }
     // Черновик принадлежит чату, а не проекту — см. draftScopeFor в chatStorage.
     const initialScope = draftScopeFor(selectedProject?.projectId, selectedSession?.id || currentSessionId || null);
     adoptLegacyProjectDraft(selectedProject?.projectId, initialScope);
-    return readDraftInput(initialScope);
+    const attachments = takeAttachmentDraft(initialScope);
+    return {
+      input: readDraftInput(initialScope),
+      files: attachments.files,
+      uploaded: attachments.uploaded,
+    };
   });
-  const [attachedFiles, setAttachedFiles] = useState<File[]>([]);
+  const [input, setInput] = useState(initialDraft.input);
+  const [attachedFiles, setAttachedFiles] = useState<File[]>(initialDraft.files);
   // Для подмены черновика при смене чата: эффект подмены не должен зависеть
   // от самих файлов, иначе он срабатывал бы на каждое добавление картинки.
   const attachedFilesRef = useRef(attachedFiles);
   attachedFilesRef.current = attachedFiles;
   const [uploadingFiles, setUploadingFiles] = useState<Map<string, number>>(new Map());
+  // Идёт ли загрузка вложений прямо сейчас — спиннер на кнопке отправки,
+  // иначе секунды аплоода после клика выглядели «не работает» (владелец 02.12.26).
+  const [isUploadingAttachments, setIsUploadingAttachments] = useState(false);
+  const uploadWithProgress = useCallback(async (files: File[]): Promise<unknown[]> => {
+    if (files.length === 0) {
+      return [];
+    }
+    setIsUploadingAttachments(true);
+    setUploadingFiles((previous) => {
+      const next = new Map(previous);
+      for (const file of files) {
+        next.set(file.name, 0);
+      }
+      return next;
+    });
+    try {
+      return await uploadAttachmentFiles(files, (fileName, percent) => {
+        setUploadingFiles((previous) => {
+          const next = new Map(previous);
+          next.set(fileName, percent);
+          return next;
+        });
+      });
+    } finally {
+      setIsUploadingAttachments(false);
+    }
+  }, []);
   const [fileErrors, setFileErrors] = useState<Map<string, string>>(new Map());
   const [isTextareaExpanded, setIsTextareaExpanded] = useState(false);
   const [commandModalPayload, setCommandModalPayload] = useState<CommandModalPayload | null>(null);
@@ -374,6 +544,43 @@ export function useChatComposerState({
   const draftScope = draftScopeFor(selectedProjectId, sessionKey);
   const draftScopeRef = useRef(draftScope);
   draftScopeRef.current = draftScope;
+  const pendingScopeSessionRef = useRef(new Map<string, string>());
+  // Жив ли ещё экземпляр композитора. Сторож доставки «нового чата» — долгий
+  // (до 10 минут повторов) и переживает уход человека в другой чат; по концу
+  // создания сессии решение «переводить ли экран» принимается по этому флагу
+  // вместе со сверкой области черновика — иначе интерфейс выдёргивал человека
+  // из выбранного им чата в свежесозданный (владелец 01.12.26).
+  const composerAliveRef = useRef(true);
+  useEffect(() => {
+    composerAliveRef.current = true;
+    return () => {
+      composerAliveRef.current = false;
+    };
+  }, []);
+
+  /*
+    Мосток `pendingScopeSessionRef` живёт, только пока человек стоит на том
+    самом экране нового чата: он нужен на считанные секунды между созданием
+    сессии в фоне и подстановкой её id в пропсы.
+
+    До этой правки запись не снималась НИКОГДА (комментарий утверждал обратное),
+    а область `project:<id>` общая у всех новых чатов папки — поэтому каждый
+    следующий «Новый чат» в той же папке находил в мостке ПРЕЖНЮЮ сессию и
+    отправка уходила в старый разговор, не создавая чата вовсе (владелец
+    01.12.26: «написал в новом чате, переключаюсь в старый — у меня в нём
+    сообщение»). Уход с экрана области обесценивает её мосток: возврат через
+    «Новый чат» — это новый чат, а не продолжение прежнего. Установленная
+    сессия при этом не теряется: на неё отправка попадает по sessionKey раньше
+    мостка, а мосток её области снимается самим переходом project:<id> → <id>.
+  */
+  const prevDraftScopeRef = useRef(draftScope);
+  useEffect(() => {
+    const previous = prevDraftScopeRef.current;
+    prevDraftScopeRef.current = draftScope;
+    if (previous && previous !== draftScope) {
+      pendingScopeSessionRef.current.delete(previous);
+    }
+  }, [draftScope]);
   const draftOwnerRef = useRef<string | null>(draftScope);
 
   // Очередь целиком, по порядку отправки. Первый элемент уйдёт следующим.
@@ -394,13 +601,14 @@ export function useChatComposerState({
   // Уже загруженные вложения сообщения, которое взяли из очереди обратно в
   // поле ввода. File-объектов может не быть (очередь пришла с другого
   // устройства) — тогда при отправке уходят эти описания, и снимок не теряется.
-  const carriedUploadedRef = useRef<unknown[]>([]);
+  const carriedUploadedRef = useRef<unknown[]>(initialDraft.uploaded);
   const queuedDrafts = useMemo<QueuedDraft[]>(
     () => serverQueue.map((item) => ({
       id: item.id,
       content: item.content,
       attachments: queuedFilesRef.current.get(item.id) ?? [],
       uploadedAttachments: Array.isArray(item.attachments) ? item.attachments : [],
+      error: item.error,
     })),
     [serverQueue],
   );
@@ -666,7 +874,10 @@ export function useChatComposerState({
       node = node.parentElement;
     }
     if (!pane) return;
-    const room = pane.clientHeight + target.offsetHeight - COMPOSER_FEED_MIN_PX;
+    // Потолок роста — половина общего места, а не вся лента минус щель:
+    // при составлении длинной очереди, пока ход работает, поле расползалось
+    // почти на весь экран и лента сжималась в узкую щель (владелец 02.12.26).
+    const room = (pane.clientHeight + target.offsetHeight - COMPOSER_FEED_MIN_PX) / 2;
     target.style.setProperty('--composer-room', `${Math.max(COMPOSER_ROOM_FLOOR_PX, Math.round(room))}px`);
   }, []);
 
@@ -848,8 +1059,11 @@ export function useChatComposerState({
     const toolsSettings = getToolsSettings();
 
     return {
+      // Мозг хода в чате привязанной вкладки («Промпты»): приходит из
+      // объединённого меню моделей, сервер переключает сессию по нему.
+      ...(pinnedBrainProvider ? { provider: pinnedBrainProvider } : {}),
       // Подписка Devin из пикера аккаунтов: платит за этот ход (новый или открытый чат), если годна.
-      ...(provider === 'devin' ? { devinConnectionId: readSelectedDevinConnectionId() } : {}),
+      ...((pinnedBrainProvider ?? provider) === 'devin' ? { devinConnectionId: readSelectedDevinConnectionId() } : {}),
       model: currentProviderModel,
       effort: currentProviderEffort,
       permissionMode: resolvePermissionModeForProvider(provider, permissionMode),
@@ -866,6 +1080,7 @@ export function useChatComposerState({
     currentProviderEffort,
     currentProviderModel,
     permissionMode,
+    pinnedBrainProvider,
     provider,
     resolvePermissionModeForProvider,
     selectedSession,
@@ -905,6 +1120,244 @@ export function useChatComposerState({
 
   useEffect(() => releaseSubmitLock, [releaseSubmitLock]);
 
+  /*
+    Доставка сообщений «нового чата», отправленных до создания сессии.
+
+    Раньше нажатие «Отправить» на пустом чате ждало POST /api/providers/sessions
+    и только потом рисовало пузырь и чистило поле. На перегруженном сервере или
+    при рвущейся мобильной связи человек смотрел в неизменный экран десятки
+    секунд и жал ещё раз — а при обрыве запроса сообщение терялось молча.
+    Егор 14.10.26: «максимально быстрый отклик, чтобы я знал, что сообщение
+    отправилось, и оно сохраняется и ждёт своей очереди вне зависимости от сети».
+
+    Теперь пузырь и запись в localStorage (utils/pendingSessionSends.ts)
+    появляются в момент нажатия. Дальше этот сторож создаёт сессию с повторами
+    (серверные паузы доходили до полутора минут — даём десять), прикрепляет
+    пузыри к созданной сессии и отправляет каждое сообщение через outbox
+    сокета, который сам ждёт расписки. Записи переживают перезагрузку страницы:
+    эффект ниже поднимает их заново.
+  */
+  const pendingSendInFlightRef = useRef(new Set<string>());
+  /**
+   * «Сессия области уже создана, до подстановки её id в пропсы». Окно между
+   * onSessionEstablished и перерисовкой: отправка в этот зазор должна уйти в
+   * созданную сессию, а не породить вторую. На новый «Новый сеанс» маркер
+   * сбрасывается — свежий чат той же папки обязан получить свою сессию.
+   */
+
+  const failPendingSends = useCallback(
+    (scope: string) => {
+      const records = listPendingSends(scope);
+      clearPendingSends(scope);
+      discardPendingSendMessages?.();
+      const restored = records.map((rec) => rec.content).filter(Boolean).join('\n\n');
+      if (restored) {
+        writeDraftInput(scope, restored);
+        if (draftScopeRef.current === scope) {
+          setInput(restored);
+          inputValueRef.current = restored;
+        }
+      }
+      addMessage({
+        type: 'error',
+        content:
+          'Сообщение не ушло: сервер долго не отвечал. Текст возвращён в поле ввода — отправьте ещё раз, когда связь восстановится.',
+        timestamp: new Date(),
+      });
+    },
+    [addMessage, discardPendingSendMessages],
+  );
+
+  const deliverPendingSessionSends = useCallback(
+    async (scope: string) => {
+      if (!scope || pendingSendInFlightRef.current.has(scope)) {
+        return;
+      }
+      pendingSendInFlightRef.current.add(scope);
+      try {
+        let backoffMs = 2_000;
+        const giveUpAt = Date.now() + PENDING_SEND_GIVE_UP_MS;
+        for (;;) {
+          // Сначала записи с уже созданной сессией — прямо в outbox.
+          for (const rec of listPendingSends(scope)) {
+            if (!rec.sessionId) continue;
+            sendMessage({
+              type: 'chat.send',
+              clientMessageId: rec.id,
+              sessionId: rec.sessionId,
+              content: rec.content,
+              options: { ...(rec.options ?? {}), attachments: rec.attachments ?? [] },
+            });
+            onSessionProcessing?.(rec.sessionId, {
+              statusText: null,
+              phase: 'starting',
+              detail: null,
+              canInterrupt: true,
+            });
+            removePendingSend(scope, rec.id);
+          }
+
+          const sessionless = listPendingSends(scope).filter((rec) => !rec.sessionId);
+          if (sessionless.length === 0) return;
+
+          let created: { sessionId: string; sessionName: string | null };
+          try {
+            created = await createSessionForPendingSend(sessionless[0]);
+          } catch (error) {
+            console.error('[pending-send] session creation failed:', error);
+            if (Date.now() >= giveUpAt) {
+              failPendingSends(scope);
+              return;
+            }
+            await new Promise((resolve) => setTimeout(resolve, backoffMs));
+            backoffMs = Math.min(Math.round(backoffMs * 1.7), 30_000);
+            continue;
+          }
+
+          const sessionId = created.sessionId;
+          // Проставляем id только записям без него: соседняя партия того же
+          // «нового чата» могла получить свою сессию раньше.
+          stampPendingSession(scope, sessionId);
+          bindPendingMessages?.(sessionId);
+          const first = sessionless[0];
+          // Человек всё ещё на том экране нового чата, откуда отправил?
+          // Область черновика сверяется с областью отправки: ушёл в другой
+          // чат — область сменилась (или композитор умер вовсе), и переводить
+          // экран в созданный чат нельзя. Доставка в сам чат продолжается в
+          // любом случае — она адресная, по id сессии.
+          const stillOnOriginScreen = composerAliveRef.current && draftScopeRef.current === scope;
+          // Мосток ставится, только когда человек на месте: иначе запись
+          // отравляет СЛЕДУЮЩИЙ новый чат той же папки — экран-то он покинул,
+          // и снять её переходу области уже нечему (владелец 01.12.26).
+          if (stillOnOriginScreen) {
+            pendingScopeSessionRef.current.set(scope, sessionId);
+          }
+          onSessionEstablished?.(sessionId, {
+            provider: first.provider,
+            project: selectedProject as Project,
+            summary: created.sessionName ?? first.summary ?? undefined,
+            activate: stillOnOriginScreen,
+          });
+        }
+      } finally {
+        pendingSendInFlightRef.current.delete(scope);
+      }
+    },
+    [
+      bindPendingMessages,
+      failPendingSends,
+      onSessionEstablished,
+      onSessionProcessing,
+      selectedProject,
+      sendMessage,
+    ],
+  );
+
+  /**
+   * Общее для «первой отправки нового чата» и «ещё одного сообщения, пока
+   * сессия создаётся»: пузырь на экран, поле чистится, запись — в очередь.
+   */
+  const queuePendingSessionSend = useCallback(
+    async (
+      scope: string,
+      content: string,
+      uploadedAttachments: unknown[],
+    ) => {
+      const attachments = uploadedAttachments as ChatAttachment[];
+      // Один номер на пузырь и на запись очереди: он же уходит в chat.send
+      // (clientMessageId) и возвращается в эхе `queued_<номер>` — сверка ленты
+      // узнаёт свои копии по нему, а не по совпадению времени.
+      const pendingId = newDraftId();
+      const userMessage: ChatMessage = {
+        type: 'user',
+        content,
+        images: attachments.filter(isImageAttachment),
+        files: attachments.filter((attachment) => !isImageAttachment(attachment)),
+        timestamp: new Date(),
+        clientMessageId: pendingId,
+      };
+      (addPendingSendMessage ?? addMessage)(userMessage);
+      appendPendingSend(scope, {
+        id: pendingId,
+        content,
+        attachments: uploadedAttachments,
+        options: buildSendOptions(content),
+        provider: sessionCreateProvider ?? provider,
+        projectPath: (selectedProject?.fullPath || selectedProject?.path || '') as string,
+        summary: getNotificationSessionSummary(null, content),
+        sessionId: null,
+        createdAt: Date.now(),
+      });
+      void deliverPendingSessionSends(scope);
+
+      clearDraftInput(scope);
+      if (draftScopeRef.current !== scope) {
+        clearAttachmentDraft(scope);
+        return;
+      }
+      setInput('');
+      inputValueRef.current = '';
+      setAttachedFiles([]);
+      carriedUploadedRef.current = [];
+      setUploadingFiles(new Map());
+      setFileErrors(new Map());
+      resetCommandMenuState();
+      setIsTextareaExpanded(false);
+      if (textareaRef.current) {
+        textareaRef.current.style.height = 'auto';
+      }
+      setIsUserScrolledUp(false);
+      setTimeout(() => scrollToBottom(), 100);
+    },
+    [
+      addMessage,
+      addPendingSendMessage,
+      buildSendOptions,
+      deliverPendingSessionSends,
+      provider,
+      resetCommandMenuState,
+      scrollToBottom,
+      selectedProject,
+      setIsUserScrolledUp,
+    ],
+  );
+
+  // Пережившие перезагрузку записи очереди «нового чата» поднимаются, когда
+  // композер снова показывает тот самый экран нового чата (та же область).
+  const resumedPendingScopesRef = useRef(new Set<string>());
+  useEffect(() => {
+    const scope = draftScope;
+    if (!scope || sessionKey) return;
+    const records = listPendingSends(scope);
+    if (records.length === 0) return;
+    if (!resumedPendingScopesRef.current.has(scope)) {
+      resumedPendingScopesRef.current.add(scope);
+      for (const rec of records) {
+        const attachments = (rec.attachments ?? []) as ChatAttachment[];
+        (addPendingSendMessage ?? addMessage)({
+          type: 'user',
+          content: rec.content,
+          images: attachments.filter(isImageAttachment),
+          files: attachments.filter((attachment) => !isImageAttachment(attachment)),
+          timestamp: new Date(rec.createdAt),
+          clientMessageId: rec.id,
+        });
+      }
+      const knownSessionId = records.find((rec) => rec.sessionId)?.sessionId;
+      if (knownSessionId) {
+        bindPendingMessages?.(knownSessionId);
+      }
+    }
+    void deliverPendingSessionSends(scope);
+  }, [
+    draftScope,
+    sessionKey,
+    addMessage,
+    addPendingSendMessage,
+    bindPendingMessages,
+    deliverPendingSessionSends,
+  ]);
+
   const handleSubmit = useCallback(
     async (
       event: FormEvent<HTMLFormElement> | MouseEvent | TouchEvent | KeyboardEvent<HTMLTextAreaElement>,
@@ -921,13 +1374,21 @@ export function useChatComposerState({
       const currentAttachments = attachedFiles;
       const previouslyUploadedAttachments = carriedUploadedRef.current;
       if (
-        (
-          !currentInput.trim()
-          && currentAttachments.length === 0
-          && previouslyUploadedAttachments.length === 0
-        )
-        || !selectedProject
+        !currentInput.trim()
+        && currentAttachments.length === 0
+        && previouslyUploadedAttachments.length === 0
       ) {
+        return;
+      }
+      // Без выбранного проекта отправлять некуда — но молчать нельзя:
+      // до этой правки клик выглядел мёртвым, и человек не понимал, чего
+      // не хватает (владелец 02.12.26: «жму отправить — ничего не происходит»).
+      if (!selectedProject) {
+        addMessage({
+          type: 'error',
+          content: 'Не выбран проект — выберите проект слева и отправьте снова.',
+          timestamp: new Date(),
+        });
         return;
       }
 
@@ -939,7 +1400,18 @@ export function useChatComposerState({
        * сообщение ждало входа человека на сайт (Егор 20.09.26). Теперь сервер
        * кладёт его в очередь сам и сам же отправляет по концу хода.
        */
-      if (isLoading) {
+      /*
+       * Экран нового чата (область project:<id>) не имеет права попасть в
+       * очередь ЧУЖОГО работающего разговора ни при каком состоянии флагов:
+       * isLoading и sessionKey — окружающее состояние, которое в переходные
+       * секунды может принадлежать прежнему открытому чату (владелец 02.12.26:
+       * «отправил в новом чате — сообщение встало в очередь старого»).
+       * Сообщение области project:<id> — всегда рождение новой сессии через
+       * pendingSessionSends ниже; очередь существующего чата — только когда
+       * область и есть этот чат.
+       */
+      const submitIsFreshChat = Boolean(submitDraftScope?.startsWith('project:'));
+      if (isLoading && !submitIsFreshChat) {
         const queuedSessionKey = sessionKey;
         if (!queuedSessionKey) {
           return;
@@ -950,7 +1422,7 @@ export function useChatComposerState({
         let uploadedAttachments: unknown[] = previouslyUploadedAttachments;
         if (uploadedAttachments.length === 0 && currentAttachments.length > 0) {
           try {
-            uploadedAttachments = await uploadAttachmentFiles(currentAttachments);
+            uploadedAttachments = await uploadWithProgress(currentAttachments);
           } catch (error) {
             const message = error instanceof Error ? error.message : 'Unknown error';
             console.error('Queued file upload failed:', error);
@@ -1038,6 +1510,32 @@ export function useChatComposerState({
         }
       }
 
+      // Сессия нового чата ещё создаётся (очередь pendingSessionSends не
+      // пуста) — следующее сообщение ложится туда же и уйдёт следом за первым.
+      if (submitDraftScope && listPendingSends(submitDraftScope).length > 0) {
+        let queuedAttachments = previouslyUploadedAttachments;
+        if (queuedAttachments.length === 0 && currentAttachments.length > 0) {
+          try {
+            queuedAttachments = await uploadWithProgress(currentAttachments);
+          } catch (error) {
+            const message = error instanceof Error ? error.message : 'Unknown error';
+            console.error('Queued file upload failed:', error);
+            addMessage({
+              type: 'error',
+              content: `Failed to upload files: ${message}`,
+              timestamp: new Date(),
+            });
+            return;
+          }
+        }
+        await queuePendingSessionSend(
+          submitDraftScope,
+          currentInput,
+          queuedAttachments,
+        );
+        return;
+      }
+
       // Засов берётся здесь, а не выше: пока идёт ответ, сообщения кладутся в
       // очередь, и копить их подряд — нормально. Охранять нужно только
       // настоящую отправку.
@@ -1053,7 +1551,7 @@ export function useChatComposerState({
       let uploadedAttachments = previouslyUploadedAttachments;
       if (uploadedAttachments.length === 0 && currentAttachments.length > 0) {
         try {
-          uploadedAttachments = await uploadAttachmentFiles(currentAttachments);
+          uploadedAttachments = await uploadWithProgress(currentAttachments);
         } catch (error) {
           const message = error instanceof Error ? error.message : 'Unknown error';
           console.error('File upload failed:', error);
@@ -1066,72 +1564,60 @@ export function useChatComposerState({
         }
       }
 
-      const resolvedProjectPath = selectedProject.fullPath || selectedProject.path || '';
-      const sessionSummary = getNotificationSessionSummary(selectedSession, currentInput);
-
       // The conversation always has a stable backend-allocated session id
-      // BEFORE the first websocket send: brand-new chats allocate one here
-      // via the session gateway. There is no client-visible session-id
-      // handoff later — this id stays valid for the conversation's lifetime.
+      // BEFORE the first websocket send. Brand-new chats used to block the
+      // whole submit on that POST — the feed stayed frozen until the server
+      // answered, and on a busy server or a flapping mobile link the press
+      // looked dead. Now the bubble and a durable record land first
+      // (utils/pendingSessionSends.ts), and deliverPendingSessionSends creates
+      // the session in the background with retries, then sends via the socket
+      // outbox like everywhere else.
       let targetSessionId = selectedSession?.id || currentSessionId || null;
+      // Сессия области уже создана сторожом, но её id ещё не доехал в пропсы
+      // — отправка уходит в неё, а не порождает дубль чата.
+      if (!targetSessionId && submitDraftScope) {
+        targetSessionId = pendingScopeSessionRef.current.get(submitDraftScope) ?? null;
+      }
       if (!targetSessionId) {
-        let createdSessionName = sessionSummary;
+        if (!submitDraftScope) {
+          return;
+        }
         try {
-          const response = await authenticatedFetch('/api/providers/sessions', {
-            method: 'POST',
-            body: JSON.stringify({
-              provider,
-              projectPath: resolvedProjectPath,
-              initialMessage: messageContent,
-            }),
-          });
-          if (!response.ok) {
-            throw new Error(`Failed to create session (${response.status})`);
-          }
-          const body = await response.json();
-          targetSessionId = body?.data?.sessionId || null;
-          // A blank server name would leave the session unlabeled, so the local
-          // summary stays the fallback unless a real name comes back.
-          const returnedSessionName = typeof body?.data?.sessionName === 'string'
-            ? body.data.sessionName.trim()
-            : '';
-          if (returnedSessionName) {
-            createdSessionName = returnedSessionName;
-          }
+          await queuePendingSessionSend(
+            submitDraftScope,
+            messageContent,
+            uploadedAttachments,
+          );
         } catch (error) {
           const message = error instanceof Error ? error.message : 'Unknown error';
-          console.error('Session creation failed:', error);
+          console.error('Queued new-session send failed:', error);
           addMessage({
             type: 'error',
-            content: `Failed to start a new session: ${message}`,
+            content: `Failed to send: ${message}`,
             timestamp: new Date(),
           });
           return;
         }
-
-        if (!targetSessionId) {
-          addMessage({
-            type: 'error',
-            content: 'Failed to start a new session: no session id returned.',
-            timestamp: new Date(),
-          });
-          return;
-        }
-
-        onSessionEstablished?.(targetSessionId, {
-          provider,
-          project: selectedProject,
-          summary: createdSessionName,
-        });
+        // Засов снимаем сами: запуск начнётся с задержкой, isLoading-эффект
+        // ждать нечего, а второе сообщение должно лечь в ту же очередь выше,
+        // а не отшибаться.
+        releaseSubmitLock();
+        return;
       }
 
       const attachmentRecords = uploadedAttachments as ChatAttachment[];
+      // Номер отправки рождаем здесь, а не в outbox: тот же номер ложится на
+      // пузырь, и эхо очереди `queued_<номер>` узнаёт его по номеру, а не по
+      // совпадению текста и времени (дубль пузыря при быстрой доставке,
+      // снимок Егора 15.10.26 — одно сообщение дважды).
+      const sendId = newDraftId();
       const userMessage: ChatMessage = {
         type: 'user',
         content: currentInput,
         images: attachmentRecords.filter(isImageAttachment),
         files: attachmentRecords.filter((attachment) => !isImageAttachment(attachment)),
         timestamp: new Date(),
+        clientMessageId: sendId,
       };
 
       addMessage(userMessage);
@@ -1155,6 +1641,7 @@ export function useChatComposerState({
       // session row; `options` only carries composer-level preferences.
       sendMessage({
         type: 'chat.send',
+        clientMessageId: sendId,
         sessionId: targetSessionId,
         content: messageContent,
         options: {
@@ -1204,6 +1691,8 @@ export function useChatComposerState({
       addMessage,
       setIsUserScrolledUp,
       slashCommands,
+      queuePendingSessionSend,
+      releaseSubmitLock,
     ],
   );
 
@@ -1244,7 +1733,7 @@ export function useChatComposerState({
         let uploaded: unknown[] = carriedUploaded;
         if (uploaded.length === 0 && carriedFiles.length > 0) {
           try {
-            uploaded = await uploadAttachmentFiles(carriedFiles);
+            uploaded = await uploadWithProgress(carriedFiles);
           } catch (error) {
             console.error('Queued file upload failed:', error);
             return;
@@ -1314,32 +1803,13 @@ export function useChatComposerState({
     inputValueRef.current = input;
   }, [input]);
 
-  // «Новый сеанс» — всегда пустое поле.
-  //
-  // У нового чата до первой отправки нет id, и его черновик живёт в области
-  // проекта. Если набрать текст в новом чате и нажать «Новый сеанс» ещё раз,
-  // область не меняется и подмена не срабатывает — текст оставался в поле
-  // «якобы нового» чата. Нажатие — прямое намерение начать с чистого листа,
-  // поэтому черновик нового чата этого проекта стирается, а поле очищается,
-  // если сейчас открыт именно новый чат. Если открыт обычный чат, поле не
-  // трогаем: подмена ниже сама загрузит пустой черновик, когда откроется новый.
-  const lastNewSessionTriggerRef = useRef(newSessionTrigger ?? 0);
-  useEffect(() => {
-    const trigger = newSessionTrigger ?? 0;
-    if (trigger === lastNewSessionTriggerRef.current) {
-      return;
-    }
-    lastNewSessionTriggerRef.current = trigger;
-    const newChatScope = draftScopeFor(selectedProjectId, null);
-    clearDraftInput(newChatScope);
-    clearAttachmentDraft(newChatScope);
-    if (draftOwnerRef.current === newChatScope) {
-      inputValueRef.current = '';
-      setInput('');
-      setAttachedFiles([]);
-      carriedUploadedRef.current = [];
-    }
-  }, [newSessionTrigger, selectedProjectId]);
+  // Черновик нового чата НЕ стирается нажатием «Новый чат» — владелец 30.11.26:
+  // «в chatgpt нажму новый чат, введу черновик, уйду, вернусь — текст останется,
+  // у нас трётся». Раньше здесь стояла обратная правка («новый сеанс — всегда
+  // пустое поле»): триггер кнопки чистил проектную область при КАЖДОМ нажатии,
+  // даже когда человек кнопкой ВОЗВРАЩАЛСЯ в новый чат из другого — черновик
+  // умирал именно в момент возврата. Теперь область проекта живёт по общему
+  // инварианту черновиков: поле показывает черновик своей области всегда.
 
   // Сохранение черновика стоит ВЫШЕ подмены. При переключении чата есть один
   // кадр, где область уже новая, а в `input` ещё текст старого чата: сверка с
@@ -1352,22 +1822,27 @@ export function useChatComposerState({
     writeDraftInput(draftScope, input);
   }, [input, draftScope]);
 
-  // Поле ввода пересоздали (например, ошибка перерисовала чат) — вложения
-  // открытого чата не теряются: при уходе прячутся, при появлении возвращаются.
+  // Вложения черновика пишутся СКВОЗНО, как и текст выше: карта всегда
+  // отражает поле своей области. Старая пара «спрятать при уходе / забрать
+  // при входе» (take удалял запись при чтении) расходилась с реальностью
+  // при любом нестандартном порядке эффектов — вложения копились в чужих
+  // чатах и всплывали где попало (владелец 30.11.26: «вставляю скрин в новый
+  // чат, переключаюсь — скрины переходят на другой чат»). Теперь прятать при
+  // уходе нечего: актуальное состояние уже записано по месту.
   useEffect(() => {
-    const restored = takeAttachmentDraft(draftOwnerRef.current);
-    if (restored.files.length > 0 || restored.uploaded.length > 0) {
-      setAttachedFiles(restored.files);
-      attachedFilesRef.current = restored.files;
-      carriedUploadedRef.current = restored.uploaded;
+    if (!draftScope || draftOwnerRef.current !== draftScope) {
+      return;
     }
-    return () => {
-      stashAttachmentDraft(draftOwnerRef.current, {
-        files: attachedFilesRef.current,
-        uploaded: carriedUploadedRef.current,
-      });
-    };
-  }, []);
+    stashAttachmentDraft(draftScope, {
+      files: attachedFiles,
+      uploaded: carriedUploadedRef.current,
+    });
+  }, [attachedFiles, draftScope]);
+
+  // Восстановления эффектом при монтировании здесь нет специально: начальное
+  // состояние поля уже поднято из черновика в useState-инициализаторе выше.
+  // Эффектное восстановление проигрывало гонку сквозной записи — пустое
+  // начальное поле стирало черновик до чтения.
 
   // Открыли другой чат — в поле его собственный черновик, а не текст прошлого.
   // Егор 13.09.26: «переключаясь на другой чат, панель должна быть без текста,
@@ -1376,12 +1851,8 @@ export function useChatComposerState({
     if (draftOwnerRef.current === draftScope) {
       return;
     }
-    // Картинки прошлого чата уходят вместе с его текстом и вернутся, когда
-    // человек откроет тот чат снова (Егор 24.09.26) — см. attachmentDrafts.
-    stashAttachmentDraft(draftOwnerRef.current, {
-      files: attachedFilesRef.current,
-      uploaded: carriedUploadedRef.current,
-    });
+    // Картинки прошлого чата уже лежат в его области — их записала сквозная
+    // запись при последнем изменении поля, отдельного «прятания» не нужно.
     draftOwnerRef.current = draftScope;
     adoptLegacyProjectDraft(selectedProjectId, draftScope);
     const saved = readDraftInput(draftScope);
@@ -1389,6 +1860,7 @@ export function useChatComposerState({
     setInput(saved);
     const savedAttachments = takeAttachmentDraft(draftScope);
     setAttachedFiles(savedAttachments.files);
+    attachedFilesRef.current = savedAttachments.files;
     carriedUploadedRef.current = savedAttachments.uploaded;
     setUploadingFiles(new Map());
     setFileErrors(new Map());
@@ -1412,18 +1884,31 @@ export function useChatComposerState({
   const [handoffStatus, setHandoffStatus] = useState<'idle' | 'running'>('idle');
   const handoffTickRef = useRef(0);
   const [handoffTick, setHandoffTick] = useState(0);
-  const canHandoff = Boolean(sessionKey && selectedProject && onStartNewChat && provider === 'claude');
+
+  // Постановщики снаружи хука (кнопка «В новый чат» на промпт-блоке) будят
+  // эффект доставки тем же тиком, что и сам handoff.
+  useEffect(() => {
+    const bump = () => {
+      handoffTickRef.current += 1;
+      setHandoffTick(handoffTickRef.current);
+    };
+    pendingFirstMessageListeners.add(bump);
+    return () => {
+      pendingFirstMessageListeners.delete(bump);
+    };
+  }, []);
+  const canHandoff = Boolean(sessionKey && selectedProject && onStartNewChat && (provider === 'claude' || provider === 'devin'));
 
   /**
    * Опрос задачи до готовности. `resumeSessionId` — продолжить уже начатую
    * (вкладку выгрузили, пока модель писала): тогда без нового POST.
    */
-  const runHandoff = useCallback(async (sourceProject: Project, sourceSessionId: string, resume: boolean, goal = '') => {
+  const runHandoff = useCallback(async (sourceProject: Project, sourceSessionId: string, resume: boolean, goal = '', target?: 'codex') => {
     if (!onStartNewChat || handoffPolling) return;
     handoffPolling = true;
     setHandoffStatus('running');
     if (!resume) {
-      writeHandoffJob({ sessionId: sourceSessionId, projectId: sourceProject.projectId, startedAt: Date.now(), goal: goal || undefined });
+      writeHandoffJob({ sessionId: sourceSessionId, projectId: sourceProject.projectId, startedAt: Date.now(), goal: goal || undefined, target });
     }
     const fail = (message: string) => {
       clearHandoffJob();
@@ -1441,7 +1926,7 @@ export function useChatComposerState({
       let response = await authenticatedFetch(url, resume ? undefined : {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ goal: goal || undefined }),
+        body: JSON.stringify({ goal: goal || undefined, target }),
       });
       let body = await response.json().catch(() => ({}));
       if (!response.ok) return fail(body?.error || `ошибка ${response.status}`);
@@ -1488,6 +1973,66 @@ export function useChatComposerState({
     }
     void runHandoff(selectedProject, sourceSessionId, false, goal);
   }, [handoffStatus, runHandoff, selectedProject]);
+
+  /*
+   * Выбор помощника в меню аккаунтов при открытом чате чужого помощника —
+   * новый пустой чат выбранного, как вход во второй блок. Переписку НЕ
+   * переносим (Егор 29.09.26: перенос «перезаписывает чаты странно» — каждое
+   * переключение рождало «↪ Продолжение чата» с простынёй выжимки). Старый
+   * чат остаётся в своём списке. Новый чат берёт помощника из выбора меню.
+   */
+  const providerRef = useRef(provider);
+  providerRef.current = provider;
+  useEffect(() => {
+    const onContinue = (event: Event) => {
+      const target = (event as CustomEvent).detail;
+      const sourceSessionId = sessionKeyRef.current;
+      const fired = Boolean(sourceSessionId && selectedProject && onStartNewChat && target !== providerRef.current);
+      reportProviderProbe('prov-continue', {
+        to: String(target), cur: String(providerRef.current), fired,
+        session: String(sourceSessionId ?? '').slice(0, 8), project: String(selectedProject?.displayName ?? '').slice(0, 30),
+      });
+      if (!fired || !selectedProject || !onStartNewChat) return;
+      onStartNewChat(selectedProject);
+    };
+    window.addEventListener(CONTINUE_IN_PROVIDER_EVENT, onContinue);
+    return () => window.removeEventListener(CONTINUE_IN_PROVIDER_EVENT, onContinue);
+  }, [onStartNewChat, selectedProject]);
+
+  /*
+   * Сохранённый промпт из шапки (меню «Промпты»): вставка в поле, НЕ отправка.
+   * Типовой ход Егора: вставить «Разбор задачи» → дописать ссылку YouGile →
+   * отправить, поэтому текст кладём в позицию курсора (или заменяем
+   * выделенное), фокус возвращаем в поле, каретку — в конец вставки.
+   * Черновик сохраняет обычный эффект на `input`, отдельно писать не нужно.
+   */
+  useEffect(() => {
+    const onInsert = (event: Event) => {
+      const text = (event as CustomEvent<{ text?: unknown }>).detail?.text;
+      if (typeof text !== 'string' || !text) return;
+      const area = textareaRef.current;
+      const current = inputValueRef.current;
+      const start = area ? area.selectionStart : current.length;
+      const end = area ? area.selectionEnd : current.length;
+      const next = current.slice(0, start) + text + current.slice(end);
+      inputValueRef.current = next;
+      setInput(next);
+      const caret = start + text.length;
+      setCursorPosition(caret);
+      if (area) {
+        // Фокус и выбор — на следующий кадр: меню в шапке само возвращает
+        // фокус на свою кнопку эффектом после выбора пункта, а браузер
+        // сбрасывает каретку при подмене value контролируемого поля.
+        requestAnimationFrame(() => {
+          if (textareaRef.current !== area) return;
+          area.focus();
+          area.setSelectionRange(caret, caret);
+        });
+      }
+    };
+    window.addEventListener(INSERT_COMPOSER_TEXT_EVENT, onInsert);
+    return () => window.removeEventListener(INSERT_COMPOSER_TEXT_EVENT, onInsert);
+  }, [setCursorPosition]);
 
   /*
    * «Сжать в этом чате» (Егор 27.09.26, вариант 1 после сравнения со встроенным
@@ -1547,7 +2092,7 @@ export function useChatComposerState({
       const job = readHandoffJob();
       if (!job || !selectedProject || selectedProject.projectId !== job.projectId) return;
       // Задача из поля хранится вместе с записью — при сбое вернётся в поле.
-      void runHandoff(selectedProject, job.sessionId, true, job.goal ?? '');
+      void runHandoff(selectedProject, job.sessionId, true, job.goal ?? '', job.target);
     };
     resume();
     document.addEventListener('visibilitychange', resume);
@@ -1795,6 +2340,7 @@ export function useChatComposerState({
     attachedFiles,
     setAttachedFiles,
     uploadingFiles,
+    isUploadingAttachments,
     fileErrors,
     getRootProps,
     getInputProps,

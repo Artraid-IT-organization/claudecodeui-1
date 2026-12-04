@@ -24,6 +24,7 @@ import lang_tsx from 'react-syntax-highlighter/dist/esm/languages/prism/tsx';
 import lang_typescript from 'react-syntax-highlighter/dist/esm/languages/prism/typescript';
 import lang_yaml from 'react-syntax-highlighter/dist/esm/languages/prism/yaml';
 import { oneDark, oneLight } from 'react-syntax-highlighter/dist/esm/styles/prism';
+import { DownloadIcon } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 
 import MermaidDiagram from '../../../code-editor/view/subcomponents/markdown/MermaidDiagram';
@@ -31,7 +32,10 @@ import { normalizeInlineCodeFences, separateMarkdownBlocks } from '../../utils/c
 import { MARKDOWN_ROOT_ATTR, installCopyParagraphBreaks } from '../../utils/copyParagraphBreaks';
 import { copyTextToClipboard } from '../../../../utils/clipboard';
 import { usePaletteOps } from '../../../../contexts/PaletteOpsContext';
+import { useRunInNewChat } from '../../../../contexts/RunInNewChatContext';
 import { useTheme } from '../../../../contexts/ThemeContext';
+
+import { MarkdownImage } from './MarkdownImage';
 
 /**
  * Подсветка кода — только те языки, которые встречаются в этих чатах.
@@ -95,6 +99,90 @@ const looksLikeFilePath = (value?: string): value is string => {
   return /[\\/]/.test(cleaned) || /\.[a-z0-9]+$/i.test(cleaned);
 };
 
+// File types a person can only consume as a saved file (documents, archives,
+// exports). References to them render as a download chip instead of opening
+// the editor, which cannot display binary content anyway.
+const DOWNLOADABLE_EXTENSIONS = 'docx?|xlsx?|xls|pptx?|ppt|csv|pdf|zip|rar|7z|tar|gz|tgz|bz2|xz|png|jpe?g|gif|webp|bmp|ico|mp3|mp4|mov|wav';
+const DOWNLOADABLE_FILE_PATTERN = new RegExp(`\\.(${DOWNLOADABLE_EXTENSIONS})$`, 'i');
+const DOWNLOADABLE_LINK_PATTERN = new RegExp(
+  `(\\[[^\\]\\n]+\\]\\()([^()\\n]+?\\.(?:${DOWNLOADABLE_EXTENSIONS}))(\\))`,
+  'gi',
+);
+
+const isDownloadableRef = (value?: string): value is string => {
+  if (!value) {
+    return false;
+  }
+  const cleaned = stripLineSuffix(value.trim());
+  const base = cleaned.split(/[\\/]/).pop() ?? '';
+  // Reject a bare extension (`*.docx` mentioned as `.docx` in prose): a real
+  // file name has a non-empty stem before the last dot.
+  const stem = base.replace(/\.[^.]+$/, '');
+  return stem.length > 0 && DOWNLOADABLE_FILE_PATTERN.test(base);
+};
+
+const decodeFileReference = (value: string): string => {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+};
+
+const normalizeDownloadableLinkDestinations = (value: string): string => {
+  let fence: string | null = null;
+  return value.split('\n').map((line) => {
+    const marker = /^\s*(`{3,}|~{3,})/.exec(line);
+    if (marker) {
+      const token = marker[1][0];
+      if (!fence) fence = token;
+      else if (fence === token) fence = null;
+      return line;
+    }
+    if (fence || line.includes('`')) return line;
+    return line.replace(
+      DOWNLOADABLE_LINK_PATTERN,
+      (match: string, prefix: string, destination: string, suffix: string) => {
+        const cleaned = destination.trim();
+        if (isExternalHref(cleaned) || !/\s/.test(cleaned) || cleaned.startsWith('<')) return match;
+        return `${prefix}<${cleaned}>${suffix}`;
+      },
+    );
+  }).join('\n');
+};
+
+// One-click download link for agent-produced deliverables linked in a message.
+// Looks like a regular file link; the click downloads instead of opening the
+// editor, which cannot display binary content anyway.
+function FileDownloadChip({ fileRef, label }: { fileRef: string; label: React.ReactNode }) {
+  const { t } = useTranslation('chat');
+  const { downloadFile } = usePaletteOps();
+  const [failed, setFailed] = useState(false);
+  return (
+    <a
+      href={fileRef}
+      title={failed
+        ? t('fileDownload.failed', { defaultValue: 'Файл не найден' })
+        : t('fileDownload.tooltip', { defaultValue: 'Скачать файл' })}
+      aria-label={failed
+        ? t('fileDownload.failed', { defaultValue: 'Файл не найден' })
+        : t('fileDownload.tooltip', { defaultValue: 'Скачать файл' })}
+      onClick={(event) => {
+        event.preventDefault();
+        setFailed(false);
+        // Отказ скачивания должен быть виден на самой ссылке: прежний откат в
+        // редактор показывал «бинарный файл» и читался как «скачать нельзя».
+        void Promise.resolve(downloadFile(decodeFileReference(stripLineSuffix(fileRef)))).catch(() => setFailed(true));
+      }}
+      className={`cursor-pointer ${failed ? 'text-red-600 dark:text-red-400' : 'text-blue-600 hover:underline dark:text-blue-400'}`}
+    >
+      <DownloadIcon className="mr-0.5 inline-block h-3.5 w-3.5 align-[-0.125em]" aria-hidden />
+      {label}
+      {failed && <span className="ml-1 text-[0.85em]">{t('fileDownload.failed', { defaultValue: '— файл не найден' })}</span>}
+    </a>
+  );
+}
+
 // Extract plain text from link children so a reference rendered only as link
 // text (e.g. `[src/foo.ts]()` with an empty href) can still be opened.
 const childrenToText = (children: React.ReactNode): string => {
@@ -122,6 +210,7 @@ type CodeBlockProps = {
 const CodeBlock = ({ node: _node, className, children, forceBlock, ...props }: CodeBlockProps) => {
   const { t } = useTranslation('chat');
   const { isDarkMode } = useTheme();
+  const { enabled: runInNewChatEnabled, run: runInNewChat } = useRunInNewChat();
   const [copied, setCopied] = useState(false);
   // Fenced blocks carry a trailing newline in the tree; trim it so the
   // highlighter doesn't render an empty final line.
@@ -131,6 +220,11 @@ const CodeBlock = ({ node: _node, className, children, forceBlock, ...props }: C
   const shouldInline = !forceBlock && !/[\r\n]/.test(raw);
 
   if (shouldInline) {
+    // A code span that names a deliverable file (`report.docx`) becomes a
+    // download chip — models often hand files over as code, not links.
+    if (isDownloadableRef(raw)) {
+      return <FileDownloadChip fileRef={raw} label={raw} />;
+    }
     // box-decoration-clone + overflow-wrap:anywhere: this is an INLINE box with
     // horizontal padding and a border, so when its text filled the line the
     // padding and border kept painting past the container's right edge
@@ -162,7 +256,31 @@ const CodeBlock = ({ node: _node, className, children, forceBlock, ...props }: C
       {/* Label row shares the block's background — no divider, ChatGPT-style */}
       <div className="flex items-center justify-between px-4 pt-2">
         <span className="select-none text-xs text-muted-foreground">{languageLabel}</span>
-        <button
+        <div className="flex items-center gap-1">
+          {runInNewChatEnabled && raw.trim() && (
+            <button
+              type="button"
+              onClick={() => runInNewChat(raw)}
+              className="flex items-center gap-1 rounded-md px-2 py-1 text-xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+              title={t('codeBlock.runInNewChatTitle')}
+              aria-label={t('codeBlock.runInNewChatTitle')}
+            >
+              <svg
+                className="h-3.5 w-3.5"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              >
+                <path d="M5 12h14"></path>
+                <path d="m13 6 6 6-6 6"></path>
+              </svg>
+              {t('codeBlock.runInNewChat')}
+            </button>
+          )}
+          <button
           type="button"
           onClick={() =>
             copyTextToClipboard(raw).then((success) => {
@@ -202,6 +320,7 @@ const CodeBlock = ({ node: _node, className, children, forceBlock, ...props }: C
             </svg>
           )}
         </button>
+        </div>
       </div>
 
       <SyntaxHighlighter
@@ -270,6 +389,9 @@ function rehypeMarkTopLevel() {
 
 const markdownComponents = {
   code: CodeBlock,
+  // Картинки в ответах: защищённое хранилище чата — blob'ом с токеном
+  // (голый <img> его не несёт), внешние — обычным тегом.
+  img: MarkdownImage,
   // Fenced/indented code arrives as <pre><code>. Re-render the child CodeBlock
   // with `forceBlock` so it always gets the block treatment (react-markdown v9+
   // no longer passes an `inline` flag), and skip the outer <pre> so Tailwind
@@ -388,7 +510,9 @@ const markdownComponents = {
 installCopyParagraphBreaks();
 
 export function Markdown({ children, className }: MarkdownProps) {
-  const content = separateMarkdownBlocks(normalizeInlineCodeFences(String(children ?? '')));
+  const content = separateMarkdownBlocks(normalizeInlineCodeFences(
+    normalizeDownloadableLinkDestinations(String(children ?? '')),
+  ));
   // Перенос строки теперь значим везде, а не только в репликах человека.
   // Модель разбивает мысль на строки осмысленно; склеивать их обратно в
   // сплошной абзац — ровно то, на что было больно смотреть.
@@ -406,6 +530,9 @@ export function Markdown({ children, className }: MarkdownProps) {
         const fileRef = looksLikeFilePath(href) ? href : looksLikeFilePath(linkText) ? linkText : undefined;
 
         if (fileRef && !isExternalHref(href)) {
+          if (isDownloadableRef(fileRef)) {
+            return <FileDownloadChip fileRef={fileRef} label={linkChildren} />;
+          }
           return (
             <a
               href={href || fileRef}

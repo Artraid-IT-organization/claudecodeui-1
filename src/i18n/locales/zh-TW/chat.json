@@ -2,7 +2,9 @@
   "codeBlock": {
     "copy": "複製",
     "copied": "已複製",
-    "copyCode": "複製程式碼"
+    "copyCode": "複製程式碼",
+    "runInNewChat": "新聊天",
+    "runInNewChatTitle": "插入新聊天並執行"
   },
   "copyMessage": {
     "copy": "複製訊息",
@@ -181,6 +183,7 @@
       "description": "詢問有關程式碼的問題、要求修改或取得開發任務的協助"
     },
     "loading": {
+      "historySyncing": "正在載入聊天記錄…",
       "olderMessages": "正在載入較早的訊息...",
       "sessionMessages": "正在載入工作階段訊息..."
     },
@@ -253,5 +256,8 @@
   },
   "tasks": {
     "nextTaskPrompt": "開始下一個任務"
+  },
+  "fileDownload": {
+    "tooltip": "下載檔案"
   }
 }

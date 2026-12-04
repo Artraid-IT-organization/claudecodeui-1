@@ -10,7 +10,9 @@ import type {
   ProviderModelsDefinition,
 } from "../../../../types/app";
 import LLMProviderLogo from "../../../llm-provider-logo/LLMProviderLogo";
-import { NextTaskBanner } from "../../../task-master";
+// Прямой импорт, а не бочка `task-master`: index.ts рядом тащит TaskMasterPanel
+// → PRDEditor → CodeMirror в стартовую загрузку каждой страницы (14.10.26).
+import NextTaskBanner from "../../../task-master/view/NextTaskBanner";
 import {
   Dialog,
   DialogTrigger,
@@ -28,6 +30,8 @@ import {
 } from "../../../../shared/view/ui";
 
 import ModelLibraryPanel from "./ModelLibraryPanel";
+import { useSelectedChatProvider } from "../../../../hooks/useCodexAccount";
+import { writeSelectedProvider } from '../../../../utils/selectedProvider';
 
 const PROVIDER_META: { id: LLMProvider; name: string }[] = [
   { id: "claude", name: "Anthropic" },
@@ -54,6 +58,7 @@ function modelSearchFilter(value: string, search: string): number {
 type ProviderSelectionEmptyStateProps = {
   selectedSession: ProjectSession | null;
   currentSessionId: string | null;
+  selectedProject?: { fullPath?: string; displayName?: string } | null;
   provider: LLMProvider;
   setProvider: (next: LLMProvider) => void;
   textareaRef: React.RefObject<HTMLTextAreaElement>;
@@ -74,6 +79,8 @@ type ProviderSelectionEmptyStateProps = {
   isTaskMasterInstalled: boolean | null;
   onShowAllTasks?: (() => void) | null;
   setInput: React.Dispatch<React.SetStateAction<string>>;
+  /** Папка «Промпты»: выбор мозга в этой карточке — явный выбор хода нового чата. */
+  onPromptBrainPick?: (provider: LLMProvider) => void;
 };
 
 type ProviderGroup = {
@@ -117,6 +124,7 @@ function getProviderDisplayName(p: LLMProvider) {
 export default function ProviderSelectionEmptyState({
   selectedSession,
   currentSessionId,
+  selectedProject,
   provider,
   setProvider,
   textareaRef,
@@ -137,23 +145,51 @@ export default function ProviderSelectionEmptyState({
   isTaskMasterInstalled,
   onShowAllTasks,
   setInput,
+  onPromptBrainPick,
 }: ProviderSelectionEmptyStateProps) {
   const { t } = useTranslation("chat");
   const [dialogOpen, setDialogOpen] = useState(false);
   const [modelLibraryOpen, setModelLibraryOpen] = useState(false);
+  const [pickerProvider, setPickerProvider] = useState<LLMProvider>(provider);
 
   const visibleProviderGroups = useMemo<ProviderGroup[]>(() => {
-    return PROVIDER_META
-      // A provider whose catalog never loaded stays hidden once loading is
-      // over — this is what keeps the owner-only Devin group invisible to
-      // guests (the backend rejects their /devin/models request with 403).
-      .filter((p) => providerModelsLoading || providerModelCatalog[p.id] !== undefined)
-      .map((p) => ({
-        id: p.id,
-        name: p.name,
-        models: providerModelCatalog[p.id]?.OPTIONS ?? [],
-      }));
-  }, [providerModelCatalog, providerModelsLoading]);
+    // A single long list hid Codex below all Anthropic models, with no visible
+    // hint that another provider existed. Provider tabs keep every assistant
+    // reachable and make a new Codex chat open directly on OpenAI models.
+    return PROVIDER_META.filter((p) => p.id === pickerProvider).map((p) => ({
+      id: p.id,
+      name: p.name,
+      models: providerModelCatalog[p.id]?.OPTIONS ?? [],
+    }));
+  }, [pickerProvider, providerModelCatalog]);
+
+  // A provider whose catalog never loaded stays hidden once loading is over —
+  // this keeps the owner-only Devin tab invisible to guests (the backend
+  // rejects their /devin/models request with 403).
+  // В режиме «Devin» (выбор в меню аккаунтов) работает только он: других вкладок нет,
+  // чтобы случайно не потратить токены Claude или Codex (Егор 03.10.26).
+  // В папке «Промпты» выбор мозга разрешён даже в режиме Devin — там живут
+  // обе группы моделей (Егор 26.10.26). В остальных чатах режим Devin
+  // по-прежнему показывает только Devin, чтобы не тратить Claude случайно.
+  const isPromptsFolder =
+    selectedProject?.fullPath === "/home/claude/prompts"
+    || selectedProject?.displayName === "Промпты";
+  const devinOnly = useSelectedChatProvider() === "devin" && !isPromptsFolder;
+  const visibleProviderTabs = useMemo(
+    () => PROVIDER_META.filter((p) => {
+      // Папка «Промпты»: только живые мозги этого контура — Devin и Claude.
+      // Провайдеры без рабочего доступа (Codex выключен, у Cursor/OpenCode
+      // нет ключей) в списке не нужны (Егор 26.10.26: «лишних, которых нет»).
+      if (isPromptsFolder) {
+        return (p.id === "devin" || p.id === "claude")
+          && (providerModelCatalog[p.id] !== undefined || providerModelsLoading);
+      }
+      return devinOnly
+        ? p.id === "devin"
+        : p.id !== "devin" || providerModelsLoading || providerModelCatalog[p.id] !== undefined;
+    }),
+    [providerModelCatalog, providerModelsLoading, devinOnly, isPromptsFolder],
+  );
 
   const nextTaskPrompt = t("tasks.nextTaskPrompt", {
     defaultValue: "Start the next task",
@@ -168,13 +204,39 @@ export default function ProviderSelectionEmptyState({
     devinModel,
   );
 
+  // Папка «Промпты»: карточка и вкладка показывают честный мозг нового чата —
+  // последний использованный в папке, а не глобальный выбор (Егор 26.10.26).
+  const folderBrain = useMemo(() => {
+    const sessions = (selectedProject as { sessions?: Array<Record<string, unknown>> } | null | undefined)?.sessions;
+    if (!isPromptsFolder || !sessions?.length) {
+      return null;
+    }
+    const latest = [...sessions].sort(
+      (a, b) => String(b.lastActivity ?? b.updated_at ?? '')
+        .localeCompare(String(a.lastActivity ?? a.updated_at ?? '')),
+    )[0] as { __provider?: LLMProvider; provider?: LLMProvider; model?: string | null } | undefined;
+    const brain = latest?.__provider ?? latest?.provider ?? null;
+    return brain ? { provider: brain, model: latest?.model ?? null } : null;
+  }, [isPromptsFolder, selectedProject]);
+  const displayProvider: LLMProvider = folderBrain?.provider ?? provider;
+  const displayModel =
+    folderBrain?.model
+    ?? (isPromptsFolder && displayProvider === 'claude' ? 'opus' : currentModel);
+
+  // Ниже displayProvider: список зависимостей читается сразу при отрисовке,
+  // выше объявления он ронял весь экран чата (26.10.26).
+  const handleDialogOpenChange = useCallback((open: boolean) => {
+    if (open) setPickerProvider(displayProvider);
+    setDialogOpen(open);
+  }, [displayProvider]);
+
   const currentModelLabel = useMemo(() => {
-    const config = getModelConfig(provider, providerModelCatalog);
+    const config = getModelConfig(displayProvider, providerModelCatalog);
     const found = config.OPTIONS.find(
-      (o: { value: string; label: string }) => o.value === currentModel,
+      (o: { value: string; label: string }) => o.value === displayModel,
     );
-    return found?.label || currentModel;
-  }, [provider, currentModel, providerModelCatalog]);
+    return found?.label || displayModel;
+  }, [displayProvider, displayModel, providerModelCatalog]);
 
   const setModelForProvider = useCallback(
     (providerId: LLMProvider, modelValue: string) => {
@@ -200,13 +262,21 @@ export default function ProviderSelectionEmptyState({
 
   const handleModelSelect = useCallback(
     (providerId: LLMProvider, modelValue: string) => {
-      setProvider(providerId);
-      localStorage.setItem("selected-provider", providerId);
+      if (isPromptsFolder) {
+        // В папке «Промпты» выбор мозга относится к этому чату: глобальную
+        // отметку аккаунта не двигаем вообще (ни в память, ни в хранилище),
+        // иначе список снова «уезжал» бы в Claude. Выбор идёт в options.provider
+        // отправки — сервер создаст/переключит чат под него.
+        onPromptBrainPick?.(providerId);
+      } else {
+        setProvider(providerId);
+        writeSelectedProvider(providerId);
+      }
       setModelForProvider(providerId, modelValue);
       setDialogOpen(false);
       setTimeout(() => textareaRef.current?.focus(), 100);
     },
-    [setProvider, setModelForProvider, textareaRef],
+    [isPromptsFolder, onPromptBrainPick, setProvider, setModelForProvider, textareaRef],
   );
 
   const openModelLibrary = () => {
@@ -232,7 +302,7 @@ export default function ProviderSelectionEmptyState({
             </p>
           </div>
 
-          <Dialog open={dialogOpen} onOpenChange={setDialogOpen}>
+          <Dialog open={dialogOpen} onOpenChange={handleDialogOpenChange}>
             <DialogTrigger asChild>
               <Card
                 className="group mx-auto max-w-xs cursor-pointer border-border/60 transition-all duration-150 hover:border-border hover:shadow-md active:scale-[0.99]"
@@ -241,13 +311,13 @@ export default function ProviderSelectionEmptyState({
               >
                 <div className="flex items-center gap-2 p-3">
                   <LLMProviderLogo
-                    provider={provider}
+                    provider={displayProvider}
                     className="h-5 w-5 shrink-0"
                   />
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-1">
                       <span className="text-xs font-semibold text-foreground">
-                        {getProviderDisplayName(provider)}
+                        {getProviderDisplayName(displayProvider)}
                       </span>
                       <span className="text-xs text-muted-foreground">·</span>
                       <span className="truncate text-xs text-foreground">
@@ -297,6 +367,32 @@ export default function ProviderSelectionEmptyState({
                     defaultValue: "Search models...",
                   })}
                 />
+                <div
+                  className="flex flex-wrap gap-1 border-b border-border/60 px-2 py-2"
+                  role="tablist"
+                  aria-label={t("providerSelection.providers", { defaultValue: "Providers" })}
+                >
+                  {visibleProviderTabs.map((providerOption) => {
+                    const isActive = providerOption.id === pickerProvider;
+                    return (
+                      <button
+                        key={providerOption.id}
+                        type="button"
+                        role="tab"
+                        aria-selected={isActive}
+                        onClick={() => setPickerProvider(providerOption.id)}
+                        className={`flex shrink-0 items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs transition-colors ${
+                          isActive
+                            ? "bg-accent font-medium text-foreground"
+                            : "text-muted-foreground hover:bg-accent/50 hover:text-foreground"
+                        }`}
+                      >
+                        <LLMProviderLogo provider={providerOption.id} className="h-3.5 w-3.5 shrink-0" />
+                        {providerOption.name}
+                      </button>
+                    );
+                  })}
+                </div>
                 <CommandList className="max-h-[350px]">
                   <CommandEmpty>
                     {t("providerSelection.noModelsFound", {
@@ -324,7 +420,7 @@ export default function ProviderSelectionEmptyState({
                         </CommandItem>
                       ) : null}
                       {group.models.map((model) => {
-                        const isSelected = provider === group.id && currentModel === model.value;
+                        const isSelected = displayProvider === group.id && displayModel === model.value;
                         return (
                           <CommandItem
                             key={`${group.id}-${model.value}`}

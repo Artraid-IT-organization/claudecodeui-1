@@ -2,8 +2,10 @@ import express from 'express';
 import multer from 'multer';
 
 import {
+  normalizeUploadDisplayName,
   buildStoredAttachmentRecords,
   buildStoredImageRecords,
+  convertHeicAttachmentRecords,
   ensureImageAssetsDir,
   isAllowedImageMimeType,
   openStoredAttachmentAsset,
@@ -21,7 +23,12 @@ const storage = multer.diskStorage({
   },
   filename: (req, file, cb) => {
     const uniqueSuffix = `${Date.now()}-${Math.round(Math.random() * 1e9)}`;
-    const sanitizedName = file.originalname.replace(/[^a-zA-Z0-9.-]/g, '_');
+    // Сначала восстановить человеческое имя (latin1-каша → utf8, см.
+    // normalizeUploadDisplayName), затем санировать: буквы и цифры любых
+    // алфавитов живут — «Скриншот экрана.png» не превращается в забор
+    // подчёркиваний; пробелы и спецсимволы по-прежнему становятся «_».
+    const decoded = normalizeUploadDisplayName(file.originalname);
+    const sanitizedName = decoded.replace(/[^\p{L}\p{N}.-]/gu, '_');
     cb(null, `${uniqueSuffix}-${sanitizedName}`);
   },
 });
@@ -91,7 +98,7 @@ const attachmentUpload = multer({
  * returns their absolute paths for use in provider prompts and chat history.
  */
 router.post('/images', (req, res) => {
-  upload.array('images', 5)(req, res, (err: unknown) => {
+  upload.array('images', 5)(req, res, async (err: unknown) => {
     if (err) {
       return res.status(400).json({ error: humanizeUploadError(err) });
     }
@@ -101,7 +108,8 @@ router.post('/images', (req, res) => {
       return res.status(400).json({ error: 'No image files provided' });
     }
 
-    res.json({ images: buildStoredImageRecords(files) });
+    const records = await convertHeicAttachmentRecords(buildStoredImageRecords(files));
+    res.json({ images: records });
   });
 });
 
@@ -112,7 +120,7 @@ router.post('/images', (req, res) => {
  * ASSETS_MAX_ATTACHMENT_BYTES (see the limits block above).
  */
 router.post('/files', (req, res) => {
-  attachmentUpload.array('files', 10)(req, res, (err: unknown) => {
+  attachmentUpload.array('files', 10)(req, res, async (err: unknown) => {
     if (err) {
       return res.status(400).json({ error: humanizeUploadError(err) });
     }
@@ -122,7 +130,8 @@ router.post('/files', (req, res) => {
       return res.status(400).json({ error: 'No files provided' });
     }
 
-    res.json({ attachments: buildStoredAttachmentRecords(files) });
+    const records = await convertHeicAttachmentRecords(buildStoredAttachmentRecords(files));
+    res.json({ attachments: records });
   });
 });
 
@@ -173,7 +182,14 @@ router.get('/files/:filename', async (req, res) => {
 
   res.setHeader('Content-Type', asset.contentType);
   res.setHeader('X-Content-Type-Options', 'nosniff');
-  res.setHeader('Content-Disposition', `attachment; filename="${req.params.filename.replace(/["\r\n]/g, '_')}"`);
+  // HTTP-заголовки допускают только Latin-1: кириллическое имя в `filename="…"`
+  // бросает ERR_INVALID_CHAR и вешает запрос. Даём ASCII-fallback и
+  // RFC-5987 `filename*` с UTF-8 — браузер берёт настоящее имя оттуда.
+  const asciiFallback = req.params.filename.replace(/[^\x20-\x7e]/g, '_').replace(/["\r\n]/g, '_');
+  res.setHeader(
+    'Content-Disposition',
+    `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encodeURIComponent(req.params.filename)}`,
+  );
   asset.stream.pipe(res);
   asset.stream.on('error', (error) => {
     console.error('Error streaming attachment asset:', error);

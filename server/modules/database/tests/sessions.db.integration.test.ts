@@ -129,6 +129,149 @@ test('recent sessions are globally ordered, paginated, and limited to visible co
       secondPage.sessions.map((session) => session.session_id),
       ['session-middle', 'session-oldest'],
     );
+
+    // Codex — свой список: лента по помощнику не смешивает чаты.
+    const codexPage = sessionsDb.getRecentSessionsPage(10, 0, undefined, 'codex');
+    assert.equal(codexPage.total, 1);
+    assert.deepEqual(codexPage.sessions.map((session) => session.session_id), ['session-newest']);
+    const claudePage = sessionsDb.getRecentSessionsPage(10, 0, undefined, 'claude');
+    assert.equal(claudePage.total, 3);
+    assert.deepEqual(
+      claudePage.sessions.map((session) => session.session_id),
+      ['session-same-second', 'session-middle', 'session-oldest'],
+    );
+  });
+});
+
+test('recent sessions keep Prompts chats out of the general feed in every internal visibility mode', async () => {
+  await withIsolatedDatabase(() => {
+    sessionsDb.createSession('regular', 'claude', '/workspace/regular', 'Regular');
+    sessionsDb.createSession('prompts-by-path', 'claude', '/home/claude/prompts', 'Prompt by path');
+    sessionsDb.createSession('prompts-by-name', 'claude', '/workspace/renamed-prompts', 'Prompt by name');
+    sessionsDb.createSession('internal', 'claude', '/tmp/internal', 'Internal');
+    projectsDb.updateCustomProjectName('/workspace/renamed-prompts', 'Промпты');
+
+    const visibleIds = sessionsDb.getRecentSessionsPage(10, 0).sessions.map((session) => session.session_id);
+    const internalIds = sessionsDb.getRecentSessionsPage(10, 0, undefined, undefined, 'current', true)
+      .sessions.map((session) => session.session_id);
+
+    assert.deepEqual(visibleIds, ['regular']);
+    assert.deepEqual(internalIds.sort(), ['internal', 'regular']);
+  });
+});
+
+test('Devin has its own list: owner sees it across Claude accounts, Claude and Codex lists do not, guests never', async () => {
+  await withIsolatedDatabase(() => {
+    const projectPath = '/workspace/devin-space-project';
+    const currentAccount = getActiveAccountDir();
+    const otherAccount = `${currentAccount}-other`;
+    const make = (id: string, provider: string, at: string, accountDir: string) => sessionsDb.createSession(
+      id, provider, projectPath, id, at, at, null, undefined, { accountDir },
+    );
+    make('devin-current', 'devin', '2026-10-03T10:00:00.000Z', currentAccount);
+    make('devin-other', 'devin', '2026-10-03T11:00:00.000Z', otherAccount);
+    make('claude-current', 'claude', '2026-10-03T12:00:00.000Z', currentAccount);
+    make('codex-current', 'codex', '2026-10-03T13:00:00.000Z', currentAccount);
+
+    const ids = (page: ReturnType<typeof sessionsDb.getRecentSessionsPage>) => page.sessions.map((session) => session.session_id);
+
+    // Owner: the Devin list is Devin only, and shared across both Claude accounts.
+    assert.deepEqual(ids(sessionsDb.getRecentSessionsPage(10, 0, undefined, 'devin', 'shared-codex')), ['devin-other', 'devin-current']);
+    // The other lists never contain Devin chats.
+    assert.deepEqual(ids(sessionsDb.getRecentSessionsPage(10, 0, undefined, 'claude', 'shared-codex')), ['claude-current']);
+    assert.deepEqual(ids(sessionsDb.getRecentSessionsPage(10, 0, undefined, 'codex', 'shared-codex')), ['codex-current']);
+    // Guest: no Devin (and no Codex) rows at all, even in the unfiltered feed.
+    assert.deepEqual(ids(sessionsDb.getRecentSessionsPage(10, 0, undefined, undefined, 'hide-codex')), ['claude-current']);
+  });
+});
+
+test('owner lists share Codex across Claude accounts without sharing Claude chats', async () => {
+  await withIsolatedDatabase(() => {
+    const projectPath = '/workspace/shared-codex-project';
+    const currentAccount = getActiveAccountDir();
+    const otherAccount = `${currentAccount}-other`;
+
+    sessionsDb.createSession(
+      'codex-current',
+      'codex',
+      projectPath,
+      'Codex current account',
+      '2026-10-03T10:00:00.000Z',
+      '2026-10-03T10:00:00.000Z',
+      null,
+      undefined,
+      { accountDir: currentAccount },
+    );
+    sessionsDb.createSession(
+      'codex-other',
+      'codex',
+      projectPath,
+      'Codex other Claude account',
+      '2026-10-03T11:00:00.000Z',
+      '2026-10-03T11:00:00.000Z',
+      null,
+      undefined,
+      { accountDir: otherAccount },
+    );
+    sessionsDb.createSession(
+      'claude-other',
+      'claude',
+      projectPath,
+      'Claude other account',
+      '2026-10-03T12:00:00.000Z',
+      '2026-10-03T12:00:00.000Z',
+      null,
+      undefined,
+      { accountDir: otherAccount },
+    );
+
+    const currentOnly = sessionsDb.getRecentSessionsPage(10, 0, undefined, 'codex');
+    assert.deepEqual(currentOnly.sessions.map((session) => session.session_id), ['codex-current']);
+
+    const sharedCodex = sessionsDb.getRecentSessionsPage(
+      10,
+      0,
+      undefined,
+      'codex',
+      'shared-codex',
+    );
+    assert.deepEqual(
+      sharedCodex.sessions.map((session) => session.session_id),
+      ['codex-other', 'codex-current'],
+    );
+
+    const projectSessions = sessionsDb.getSessionsByProjectPathPage(
+      projectPath,
+      10,
+      0,
+      'shared-codex',
+    );
+    assert.deepEqual(
+      projectSessions.map((session) => session.session_id),
+      ['codex-other', 'codex-current'],
+    );
+    assert.equal(sessionsDb.countSessionsByProjectPath(projectPath, 'shared-codex'), 2);
+
+    const archivedProjectRows = sessionsDb.getSessionsByProjectPathIncludingArchived(
+      projectPath,
+      'shared-codex',
+    );
+    assert.deepEqual(
+      archivedProjectRows.map((session) => session.session_id).sort(),
+      ['codex-current', 'codex-other'],
+    );
+
+    const hiddenCodex = sessionsDb.getSessionsByProjectPathPage(
+      projectPath,
+      10,
+      0,
+      'hide-codex',
+    );
+    assert.deepEqual(hiddenCodex, []);
+    assert.deepEqual(
+      sessionsDb.getSessionsByProjectPathIncludingArchived(projectPath, 'hide-codex'),
+      [],
+    );
   });
 });
 

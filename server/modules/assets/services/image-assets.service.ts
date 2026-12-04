@@ -3,13 +3,16 @@ import path from 'node:path';
 
 import mime from 'mime-types';
 
-import { toPosixPath } from '@/shared/image-attachments.js';
+import { ensureJpegForHeic, isHeicLikePath, toPosixPath } from '@/shared/image-attachments.js';
 import { getRequestRuntimeContext } from '@/shared/request-context.js';
 import { getImageAssetsDirForUser, getReadableImageAssetsDirs } from '@/shared/web-user-runtime.js';
 
 /**
  * Image mime types accepted for chat attachment uploads. SVG is allowed for
  * storage/preview even though some providers (Claude API) skip it at send time.
+ * HEIC/HEIF принимаем тоже: телефон снимает экран в этом формате — на записи
+ * он сразу конвертируется в jpeg (convertHeicAttachmentRecords), иначе снимок
+ * уезжает в «файл» и в ленте висит именем файла вместо картинки.
  */
 const ALLOWED_IMAGE_MIME_TYPES = new Set([
   'image/jpeg',
@@ -17,6 +20,8 @@ const ALLOWED_IMAGE_MIME_TYPES = new Set([
   'image/gif',
   'image/webp',
   'image/svg+xml',
+  'image/heic',
+  'image/heif',
 ]);
 
 // Used only by this service and the assets routes via the barrel file.
@@ -38,6 +43,24 @@ type UploadedImageFile = {
 };
 
 type UploadedAttachmentFile = UploadedImageFile;
+
+/**
+ * Восстанавливает человеческое имя загруженного файла.
+ *
+ * Браузер шлёт имя в multipart-заголовке в UTF-8, а busboy читает его как
+ * latin1 (defParamCharset по умолчанию) — поэтому «Скриншот.png» приезжал
+ * каской «Ð¡ÐºÑ€Ð¸Ð½ÑˆÐ¾Ñ‚.png» (владелец 30.11.26: «у загружаемых файлов
+ * ломается отображение кодировки в белиберду»). Перекодируем обратно, когда
+ * видна подпись такой каши (Ã/Ð/Ñ перед высоким латинским байтом); если после
+ * перекодировки остался знак замены — имя было другим, трогать нельзя.
+ */
+export function normalizeUploadDisplayName(name: string): string {
+  if (!/[ÃÐÑâ][-¿]/.test(name)) {
+    return name;
+  }
+  const fixed = Buffer.from(name, 'latin1').toString('utf8');
+  return fixed.includes('�') ? name : fixed;
+}
 
 /**
  * Полка склада того, кто сейчас обратился.
@@ -71,7 +94,7 @@ export async function ensureImageAssetsDir(): Promise<string> {
 export function buildStoredImageRecords(files: UploadedImageFile[]): StoredImageAsset[] {
   const assetsDir = currentUserAssetsDir();
   return files.map((file) => ({
-    name: file.originalname,
+    name: normalizeUploadDisplayName(file.originalname),
     path: toPosixPath(path.join(assetsDir, file.filename)),
     size: file.size,
     mimeType: file.mimetype,
@@ -85,6 +108,36 @@ export function buildStoredImageRecords(files: UploadedImageFile[]): StoredImage
  */
 export function buildStoredAttachmentRecords(files: UploadedAttachmentFile[]): StoredImageAsset[] {
   return buildStoredImageRecords(files);
+}
+
+/**
+ * HEIC-записи заменяет на свежесконвертированный jpeg-вариант: телефон шлёт
+ * снимки экрана в heic, без конвертации они едут файлами — в ленте карточка
+ * «File attachment» вместо снимка, а провайдер не может посмотреть картинку
+ * (HEIC не входит в принимаемые форматы изображений ни у кого). Конвертация
+ * не удалась — запись остаётся исходной, вложение просто показывается как
+ * файл, как раньше.
+ *
+ * Вызывают оба приёмных маршрута (/images и /files) — телефон шлёт heic
+ * через общий приёмник.
+ */
+export async function convertHeicAttachmentRecords(records: StoredImageAsset[]): Promise<StoredImageAsset[]> {
+  return Promise.all(records.map(async (record) => {
+    if (!isHeicLikePath(record.path)) {
+      return record;
+    }
+    const jpegPath = await ensureJpegForHeic(record.path);
+    if (!jpegPath) {
+      return record;
+    }
+    const stat = await fs.stat(jpegPath).catch(() => null);
+    return {
+      ...record,
+      path: toPosixPath(jpegPath),
+      mimeType: 'image/jpeg',
+      size: stat?.size ?? record.size,
+    };
+  }));
 }
 
 /**

@@ -91,8 +91,43 @@ export function isCodexAllowedForWebUser(userId: number | string | null | undefi
   if (!OPEN_REGISTRATION) {
     return true;
   }
+  // Codex — корпоративная подписка компании, общая для команды как каналы
+  // Devin: любой вошедший пользователь площадки может работать через неё.
   const numericUserId = userId === null || userId === undefined ? Number.NaN : Number(userId);
+  return Number.isFinite(numericUserId);
+}
+
+
+/**
+ * Whether this web user sees host-level (unauthored) Codex/Devin sessions.
+ *
+ * Access and visibility are different boundaries: corporate Codex is usable
+ * by every signed-in user, but the shared host pool (CLI-era rows with
+ * `initiated_by_user_id IS NULL`) belongs to the platform owner. Before
+ * 01.12.26 visibility was derived from the Codex access gate, so widening
+ * corporate access leaked the owner's legacy chats into every guest sidebar.
+ * Single-tenant instances keep the old wide view for everyone.
+ */
+export function canSeeSharedHostSessions(userId: number | string | null | undefined): boolean {
+  if (!OPEN_REGISTRATION) {
+    return true;
+  }
+  // undefined — вызов без контекста запроса (синхронизация, классификатор):
+  // платформа действует для себя и держит широкий хостовый обзор, как прежде.
+  if (userId === undefined) {
+    return true;
+  }
+  const numericUserId = userId === null ? Number.NaN : Number(userId);
   return Number.isFinite(numericUserId) && isPlatformOwnerWebUser(numericUserId);
+}
+
+/**
+ * Whether this web user may use the host's Devin login (~/.local/share/devin).
+ * Same boundary as Codex: one login per machine, so on a multi-tenant instance
+ * only the platform owner may chat on it (and spend its quota).
+ */
+export function isDevinAllowedForWebUser(userId: number | string | null | undefined): boolean {
+  return isCodexAllowedForWebUser(userId);
 }
 
 /**
@@ -572,6 +607,61 @@ export function createCompleteMessage(opts: {
     success: exitCode === 0 && !aborted,
     aborted,
   });
+}
+
+// ---------------------------
+//----------------- CODEX TOKEN USAGE UTILITIES ------------
+/**
+ * Reads the current Codex context snapshot from a `token_count` info payload.
+ *
+ * Codex exposes both `last_token_usage` (the tokens occupying the most recent
+ * model request) and `total_token_usage` (cumulative spend for the whole
+ * session). The chat footer and context warnings need the former; showing the
+ * cumulative value can exceed the model context window after several turns.
+ * Older Codex transcripts may omit `last_token_usage`, so the cumulative field
+ * remains a compatibility fallback instead of making their counter disappear.
+ *
+ * Consumed by the live Codex runtime, persisted Codex history, and the provider
+ * token-usage service so every UI entry point reports the same value.
+ */
+export function readCodexContextTokenUsage(info: unknown): {
+  used: number;
+  total: number;
+  inputTokens: number;
+  outputTokens: number;
+  breakdown: { input: number; output: number };
+} | null {
+  const tokenInfo = readObjectRecord(info);
+  if (!tokenInfo) {
+    return null;
+  }
+
+  const usage = readObjectRecord(tokenInfo.last_token_usage)
+    ?? readObjectRecord(tokenInfo.total_token_usage);
+  if (!usage) {
+    return null;
+  }
+
+  const inputTokens = Number(usage.input_tokens);
+  const outputTokens = Number(usage.output_tokens);
+  const totalTokens = Number(usage.total_tokens);
+  const normalizedInput = Number.isFinite(inputTokens) ? inputTokens : 0;
+  const normalizedOutput = Number.isFinite(outputTokens) ? outputTokens : 0;
+  const normalizedTotal = Number.isFinite(totalTokens) && totalTokens > 0
+    ? totalTokens
+    : normalizedInput + normalizedOutput;
+  const contextWindow = Number(tokenInfo.model_context_window);
+
+  return {
+    used: normalizedTotal,
+    total: Number.isFinite(contextWindow) && contextWindow > 0 ? contextWindow : 200_000,
+    inputTokens: normalizedInput,
+    outputTokens: normalizedOutput,
+    breakdown: {
+      input: normalizedInput,
+      output: normalizedOutput,
+    },
+  };
 }
 
 // ---------------------------
@@ -1140,13 +1230,249 @@ export function resolveDevinCliCommand(): string {
 }
 
 /**
+ * Devin models the owner allows. 03.10.26: "only SWE-2"; 13.10.26 Egor: "хочу видеть выбор
+ * адаптив или разные модели" — now every ordinary catalog model is pickable, with its cost tier
+ * in the picker description (only SWE-2 is free; the rest spend credits). One rule for the picker
+ * (devin-models.provider.ts) and for the run itself (devin-runtime.provider.js).
+ * Still refused: `fusion-*` (575 two-model combinations — would bury the picker) and the legacy
+ * `MODEL_*` ids. Real availability per account is the slot's configOptions (devin-models.provider.ts).
+ */
+export function isAllowedDevinModel(model: unknown): boolean {
+  if (typeof model !== 'string') {
+    return false;
+  }
+  const value = model.trim();
+  return value.length > 0 && !/^fusion-/i.test(value) && !/^MODEL_/.test(value);
+}
+
+export const DEVIN_DEFAULT_MODEL = 'swe-2-high';
+
+/**
+ * Метка служебного автопродолжения Devin-хода. ACP v1 умеет продолжить
+ * агента только через session/prompt, который записывается как реплика
+ * пользователя: чтобы такая реплика не выглядела сообщением человека, её
+ * текст начинается с HTML-комментария-метки (в markdown-ленте он сам по себе
+ * невидим) — а все места, превращающие историю Devin в нашу переписку,
+ * такие реплики фильтруют: `devin-sessions.provider` (лента истории),
+ * `devin-transcript` (экспорт «Продолжить в новом чате»), `devin-chain`
+ * (учёт ходов человека), `devin-rewind` (цель возврата), синхронизатор
+ * заголовков.
+ */
+export const DEVIN_AUTO_CONTINUE_TAG = '<!--cc2-auto-continue-->';
+
+/**
+ * Текст самого продолжения: велит агенту доделать исходную задачу, а не
+ * пересказывать понимание. Потребитель — `devin-runtime.provider.js`.
+ */
+export const DEVIN_AUTO_CONTINUE_PROMPT = `${DEVIN_AUTO_CONTINUE_TAG}\nПродолжи выполнение исходной задачи с того места, где остановился. Не пересказывай понимание задачи — сразу делай объявленную работу и доведи её до итогового результата, уточняющего вопроса или явной ошибки.`;
+
+/**
+ * True, если текст реплики — служебное автопродолжение, а не ввод человека.
+ * `includes`, а не `startsWith`: перед меткой могут стоять обёртки вложений.
+ */
+export function isDevinAutoContinueText(text: unknown): boolean {
+  return typeof text === 'string' && text.includes(DEVIN_AUTO_CONTINUE_TAG);
+}
+
+/**
+ * Result headings that signal a substantive final answer from Devin. Used by
+ * `isIncompleteDevinResponse` to distinguish a completed turn from a status-only
+ * preamble.
+ */
+const DEVIN_RESULT_HEADINGS = [
+  'ответ',
+  'итог',
+  'результат',
+  'таблица',
+  'как сделать',
+  'готово',
+  'не вышло',
+  'дальше',
+  'вывод',
+  'заключение',
+  'итоги',
+  'резюме',
+  'итоговый',
+  'рекомендации',
+  'варианты',
+  'возможные улучшения',
+  'версия',
+  'лучший вариант',
+  'выбранный вариант',
+  'готовый промпт',
+  'шорт-лист',
+  'список',
+  'сравнение',
+  'анализ',
+  'обзор',
+];
+
+/**
+ * True if the assistant text ends with a promise to continue working rather
+ * than with a finished statement. Only the tail is checked so that an early
+ * status line does not invalidate a later substantive answer.
+ */
+function hasContinuationTail(text: string): boolean {
+  const tail = text.slice(-1000);
+  const patterns = [
+    /сейчас (докину|сделаю|поищу|проверю|вернусь|приступлю|начну|продолжу)[^.!?]{0,200}[.!?]*$/iu,
+    /начинаю (работу|поиск|проверку|анализ|сравнение|исследование)[\s.!?]*$/iu,
+    /приступаю (к работе|к поиску|к проверке|к анализу|к сравнению|к исследованию)[\s.!?]*$/iu,
+    /вернусь(?:\s+(?:с|к|позже|через|к вам|к вопросу|к вам с))?[\s.!?]*$/iu,
+    /буду (искать|проверять|делать|сравнивать|работать|продолжать|дополнять)[\s.!?]*$/iu,
+    /скоро (вернусь|дам|покажу|напишу|ответ|сделаю)[\s.!?]*$/iu,
+    /(ещё не готово|пока не готово|продолжаю работу|в процессе|в работе|не закончено|не завершено|выполню позже|продолжу позже|обновлю позже)[\s.!?]*$/iu,
+    /(^|[\s.,;:!?—-])жду([\s.,;:!?—-]|$)/iu,
+  ];
+  return patterns.some((re) => re.test(tail));
+}
+
+/**
+ * True if the assistant text contains concrete deliverable structure that
+ * strongly indicates a finished answer: a recognized result heading, a fenced
+ * code block, a markdown table, a long numbered list, or several sections.
+ */
+function hasResultStructure(text: string): boolean {
+  const headingPattern = new RegExp(
+    `(^|\n)## (${DEVIN_RESULT_HEADINGS.map((h) => h.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')})($|\\s|[«"„(])`,
+    'mi',
+  );
+  if (headingPattern.test(text)) return true;
+
+  if (/```/s.test(text)) return true;
+  if (/\|[^\n]+\|\n\|[-:\s|]+\|/m.test(text)) return true;
+
+  const numberedItems = (text.match(/^\s*\d+[.)]\s+\S/mg) || []).length;
+  if (numberedItems >= 3) return true;
+
+  const bulletItems = (text.match(/^\s*[-*]\s+\S/mg) || []).length;
+  if (bulletItems >= 5) return true;
+
+  const sectionCount = (text.match(/(^|\n)##\s+/g) || []).length;
+  if (sectionCount >= 3 && text.length > 800) return true;
+
+  return false;
+}
+
+/**
+ * Хвост, в котором модель передаёт работу человеку или внешнему процессу —
+ * легальное завершение, снимает сигнал недоделанности.
+ */
+const DEVIN_DELEGATION_TAIL =
+  /(нужно от вас|нужен ваш|нужна ваша|ваше решение|пришлите|подтвердите|вашего (?:решения|подтверждения|ответа|действия)|со стороны вас|на вашей стороне|жд[уе] (?:ваш|тво)|только вам|решать вам|как решите|сторож|крон|по расписанию|уведомлени)/iu;
+
+/**
+ * Объявленный в хвосте следующий СВОЙ шаг — только формы 1-го лица и инфинитив,
+ * чтобы «сторож проверяет» (чужой процесс, 3-е лицо) не давало ложный сигнал.
+ */
+const DEVIN_SELF_WORK_STEP = new RegExp(
+  '(?:дальше|следующ(?:ий|ая|ее)\\s+(?:шаг|пункт|действие)|осталось|остался|теперь|далее|затем)[\\s:—–-]{0,40}' +
+    '(?:дожму|дожмём|дожать|закоммичу|закоммитим|закоммитить|перепрогоню|перепрогоним|перепрогнать|' +
+    'перепроверю|перепроверим|перепроверить|доделаю|доделаем|доделать|доработаю|доработаем|доработать|' +
+    'разберу|разберём|разобрать|внедрю|внедрим|внедрить|проверю|проверим|проверить|прогоню|прогоним|прогнать|' +
+    'запущу|запустим|запустить|обновлю|обновим|обновить|поправлю|поправим|поправить|исправлю|исправим|исправить|' +
+    'напишу|напишем|написать|соберу|соберём|собрать|выкачу|выкатим|выкатить|пересоберу|пересоберём|пересобрать|' +
+    'зафиксирую|зафиксируем|зафиксировать|продолжу|продолжим|продолжить|сделаю|сделаем|сделать)',
+  'iu',
+);
+
+/**
+ * Ответ, законченный вопросом-разрешением («продолжаю?», «делать дальше?»,
+ * «внедряю?») — ранняя остановка. Намеренно только просьбы-разрешения:
+ * информационный вопрос человеку («какой вариант выбираете?») сюда не попадает.
+ */
+// NB: \w в JS не включает кириллицу — продолжения слов пишем [а-яё]*.
+const DEVIN_PERMISSION_TAIL =
+  /(?:продолж[а-яё]*|делаю|делать|двига[а-яё]*|ид[её]м дальше|идти дальше|внедря[а-яё]*|выкатыва[а-яё]*|запуска[а-яё]*|начина[а-яё]*|приступ[а-яё]*)[?.!\s]*\?\s*$/iu;
+
+/**
+ * True if the tail owes the agent's own next steps or asks for permission —
+ * a premature stop even when the text carries result structure (a status
+ * recap ending «Дальше: дожму и закоммичу…» or «Продолжаю?» is still a stall).
+ * Delegation to the human or an external async process is a legal ending.
+ * 22.10.26, twilight-ursinia: реплика «Дальше: дожму и закоммичу правку…»
+ * прошла эвристику как «полная» из-за списка — чат простоял ~19 часов.
+ */
+export function hasPendingWorkTail(text: string): boolean {
+  const tail = text.slice(-600);
+  if (DEVIN_DELEGATION_TAIL.test(tail)) return false;
+  return DEVIN_SELF_WORK_STEP.test(tail) || DEVIN_PERMISSION_TAIL.test(tail);
+}
+
+/**
+ * True if the text looks like the assistant stopped at the understanding
+ * preamble without producing any result structure.
+ */
+function looksLikeUnderstandingOnly(text: string): boolean {
+  const firstHeadingMatch = text.match(/^##\s+(.+?)(?:\s*\n|$)/i);
+  if (!firstHeadingMatch) return false;
+  const firstHeading = firstHeadingMatch[1].trim().toLowerCase();
+  if (firstHeading.startsWith('как я понял задачу') && !hasResultStructure(text)) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Checks whether a Devin assistant turn ended with a real final answer or with
+ * a status-only / introductory block. Used by `devin-runtime.provider.js` to
+ * decide whether the run is complete, should be auto-continued, or should fail.
+ *
+ * A turn is incomplete when:
+ * - the text is missing or empty;
+ * - there were tool calls but no text after the last tool call;
+ * - the tail is an explicit promise to continue working;
+ * - the tail declares the agent's own next steps or asks for permission
+ *   (hasPendingWorkTail), even inside a structured recap;
+ * - the response is only the "Как я понял задачу" preamble with no result.
+ *
+ * A turn is considered complete when it contains a recognized result heading,
+ * a fenced code block, a table, a long list, or several sections.
+ */
+export function isIncompleteDevinResponse(
+  text: unknown,
+  hasToolCalls: boolean,
+  textAfterLastTool: string = '',
+): boolean {
+  if (typeof text !== 'string') return true;
+  const fullText = text.trim();
+  if (!fullText) return true;
+
+  const afterTool = String(textAfterLastTool).trim();
+  if (hasToolCalls && !afterTool) return true;
+
+  const content = hasToolCalls ? afterTool : fullText;
+
+  // Объявленная своя работа и вопрос-разрешение сильнее «результатной»
+  // структуры: статус-рекап со списком всё равно может обрывать задачу.
+  if (hasPendingWorkTail(content)) return true;
+  if (hasResultStructure(content)) return false;
+  if (hasContinuationTail(content)) return true;
+  if (looksLikeUnderstandingOnly(content)) return true;
+
+  return false;
+}
+
+/**
+ * Whether a Devin CLI binary exists on this host. The site is published to
+ * other people's servers (selfhost update from GitHub main), where Devin is
+ * usually not installed — there the Devin tab must stay hidden instead of
+ * offering a provider that can only fail.
+ */
+export function isDevinCliInstalled(): boolean {
+  const resolved = resolveDevinCliCommand();
+  if (resolved !== 'devin') {
+    return fs.existsSync(resolved);
+  }
+  return (process.env.PATH || '')
+    .split(path.delimiter)
+    .some((dir) => dir && fs.existsSync(path.join(dir, 'devin')));
+}
+
+/**
  * Spawns a helper that makes child `devin` processes resolvable even under a
  * minimal PATH: the child's PATH gains the well-known user bin dirs so tools
  * Devin itself shells out to (and Devin's own subprocess lookups) still work.
- *
- * `xdgDataHome` — Devin Connection Layer: выбранный корпоративный канал
- * получает свой XDG_DATA_HOME (свои креды и sessions.db). NULL/undefined
- * оставляет машинный дефолт — поведение до Connection Layer.
  */
 export function buildDevinChildEnv(xdgDataHome?: string | null): Record<string, string | undefined> {
   const home = os.homedir();
@@ -1524,4 +1850,48 @@ export function stripInjectedContext(text: string): string {
     .replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, '')
     .replace(/<user-prompt-submit-hook>[\s\S]*?<\/user-prompt-submit-hook>/g, '')
     .trim();
+}
+
+//----------------- PINNED PROJECT PROVIDERS ------------
+
+/**
+ * Проекты, закреплённые за провайдером и пространством списка (Егор 25.10.26):
+ * вкладка «Промпты» владельца живёт в пространстве списка Devin, но её чаты
+ * работают на Claude. Читают project-provider-policy (создание сессии и
+ * приведение модели) и sessions.db (срез списка по пространству помощника —
+ * такие чаты остаются видны в пространстве devin у владельца).
+ */
+export const PINNED_PROJECT_PROVIDERS: ReadonlyMap<string, string> = new Map([
+  ['/home/claude/prompts', 'claude'],
+]);
+
+/** SQL-условие «проект из закреплённых» для срезов списка чатов. */
+export function pinnedProjectPathSql(tableAlias = 'sessions'): string {
+  const paths = [...PINNED_PROJECT_PROVIDERS.keys()].map((p) => `'${p}'`).join(', ');
+  return `${tableAlias}.project_path IN (${paths})`;
+}
+
+/**
+ * Метка каталога стенограмм чатов, рождённых на общем инстансе (cc2)
+ * (Егор 25.10.26): `projects/<slug>--cc2`. Стенограмма пишется в общий
+ * ~/.claude, и основной Claude (cc1) импортировал бы чат себе в список —
+ * «переброс в другой аккаунт». Синхронизатор пропускает каталоги с этой
+ * меткой, поэтому такие чаты в cc1 не появляются вообще: ни в списке,
+ * ни в базе, ни в архиве.
+ */
+export const CC2_BORN_PROJECT_DIR_SUFFIX = '--cc2';
+
+/** Имя каталога `projects/`, которое CLI строит из пути проекта: не-буквы и не-цифры → '-'. */
+export function defaultProjectDirName(projectPath: string): string {
+  return projectPath.replace(/[^a-zA-Z0-9]/g, '-');
+}
+
+/** Помеченное имя каталога `projects/` для чата, рождённого на общем инстансе. */
+export function cc2BornProjectDirName(projectPath: string): string {
+  return `${defaultProjectDirName(projectPath)}${CC2_BORN_PROJECT_DIR_SUFFIX}`;
+}
+
+/** Каталог `projects/` помечен как принадлежащий чату общего инстанса. */
+export function isCc2BornProjectDir(dirName: string): boolean {
+  return dirName.endsWith(CC2_BORN_PROJECT_DIR_SUFFIX);
 }

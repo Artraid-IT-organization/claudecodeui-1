@@ -27,6 +27,10 @@ export type DevinConnectionRow = {
   xdg_data_home: string;
   health_status: DevinConnectionHealth;
   cooldown_until: string | null;
+  /** Когда последний раз платный ход упёрся в «usage quota exhausted» — память
+   *  смерти платной квоты. Не блокирует канал: бесплатные SWE-2 отвечают и на
+   *  мёртвой платной квоте. Свежесть — сутки, дальше самолечится повторной пробой. */
+  paid_quota_since: string | null;
   last_error: string | null;
   last_health_check_at: string | null;
   account_email: string | null;
@@ -44,10 +48,18 @@ const ELIGIBLE_WHERE = `
     AND (cooldown_until IS NULL OR cooldown_until <= datetime('now'))
 `;
 
+/**
+ * Канал со свежей (моложе суток) отметкой смерти платной квоты идёт в конец
+ * очереди: платный ход не тратит ~5 секунд на заведомо мёртвую пробу. Запретом
+ * не является — если живых нет, мёртвые пробуются (ход всё равно уйдёт на
+ * бесплатную модель фолбэком), а свежесть самолечит отметку после сброса квоты.
+ */
+const PAID_QUOTA_FRESH = `(paid_quota_since IS NOT NULL AND paid_quota_since > datetime('now', '-1 day'))`;
+
 const ELIGIBLE_SQL = `
   SELECT * FROM devin_connections
   ${ELIGIBLE_WHERE}
-  ORDER BY priority ASC, id ASC
+  ORDER BY ${PAID_QUOTA_FRESH} ASC, priority ASC, id ASC
 `;
 
 /** Слой данных для devin_connections. Потребители: providers/devin-connections.service, devin-runtime. */
@@ -92,7 +104,25 @@ export const devinConnectionsDb = {
       .prepare(
         `SELECT * FROM devin_connections
          ${ELIGIBLE_WHERE} AND id NOT IN (${marks})
-         ORDER BY priority ASC, id ASC LIMIT 1`,
+         ORDER BY ${PAID_QUOTA_FRESH} ASC, priority ASC, id ASC LIMIT 1`,
+      )
+      .get(...excludedIds) as DevinConnectionRow | undefined) ?? null;
+  },
+
+  /**
+   * Запасной выбор, когда годных нет: включённый канал с отозванной кредой не берём,
+   * а паузу (cooldown) игнорируем — первым идёт тот, у кого она кончается раньше.
+   * 22.10.26: пауза на всю подписку блокировала бесплатные SWE-чаты, хотя лимит
+   * бывает только у платных моделей. Пауза остаётся порядком предпочтения, а не запретом.
+   */
+  pickIgnoringCooldownExcluding(excludedIds: number[]): DevinConnectionRow | null {
+    const marks = excludedIds.map(() => '?').join(',');
+    return (getConnection()
+      .prepare(
+        `SELECT * FROM devin_connections
+         WHERE enabled = 1 AND health_status <> 'auth_failed'
+         ${excludedIds.length ? `AND id NOT IN (${marks})` : ''}
+         ORDER BY COALESCE(cooldown_until, '') ASC, priority ASC, id ASC LIMIT 1`,
       )
       .get(...excludedIds) as DevinConnectionRow | undefined) ?? null;
   },
@@ -164,6 +194,23 @@ export const devinConnectionsDb = {
       );
   },
 
+  /**
+   * «usage quota exhausted» — платная квота канала мертва. Намеренно НЕ трогает
+   * health_status и cooldown: бесплатные SWE-2 на этом канале продолжают отвечать
+   * (решение 22.10.26). Отметка живёт сутки — дальше считается протухшей, и
+   * следующий платный ход сам проверит, сбросилась ли квота.
+   */
+  markPaidQuotaDead(id: number): void {
+    getConnection()
+      .prepare(
+        `UPDATE devin_connections SET
+           paid_quota_since = CURRENT_TIMESTAMP,
+           updated_at = CURRENT_TIMESTAMP
+         WHERE id = ?`,
+      )
+      .run(id);
+  },
+
   /** Снять с канала диагноз (после замены креды): обратно в неизвестное, но годное. */
   resetHealth(id: number): void {
     getConnection()
@@ -172,6 +219,7 @@ export const devinConnectionsDb = {
            health_status = 'unknown',
            last_error = NULL,
            cooldown_until = NULL,
+           paid_quota_since = NULL,
            updated_at = CURRENT_TIMESTAMP
          WHERE id = ?`,
       )

@@ -1,9 +1,8 @@
-import { Archive, Clock, Folder, FolderPlus, Plus, RefreshCw, Search, Server, X, PanelLeftClose } from 'lucide-react';
-import { useSessionListView } from '../../hooks/useSessionListView';
-import { useSecondServerLabel, useServerScope } from '../../hooks/useServerScope';
+import { Archive, Folder, FolderPlus, Plus, RefreshCw, Search, Server, X, PanelLeftClose } from 'lucide-react';
 import type { TFunction } from 'i18next';
-import type { ReactNode } from 'react';
+import { useEffect, useRef, type ReactNode } from 'react';
 
+import { useSecondServerLabel, useServerScope } from '../../hooks/useServerScope';
 import { Button, Input, Tooltip } from '../../../../shared/view/ui';
 import { CLOUDCLI_WORDMARK_FONT_FAMILY } from '../../../../shared/constants';
 import { IS_PLATFORM } from '../../../../shared/utils';
@@ -13,6 +12,7 @@ import type { Project, ProjectSession, ServerScope } from '../../../../types/app
 import type { SessionWithProvider, SidebarSearchMode } from '../../types/types';
 
 import SidebarPulseTrigger from './SidebarPulseTrigger';
+import MacStatusIndicator from './MacStatusIndicator';
 
 const MOD_KEY =
   typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘' : 'Ctrl';
@@ -29,13 +29,6 @@ type SidebarHeaderProps = {
   onSearchFilterChange: (value: string) => void;
   onClearSearchFilter: () => void;
   searchMode: SidebarSearchMode;
-  /**
-   * Кнопка «все папки», занявшая место убранной вкладки Conversations.
-   * Приходит слотом, а не собирается здесь: ей нужен список проектов и
-   * обработчик выбора, которые живут в SidebarContent, — тянуть их через
-   * шапку значило бы протащить пяток пропсов ради одной кнопки.
-   */
-  projectPickerSlot?: ReactNode;
   /**
    * Кнопка командной строки. Приходит слотом по той же причине, что и
    * выбор папки: ей нужна текущая вкладка и её переключение, а они живут
@@ -72,7 +65,6 @@ export default function SidebarHeader({
   onSearchFilterChange,
   onClearSearchFilter,
   searchMode,
-  projectPickerSlot,
   terminalSlot,
   onSearchModeChange,
   onRefresh,
@@ -89,39 +81,47 @@ export default function SidebarHeader({
   onPulseSessionSelect,
   t,
 }: SidebarHeaderProps) {
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  const focusSearchListener = useRef<(() => void) | null>(null);
+
+  // Ctrl+K — фокус в поиск по разговорам, как обещает плашка в поле.
+  // Привязка по физическому коду клавиши (e.code), а не по символу: на русской
+  // раскладке та же клавиша даёт «л», и привязка по e.key молча не срабатывала
+  // (владелец 30.11.26: «ctrl k не работает — включается искать тут от гугл»).
+  // Capture-фаза: браузерная «быстрая команда» гасится до того, как событие
+  // могут остановить вложенные обработчики.
+  // Поле рендерится в двух экземплярах (десктопный и мобильный блоки — оба в
+  // DOM, один скрыт стилем): ref на один из них не годится — фокус в скрытое
+  // поле молча проваливается. Берём видимое в момент нажатия.
+  useEffect(() => {
+    const focusVisibleSearch = () => {
+      const inputs = Array.from(document.querySelectorAll<HTMLInputElement>('.nav-search-input'));
+      const visible = inputs.find((input) => input.getBoundingClientRect().width > 0) ?? inputs[0];
+      if (visible) {
+        visible.focus();
+        visible.select();
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.code !== 'KeyK') return;
+      if (!(event.ctrlKey || event.metaKey)) return;
+      if (event.shiftKey || event.altKey) return;
+      event.preventDefault();
+      event.stopPropagation();
+      focusVisibleSearch();
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    focusSearchListener.current = focusVisibleSearch;
+    return () => {
+      window.removeEventListener('keydown', onKeyDown, true);
+      focusSearchListener.current = null;
+    };
+  }, []);
+
   // Название второго блока и выбранный блок — из общего хранилища панели:
   // их спрашивают и эта строка, и карточки чатов, и список папок.
   const secondServerLabel = useSecondServerLabel();
   const [serverScope, onServerScopeChange] = useServerScope();
-  // «Последние чаты»: нажата — все чаты по дням, отжата — по группам.
-  const [listView, setListView] = useSessionListView();
-  const recentToggle = (
-    <Tooltip content="Последние чаты" position="top">
-      <button
-        onClick={() => {
-          // Из архива кнопка ведёт к списку чатов сразу в виде «Последние».
-          if (searchMode === 'archived') {
-            onSearchModeChange('projects');
-            setListView('recent');
-            return;
-          }
-          setListView(listView === 'recent' ? 'groups' : 'recent');
-        }}
-        aria-pressed={searchMode !== 'archived' && listView === 'recent'}
-        aria-label="Последние чаты"
-        title={listView === 'recent' ? 'Показать по группам' : 'Последние чаты'}
-        className={cn(
-          "flex h-7 items-center justify-center rounded-md text-xs font-normal transition-all",
-          secondServerLabel ? "px-1.5" : "px-2.5",
-          searchMode !== 'archived' && listView === 'recent'
-            ? "bg-background shadow-sm text-foreground"
-            : "text-muted-foreground hover:text-foreground"
-        )}
-      >
-        <Clock className="h-3 w-3" />
-      </button>
-    </Tooltip>
-  );
   // Два блока в одной строке: слева дела этого сервера, справа — второго.
   // Егор 20.09.26 обвёл эту строку на снимке: «разделить её на 2 части».
   // Нажатие на блок переключает и список папок, и чаты, и то, где заведётся
@@ -159,17 +159,22 @@ export default function SidebarHeader({
     );
   };
 
-  const scopeTabs = (
+  // Без второго сервера строка режимов не рисуется вовсе: единственная
+  // кнопка «Проекты» ничего не переключала и путала — секция проектов и так
+  // всегда в ленте (владелец 02.12.26). С двумя серверами переключатель
+  // блоков остаётся как был.
+  const scopeTabs = secondServerLabel ? (
     <>
       {renderScopeButton('main', t('search.modeProjects'), Folder)}
-      {secondServerLabel ? renderScopeButton('second', secondServerLabel, Server) : null}
+      {renderScopeButton('second', secondServerLabel, Server)}
     </>
-  );
+  ) : null;
 
   const showSearchTools = (projectsCount > 0 || pulseSessionsCount > 0 || archivedSessionsCount > 0 || isArchivedSessionsLoading) && !isLoading;
   const searchPlaceholder = searchMode === 'archived'
     ? t('search.archivedPlaceholder', 'Search archived sessions...')
-    : t('projects.searchPlaceholder');
+    // Лента показывает чаты, а не папки, поэтому и подсказка — про чаты.
+    : t('search.conversationsPlaceholder', 'Search in conversations...');
 
   const LogoBlock = () => (
     <div className="flex min-w-0 items-center gap-2.5">
@@ -212,6 +217,7 @@ export default function SidebarHeader({
           )}
 
           <div className="flex flex-shrink-0 items-center gap-0.5">
+            <MacStatusIndicator variant="desktop" />
             <Button
               variant="ghost"
               size="sm"
@@ -266,30 +272,11 @@ export default function SidebarHeader({
             {/* Search mode toggle */}
             <div className="flex rounded-lg bg-muted/50 p-0.5">
               {scopeTabs}
-              {projectPickerSlot}
-              <Tooltip content={t('search.archiveOnlyTooltip', 'Archive only')} position="top">
-                <button
-                  onClick={() => onSearchModeChange('archived')}
-                  aria-pressed={searchMode === 'archived'}
-                  aria-label={t('search.archiveOnlyTooltip', 'Archive only')}
-                  title={t('search.archiveOnlyTooltip', 'Archive only')}
-                  className={cn(
-                    "flex h-7 items-center justify-center rounded-md text-xs font-normal transition-all",
-                    secondServerLabel ? "px-1.5" : "px-2.5",
-                    searchMode === 'archived'
-                      ? "bg-background shadow-sm text-foreground"
-                      : "text-muted-foreground hover:text-foreground"
-                  )}
-                >
-                  <Archive className="h-3 w-3" />
-                </button>
-              </Tooltip>
-              {recentToggle}
-              {terminalSlot}
             </div>
             <div className="relative">
               <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground/50" />
               <Input
+                ref={searchInputRef}
                 type="text"
                 placeholder={searchPlaceholder}
                 value={searchFilter}
@@ -305,14 +292,16 @@ export default function SidebarHeader({
                   <X className="h-3 w-3 text-muted-foreground" />
                 </button>
               ) : (
-                <kbd
-                  aria-hidden
-                  title={t('tooltips.openCommandPalette')}
-                  className="pointer-events-none absolute right-2.5 top-1/2 hidden -translate-y-1/2 items-center gap-0.5 rounded border border-border/60 bg-muted/40 px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground md:inline-flex"
+                <button
+                  type="button"
+                  title={t('tooltips.focusSearch', 'Найти разговор — Ctrl+K или нажмите сюда')}
+                  aria-label={t('tooltips.focusSearch', 'Найти разговор — Ctrl+K или нажмите сюда')}
+                  onClick={() => focusSearchListener.current?.()}
+                  className="absolute right-2.5 top-1/2 hidden -translate-y-1/2 items-center gap-0.5 rounded border border-border/60 bg-muted/40 px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground md:inline-flex"
                 >
                   {MOD_KEY}
                   <span>K</span>
-                </kbd>
+                </button>
               )}
             </div>
           </div>
@@ -341,6 +330,7 @@ export default function SidebarHeader({
           )}
 
           <div className="flex flex-shrink-0 gap-1.5">
+            <MacStatusIndicator variant="mobile" />
             <button
               className="flex h-8 w-8 items-center justify-center rounded-lg bg-muted/50 transition-all active:scale-95"
               onClick={onRefresh}
@@ -375,30 +365,11 @@ export default function SidebarHeader({
           <div className="mt-2.5 space-y-2">
             <div className="flex rounded-lg bg-muted/50 p-0.5">
               {scopeTabs}
-              {projectPickerSlot}
-              <Tooltip content={t('search.archiveOnlyTooltip', 'Archive only')} position="top">
-                <button
-                  onClick={() => onSearchModeChange('archived')}
-                  aria-pressed={searchMode === 'archived'}
-                  aria-label={t('search.archiveOnlyTooltip', 'Archive only')}
-                  title={t('search.archiveOnlyTooltip', 'Archive only')}
-                  className={cn(
-                    "flex h-7 items-center justify-center rounded-md text-xs font-normal transition-all",
-                    secondServerLabel ? "px-1.5" : "px-2.5",
-                    searchMode === 'archived'
-                      ? "bg-background shadow-sm text-foreground"
-                      : "text-muted-foreground hover:text-foreground"
-                  )}
-                >
-                  <Archive className="h-3 w-3" />
-                </button>
-              </Tooltip>
-              {recentToggle}
-              {terminalSlot}
             </div>
             <div className="relative">
               <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground/50" />
               <Input
+                ref={searchInputRef}
                 type="text"
                 placeholder={searchPlaceholder}
                 value={searchFilter}

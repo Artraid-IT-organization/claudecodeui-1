@@ -14,9 +14,20 @@ import type {
 } from '@/shared/types.js';
 import { getRequestRuntimeContext } from '@/shared/request-context.js';
 import { getActiveAccountDir } from '@/shared/session-scope.js';
-import { AppError, isPlatformOwnerWebUser, normalizeServerScope, OPEN_REGISTRATION, resolveScopedWorkingDirectory } from '@/shared/utils.js';
+import { ensureJpegForHeic } from '@/shared/image-attachments.js';
+import {
+  AppError,
+  canSeeSharedHostSessions,
+  isCodexAllowedForWebUser,
+  isPlatformOwnerWebUser,
+  normalizeServerScope,
+  OPEN_REGISTRATION,
+  resolveScopedWorkingDirectory,
+} from '@/shared/utils.js';
 import { getWebUserWorkspaceRoot } from '@/shared/web-user-paths.js';
 import { hasOwnClaudeAccess, resolveWebUserRuntimeContext } from '@/shared/web-user-runtime.js';
+
+import { resolvePinnedProjectBrain } from './project-provider-policy.js';
 
 /**
  * Любой чат читает владелец площадки и человек, которому чат принадлежит
@@ -49,6 +60,43 @@ const assertSessionReadable = (session: {
     statusCode: 403,
   });
 };
+
+/**
+ * Снимки с телефона лежат в истории вложениями .heic: в ленте они карточкой
+ * «File attachment», а картинкой быть не могут — формата нет в списках
+ * провайдеров, поэтому на отправке он уезжает в <files_input>. Здесь, в одной
+ * точке на всех провайдеров, heic-файлы конвертируются в jpeg и перекладываются
+ * в images: лента рисует снимок, как когда он был jpg. Конвертер кладёт jpeg
+ * рядом с исходником и помнит его — повторная отдача истории работу не
+ * повторяет; неудача оставляет файл карточкой, как раньше.
+ */
+async function upgradeHeicAttachmentsToImages(messages: NormalizedMessage[]): Promise<void> {
+  for (const message of messages) {
+    const files = Array.isArray(message.files) ? message.files as Array<Record<string, unknown>> : null;
+    if (!files || files.length === 0) {
+      continue;
+    }
+
+    const remaining: Array<Record<string, unknown>> = [];
+    const converted: Array<Record<string, unknown>> = [];
+    for (const file of files) {
+      const filePath = typeof file?.path === 'string' ? file.path : '';
+      const jpegPath = filePath ? await ensureJpegForHeic(filePath) : null;
+      if (jpegPath) {
+        converted.push({ ...file, path: jpegPath, mimeType: 'image/jpeg' });
+      } else {
+        remaining.push(file);
+      }
+    }
+    if (converted.length === 0) {
+      continue;
+    }
+
+    const images = Array.isArray(message.images) ? message.images as Array<Record<string, unknown>> : [];
+    message.images = [...images, ...converted];
+    message.files = remaining;
+  }
+}
 
 /**
  * Провайдер, под которым реально пойдёт ход человека общей площадки.
@@ -94,11 +142,14 @@ type ArchivedSessionListItem = {
   lastActivity: string | null;
   isProjectArchived: boolean;
   serverScope: ServerScope;
+  flagged: boolean;
+  done: boolean;
+  promptLaunched: boolean;
 };
 
 type RecentSessionListItem = Pick<
   ArchivedSessionListItem,
-  'sessionId' | 'provider' | 'projectId' | 'projectDisplayName' | 'sessionTitle' | 'lastActivity'
+  'sessionId' | 'provider' | 'projectId' | 'projectDisplayName' | 'sessionTitle' | 'lastActivity' | 'flagged' | 'done'
 > & {
   /** Блок верхней панели, в котором виден чат. */
   serverScope: ServerScope;
@@ -222,8 +273,31 @@ export const sessionsService = {
   /**
    * Returns the active conversation feed in true global activity order.
    */
-  listRecentSessions(limit: number, offset: number, serverScope?: ServerScope): RecentSessionsPage {
-    const page = sessionsDb.getRecentSessionsPage(limit, offset, serverScope);
+  listRecentSessions(
+    limit: number,
+    offset: number,
+    serverScope?: ServerScope,
+    providerSpace?: 'codex' | 'devin' | 'claude',
+    includeInternal = false,
+  ): RecentSessionsPage {
+    const requestContext = getRequestRuntimeContext();
+    const canUseCodex = requestContext === undefined
+      || isCodexAllowedForWebUser(requestContext.userId);
+    if (providerSpace === 'codex' && !canUseCodex) {
+      // У гостя нет хостового входа Codex, а Devin — корпоративный помощник
+      // для всех: свои Devin-чаты гость получает отбором initiated_by_user_id
+      // внутри hide-codex (sessions.db.ts), пустоту отдавать нельзя.
+      return { conversations: [], total: 0, hasMore: false };
+    }
+    const accountVisibility = canSeeSharedHostSessions(requestContext?.userId) ? 'shared-codex' : 'hide-codex';
+    const page = sessionsDb.getRecentSessionsPage(
+      limit,
+      offset,
+      serverScope,
+      providerSpace,
+      accountVisibility,
+      includeInternal,
+    );
     const projectCache = new Map<string, ReturnType<typeof projectsDb.getProjectPath>>();
     const conversations = page.sessions.map((session) => {
       const projectPath = session.project_path?.trim() ? session.project_path : null;
@@ -243,6 +317,9 @@ export const sessionsService = {
         projectDisplayName: resolveProjectDisplayName(projectPath, project?.custom_project_name),
         sessionTitle: session.custom_name?.trim() || session.session_id,
         lastActivity: session.updated_at ?? session.created_at ?? null,
+        flagged: Boolean(session.is_flagged),
+        done: Boolean(session.is_done),
+        promptLaunched: Boolean(session.prompt_launched),
         // Блок верхней панели: своё значение чата важнее значения папки.
         serverScope: normalizeServerScope(session.server_scope ?? project?.server_scope),
       };
@@ -321,13 +398,35 @@ export const sessionsService = {
       });
     }
 
+    // Привязка проекта (project-provider-policy, Егор 26.10.26): вкладка
+    // «Промпты» владельца сама на Claude не запускается — новый чат наследует
+    // последнюю использованную в папке пару помощник+модель; без пригодной
+    // истории — умолчание папки Claude Opus, не глобальный выбор composer'а.
+    // Только для владельца: у остальных пользователей своя зона —
+    // scopeRoot !== null означает не-владельца, и его выбор остаётся нетронутым.
+    const pinnedBrain = scopeRoot === null
+      ? resolvePinnedProjectBrain(
+          normalizedProjectPath,
+          effectiveProvider,
+          sessionsDb.getLatestProjectBrain(normalizedProjectPath),
+        )
+      : { provider: effectiveProvider, model: null };
+
     const sessionId = randomUUID();
     const sessionName = buildCloudCliSessionName(initialMessage);
-    sessionsDb.createAppSession(sessionId, effectiveProvider, normalizedProjectPath, sessionName);
+    sessionsDb.createAppSession(sessionId, pinnedBrain.provider, normalizedProjectPath, sessionName);
+    // Write-ahead: первое сообщение хранится на сервере с момента создания
+    // строки — вкладка может умереть до отправки по сокету, текст не потерян.
+    if (initialMessage.trim()) {
+      sessionsDb.setPendingFirstMessage(sessionId, initialMessage);
+    }
+    if (pinnedBrain.model) {
+      sessionsDb.setSessionModel(sessionId, pinnedBrain.model);
+    }
 
     return {
       sessionId,
-      provider: effectiveProvider,
+      provider: pinnedBrain.provider,
       projectPath: normalizedProjectPath,
       sessionName,
     };
@@ -341,6 +440,22 @@ export const sessionsService = {
    * поэтому чат остаётся тем же самым, его можно продолжить и вернуть
    * обратно одним нажатием.
    */
+  /**
+   * Страховочная копия первого сообщения (write-ahead) — читает только
+   * владелец строки, guard общий с остальными чтениями сессии.
+   */
+  getPendingFirstMessage(sessionId: string): string | null {
+    const session = sessionsDb.getSessionById(sessionId);
+    if (!session) {
+      throw new AppError(`Session "${sessionId}" was not found.`, {
+        code: 'SESSION_NOT_FOUND',
+        statusCode: 404,
+      });
+    }
+    assertSessionReadable(session);
+    return sessionsDb.getPendingFirstMessage(sessionId);
+  },
+
   setSessionServerScope(sessionId: string, serverScope: ServerScope | null): { serverScope: ServerScope | null } {
     const session = sessionsDb.getSessionById(sessionId);
     if (!session) {
@@ -356,10 +471,10 @@ export const sessionsService = {
   },
 
   /**
-   * Вешает или снимает ярлык-флажок на чате. Только метка в базе: файл
-   * переписки и порядок чатов не меняются.
+   * Вешает, снимает или переключает метку чата ('none' | 'flag' | 'done').
+   * Только метка в базе: файл переписки и порядок чатов не меняются.
    */
-  setSessionFlagged(sessionId: string, flagged: boolean): { flagged: boolean } {
+  setSessionMark(sessionId: string, mark: 'none' | 'flag' | 'done'): { mark: 'none' | 'flag' | 'done' } {
     const session = sessionsDb.getSessionById(sessionId);
     if (!session) {
       throw new AppError(`Session "${sessionId}" was not found.`, {
@@ -369,8 +484,26 @@ export const sessionsService = {
     }
     assertSessionReadable(session);
 
-    sessionsDb.setSessionFlagged(sessionId, flagged);
-    return { flagged };
+    sessionsDb.setSessionMark(sessionId, mark);
+    return { mark };
+  },
+
+  /**
+   * Ставит/снимает признак «промпт из этого чата «Промптов» уже ушёл
+   * кнопкой «В новый чат». Независима от mark — метка чата не меняется.
+   */
+  setSessionPromptLaunched(sessionId: string, launched: boolean): { promptLaunched: boolean } {
+    const session = sessionsDb.getSessionById(sessionId);
+    if (!session) {
+      throw new AppError(`Session "${sessionId}" was not found.`, {
+        code: 'SESSION_NOT_FOUND',
+        statusCode: 404,
+      });
+    }
+    assertSessionReadable(session);
+
+    sessionsDb.setSessionPromptLaunched(sessionId, launched);
+    return { promptLaunched: launched };
   },
 
   /**
@@ -418,7 +551,6 @@ export const sessionsService = {
       });
     }
     assertSessionReadable(session);
-
     // Чат, переведённый с мёртвого Claude на Devin, держит файл старой
     // переписки в jsonl_path — она доклеивается префиксом ленты, иначе после
     // перевода человек увидел бы пустой чат. У родных devin-строк jsonl_path
@@ -469,6 +601,8 @@ export const sessionsService = {
       providerSessionId: legacyProviderSessionId,
     });
 
+    await upgradeHeicAttachmentsToImages(result.messages);
+
     return {
       ...result,
       messages: [
@@ -480,6 +614,64 @@ export const sessionsService = {
       })),
       total: legacy.total + result.total,
     };
+  },
+
+  /**
+   * Полная переписка потоком — для выгрузки чата в файл
+   * (`GET /sessions/:id/messages/export`, NDJSON). Разрешает сеанс и права так
+   * же, как `fetchHistory`, затем отдаёт сообщения по мере чтения источника:
+   * у Claude-читалки безлимитный поток по файлу (постраничный путь режет
+   * начало стенограмм длиннее 12 МБ, и выгрузка начиналась с середины чата —
+   * Егор 17.10.26). Провайдер без потокового чтения отдаётся через
+   * `fetchHistory` без предела — у остальных источников потолка нет.
+   * Наследие переведённых чатов идёт первым, как в `fetchHistory`.
+   */
+  async *streamHistory(sessionId: string): AsyncGenerator<NormalizedMessage> {
+    const session = sessionsDb.getSessionById(sessionId);
+    if (!session) {
+      throw new AppError(`Session "${sessionId}" was not found.`, {
+        code: 'SESSION_NOT_FOUND',
+        statusCode: 404,
+      });
+    }
+    assertSessionReadable(session);
+    const hasLegacyTranscript = session.provider !== 'claude' && Boolean(session.jsonl_path);
+
+    if (hasLegacyTranscript) {
+      const legacyProviderSessionId = path.basename(session.jsonl_path as string, '.jsonl');
+      const legacyStream = providerRegistry.resolveProvider('claude').sessions.streamHistory;
+      if (legacyStream) {
+        for await (const message of legacyStream(sessionId, {
+          projectPath: session.project_path ?? '',
+          providerSessionId: legacyProviderSessionId,
+        })) {
+          yield { ...message, sessionId };
+        }
+      }
+    }
+
+    if (!session.provider_session_id) return;
+
+    const provider = providerRegistry.resolveProvider(session.provider as LLMProvider).sessions;
+    if (provider.streamHistory) {
+      for await (const message of provider.streamHistory(sessionId, {
+        projectPath: session.project_path ?? '',
+        providerSessionId: session.provider_session_id,
+      })) {
+        yield { ...message, sessionId };
+      }
+      return;
+    }
+
+    const result = await provider.fetchHistory(sessionId, {
+      limit: null,
+      offset: 0,
+      projectPath: session.project_path ?? '',
+      providerSessionId: session.provider_session_id,
+    });
+    for (const message of result.messages) {
+      yield { ...message, sessionId };
+    }
   },
 
   /**
@@ -534,7 +726,10 @@ export const sessionsService = {
    * group, filter, open, and restore them without a per-row follow-up query.
    */
   listArchivedSessions(): ArchivedSessionListItem[] {
-    const archivedSessions = sessionsDb.getArchivedSessions();
+    const requestContext = getRequestRuntimeContext();
+    const archivedSessions = sessionsDb.getArchivedSessions(
+      canSeeSharedHostSessions(requestContext?.userId) ? 'shared-codex' : 'hide-codex',
+    );
     const projectCache = new Map<string, ReturnType<typeof projectsDb.getProjectPath>>();
 
     return archivedSessions.map((session) => {
@@ -559,6 +754,9 @@ export const sessionsService = {
         updatedAt: session.updated_at ?? null,
         lastActivity: session.updated_at ?? session.created_at ?? null,
         isProjectArchived: Boolean(project?.isArchived),
+        flagged: Boolean(session.is_flagged),
+        done: Boolean(session.is_done),
+        promptLaunched: Boolean(session.prompt_launched),
         // Блок верхней панели: архив тоже делится на блоки, иначе дела
         // второго сервера всплывали бы в архиве обычных «Проектов».
         serverScope: normalizeServerScope(session.server_scope ?? project?.server_scope),

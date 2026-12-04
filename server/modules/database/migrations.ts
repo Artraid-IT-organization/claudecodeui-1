@@ -452,6 +452,13 @@ const addProviderSessionIdMapping = (db: Database): void => {
   const sessionsTableInfo = getTableInfo(db, 'sessions');
   const columnNames = sessionsTableInfo.map((column) => column.name);
 
+  // Заполнять — только в момент появления столбца. Потом NULL законен: так
+  // выглядит новый чат, чей провайдер ещё не назвал свой номер. 04.10.26
+  // запуск сайта вписал трём таким Devin-чатам их собственный номер, и Devin
+  // ответил «Session not found» на первое же сообщение из очереди.
+  if (columnNames.includes('provider_session_id')) {
+    return;
+  }
   addColumnToTableIfNotExists(db, 'sessions', columnNames, 'provider_session_id', 'TEXT');
   db.exec(`
     UPDATE sessions
@@ -467,6 +474,36 @@ const addProviderSessionIdMapping = (db: Database): void => {
  * the provider-native lookup for sessions the app has never sent on, so a
  * backfilled guess would only mask the real value.
  */
+/**
+ * Разовая миграция залипшей модели codex (02.12.26): до обновления бинаря
+ * каталог состоял из одних 5.6 — каждая запись 'gpt-5.6-sol' на строке сессии
+ * это не выбор человека, а осадок эпохи; после появления 6.x она побеждала
+ * каталожный дефолт, и чат молча работал на старой модели. Прогон одноразовый
+ * (флаг в app_config): осознанный выбор 5.6 после миграции не затирается.
+ */
+const migrateLegacyCodexSol56SessionModels = (db: Database): void => {
+  if (!tableExists(db, 'sessions') || !tableExists(db, 'app_config')) {
+    return;
+  }
+  const columns = (db.prepare('PRAGMA table_info(sessions)').all() as { name: string }[]).map((column) => column.name);
+  if (!columns.includes('model')) {
+    return;
+  }
+  const flagKey = 'migration_codex_56_models_done';
+  const already = db.prepare('SELECT value FROM app_config WHERE key = ?').get(flagKey) as { value: string } | undefined;
+  if (already) {
+    return;
+  }
+  const result = db.prepare(
+    `UPDATE sessions
+       SET model = 'gpt-6.2-sol'
+     WHERE provider = 'codex'
+       AND model = 'gpt-5.6-sol'`,
+  ).run();
+  db.prepare('INSERT OR REPLACE INTO app_config (key, value) VALUES (?, ?)').run(flagKey, '1');
+  console.log(`Running migration: legacy codex gpt-5.6-sol session models → gpt-6.2-sol (${result.changes} rows)`);
+};
+
 const addSessionModelColumn = (db: Database): void => {
   const sessionsTableInfo = getTableInfo(db, 'sessions');
   const columnNames = sessionsTableInfo.map((column) => column.name);
@@ -595,6 +632,32 @@ const addSessionFlagColumn = (db: Database): void => {
 };
 
 /**
+ * Добавляет `is_done` — галочку «сделано». Приглушает чат в списке,
+ * взаимоисключает флажок: чат может быть либо с ярлыком, либо с галочкой,
+ * либо без метки.
+ */
+const addSessionDoneColumn = (db: Database): void => {
+  if (!tableExists(db, 'sessions')) {
+    return;
+  }
+  const columnNames = getTableInfo(db, 'sessions').map((column) => column.name);
+  addColumnToTableIfNotExists(db, 'sessions', columnNames, 'is_done', 'INTEGER NOT NULL DEFAULT 0');
+};
+
+/**
+ * Добавляет `prompt_launched` — признак «из этого чата «Промптов» промпт
+ * уже ушёл кнопкой «В новый чат». Ставится один раз, в списке показывает
+ * иконку провайдера серой. Независима от is_flagged/is_done.
+ */
+const addSessionPromptLaunchedColumn = (db: Database): void => {
+  if (!tableExists(db, 'sessions')) {
+    return;
+  }
+  const columnNames = getTableInfo(db, 'sessions').map((column) => column.name);
+  addColumnToTableIfNotExists(db, 'sessions', columnNames, 'prompt_launched', 'INTEGER NOT NULL DEFAULT 0');
+};
+
+/**
  * Атрибуция Devin-чатов (Connection Layer): кто из веб-пользователей
  * инициировал сессию и через какой корпоративный канал она идёт. Обе колонки
  * nullable — существующие строки авторства не знают, а привязка к каналу
@@ -679,8 +742,26 @@ const ensureProjectsForSessionPaths = (db: Database): void => {
   `);
 };
 
+
+/**
+ * Добавляет `pending_first_message` — текст первого сообщения нового чата,
+ * записанный на сервере в момент создания строки (write-ahead 02.12.26:
+ * чат Винса умер в браузере до первой отправки, и на сервере не осталось
+ * ничего). Колонка очищается, когда первое сообщение реально доезжает
+ * через сокет; до тех пор клиент при открытии пустого чата может
+ * восстановить отправку с серверной копии.
+ */
+const addPendingFirstMessageColumn = (db: Database): void => {
+  if (!tableExists(db, 'sessions')) {
+    return;
+  }
+  const columnNames = getTableInfo(db, 'sessions').map((column) => column.name);
+  addColumnToTableIfNotExists(db, 'sessions', columnNames, 'pending_first_message', 'TEXT');
+};
+
 export const runMigrations = (db: Database) => {
   try {
+    addPendingFirstMessageColumn(db);
     const usersTableInfo = db.prepare('PRAGMA table_info(users)').all() as { name: string }[];
     const userColumnNames = usersTableInfo.map((column) => column.name);
 
@@ -725,6 +806,16 @@ export const runMigrations = (db: Database) => {
       'account_email',
       'TEXT',
     );
+    // 03.12.26: память «платная квота исчерпана» — платные ходы обходят мёртвые
+    // каналы, бесплатные SWE-2 продолжают ими пользоваться. Живёт сутки и
+    // самолечится: после реального сброса первый платный заход проходит.
+    addColumnToTableIfNotExists(
+      db,
+      'devin_connections',
+      (db.prepare('PRAGMA table_info(devin_connections)').all() as { name: string }[]).map((column) => column.name),
+      'paid_quota_since',
+      'TEXT',
+    );
     db.exec(LOGIN_TOKEN_ALIASES_TABLE_SCHEMA_SQL);
 
     db.exec(PROJECTS_TABLE_SCHEMA_SQL);
@@ -735,12 +826,16 @@ export const runMigrations = (db: Database) => {
     migrateLegacySessionNames(db);
     addProviderSessionIdMapping(db);
     addSessionModelColumn(db);
+    migrateLegacyCodexSol56SessionModels(db);
     addSessionEffortColumn(db);
     addSessionTitleSourceColumn(db);
     addSessionGroupColumns(db);
     addSessionAccountAndOriginColumns(db);
+    addSessionAttributionColumns(db);
     addServerScopeColumns(db);
     addSessionFlagColumn(db);
+    addSessionDoneColumn(db);
+    addSessionPromptLaunchedColumn(db);
     addSessionAttributionColumns(db);
     ensureProjectsForSessionPaths(db);
 
@@ -752,8 +847,8 @@ export const runMigrations = (db: Database) => {
     db.exec('CREATE INDEX IF NOT EXISTS idx_projects_is_starred ON projects(isStarred)');
     db.exec('CREATE INDEX IF NOT EXISTS idx_projects_is_archived ON projects(isArchived)');
     db.exec('CREATE INDEX IF NOT EXISTS idx_sessions_server_scope ON sessions(server_scope)');
-    db.exec('CREATE INDEX IF NOT EXISTS idx_sessions_devin_connection ON sessions(devin_connection_id)');
     db.exec('CREATE INDEX IF NOT EXISTS idx_sessions_initiated_by ON sessions(initiated_by_user_id)');
+    db.exec('CREATE INDEX IF NOT EXISTS idx_sessions_devin_connection ON sessions(devin_connection_id)');
 
     db.exec('DROP INDEX IF EXISTS idx_session_names_lookup');
     db.exec('DROP INDEX IF EXISTS idx_sessions_workspace_path');

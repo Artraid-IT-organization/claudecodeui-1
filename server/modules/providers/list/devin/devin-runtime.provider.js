@@ -1,4 +1,7 @@
 import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 
 import {
@@ -7,6 +10,7 @@ import {
 } from '@/shared/image-attachments.js';
 import { notifyRunFailed, notifyRunStopped } from '@/modules/notifications/index.js';
 import {
+  isTrackedLiveRunPid,
   noteSurvivorProviderSession,
   registerProviderRun,
 } from '@/modules/providers/list/claude/survivor-runs.js';
@@ -14,6 +18,7 @@ import {
   connectSupervisedDevin,
   spawnSupervisedDevin,
 } from '@/modules/providers/list/devin/devin-acp-client.js';
+import { wrapInAgentRoom } from '@/shared/agent-rooms.js';
 import { sessionsDb } from '@/modules/database/index.js';
 import {
   devinConnectionsService,
@@ -24,9 +29,14 @@ import {
   buildDevinChildEnv,
   createCompleteMessage,
   createNormalizedMessage,
+  DEVIN_DEFAULT_MODEL,
+  DEVIN_AUTO_CONTINUE_PROMPT,
+  isAllowedDevinModel,
+  isIncompleteDevinResponse,
   resolveDevinCliCommand,
 } from '@/shared/utils.js';
 import { mapPermissionModeToDevinMode } from '@/modules/providers/list/devin/devin-sessions.provider.js';
+import { readDevinTokenUsage } from '@/modules/providers/list/devin/devin-usage.js';
 
 /**
  * Live Devin ACP processes keyed by the app-facing session id.
@@ -53,10 +63,207 @@ const reattachedDevinSurvivors = new Map();
 
 /** How long `abort` lets Devin wind down before SIGKILLing it. */
 const ABORT_GRACE_MS = 3_000;
+/** Devin пишет расход ответа в свою sessions.db — живой счётчик раз в 4 с. */
+const DEVIN_USAGE_POLL_MS = 4_000;
+/**
+ * session_locked с ЖИВЫМ держателем (11.10.26): беседу обрабатывает другой
+ * процесс `devin acp` — это «чат занят», а не ошибка. Ждём конца держателя
+ * (он пишет в ту же sessions.db), потом session/load идёт как обычно.
+ */
+const LOCK_HOLDER_POLL_MS = 2_000;
+const LOCK_HOLDER_WAIT_MS = 30 * 60_000;
+const LOCK_ZOMBIE_RETRIES = 3;
+/**
+ * Пауза после добития сироты-держателя замка перед повтором session/load
+ * (кейс 12.11.26: чат igor — 29 отказов «ещё занят» за 38 минут, держателем
+ * был процесс уже завершённого хода, переживший кадр «stop» супервизора).
+ */
+const LOCK_ORPHAN_POLL_MS = 1_500;
 /** initialize/session/new must answer promptly; a hung handshake = broken CLI. */
 const HANDSHAKE_TIMEOUT_MS = 60_000;
 /** Devin logs progress to stderr (INFO lines) — keep the tail for error text. */
 const STDERR_TAIL_BYTES = 4_000;
+/**
+ * Сколько раз ход продолжается служебным prompt после восстановимого обрыва
+ * (статусный финал, max_tokens). Дальше — видимая ошибка, иначе модель могла
+ * бы уйти в цикл продолжений (предел как у Whale/Kimi: 2).
+ */
+const MAX_AUTO_CONTINUES = 2;
+const ACP_EVENT_QUIET_MS = 75;
+const ACP_EVENT_DRAIN_MAX_MS = 500;
+
+async function waitForAcpEventDrain(run) {
+  const deadline = Date.now() + ACP_EVENT_DRAIN_MAX_MS;
+  while (Date.now() < deadline) {
+    const quietFor = Date.now() - (run.lastAcpUpdateAt || 0);
+    if (quietFor >= ACP_EVENT_QUIET_MS) return;
+    await new Promise((resolve) => setTimeout(resolve, Math.min(ACP_EVENT_QUIET_MS - quietFor, deadline - Date.now())));
+  }
+}
+
+function isDevinPidAlive(pid) {
+  try {
+    process.kill(pid, 0);
+  } catch {
+    return false;
+  }
+  try {
+    const cmdline = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8');
+    return cmdline.includes('devin') && cmdline.includes('acp');
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Номер процесса-держателя замка беседы: структурное поле ответа Devin, а при
+ * его отсутствии — текст «(PID N)» из message (формат обоих встречается).
+ */
+function lockHolderPidOf(error) {
+  const structured = Number(error?.data?.['cognition.ai/lockHolderPid']);
+  if (structured) {
+    return structured;
+  }
+  const match = /\(PID (\d+)\)/.exec(error?.message || '');
+  return match ? Number(match[1]) : null;
+}
+
+/**
+ * Держатель замка-сирота: процесс жив (и это точно `devin acp`), но ни
+ * live-runs, ни активные ходы этого сервера о нём не знают. Живого чужого
+ * хода он быть не может — его ход бы числился в реестре; значит, ждать
+ * бессмысленно: замок снимаем добитием процесса.
+ */
+function isUntrackedLockHolder(pid) {
+  const num = Number(pid);
+  if (!num || !isDevinPidAlive(num)) {
+    return false;
+  }
+  if (isTrackedLiveRunPid(num)) {
+    return false;
+  }
+  for (const active of activeDevinRuns.values()) {
+    if (active?.child?.pid === num || active?.child?.supervisorPid === num) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Сохраняет в ход значения опции `model` из configOptions сессии (ответ
+ * session/new / session/load или событие config_option_update). Это список
+ * реально доступных каналу моделей — честнее каталога CLI. Ключ — канал
+ * (Connection Layer), а не слот: `devin-model-options-<connId>.json`.
+ */
+const channelModelOptions = new Map(); // connId -> Set<string>
+// Путь считается на каждый вызов: тесты подменяют HOME после загрузки модуля.
+const channelModelsFile = (connId) => path.join(os.homedir(), '.cloudcli-shared', `devin-model-options-${connId}.json`);
+
+function rememberChannelModelOptions(connId, options) {
+  if (!(options instanceof Set) || options.size === 0 || connId == null) return;
+  const key = String(connId);
+  channelModelOptions.set(key, options);
+  try {
+    fs.mkdirSync(path.dirname(channelModelsFile(key)), { recursive: true });
+    fs.writeFileSync(channelModelsFile(key), JSON.stringify([...options]));
+  } catch { /* список останется в памяти процесса — некритично */ }
+}
+
+// Используется devin-models.provider.ts: пикер моделей пересекает каталог
+// `devin models list` с реальным списком каналов (union — модель показываем,
+// если её держит хотя бы один канал; точный выбор всё равно клампится ходом).
+export function readChannelModelOptions() {
+  const union = new Set();
+  for (const set of channelModelOptions.values()) for (const v of set) union.add(v);
+  try {
+    const dir = path.join(os.homedir(), '.cloudcli-shared');
+    for (const name of fs.readdirSync(dir)) {
+      const m = /^devin-model-options-(.+)\.json$/.exec(name);
+      if (!m) continue;
+      try {
+        const values = JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8'));
+        if (Array.isArray(values)) for (const v of values) union.add(String(v));
+      } catch { /* битый файл пропускаем */ }
+    }
+  } catch { /* каталога ещё нет */ }
+  return union.size ? union : null;
+}
+
+function noteConfigOptions(run, configOptions) {
+  if (!Array.isArray(configOptions)) return;
+  const model = configOptions.find((o) => o && o.id === 'model');
+  if (!model) return;
+  const values = (model.options || []).map((o) => String(o?.value || '')).filter(Boolean);
+  if (values.length) run.modelOptions = new Set(values);
+  if (typeof model.currentValue === 'string' && model.currentValue) run.modelCurrent = model.currentValue;
+  rememberChannelModelOptions(run.lane?.id, run.modelOptions);
+}
+
+/**
+ * Шлёт вкладке актуальный `token_budget` чата Devin из sessions.db его
+ * канала (заполненность окна по последнему ответу живой цепи). Повтор с тем
+ * же `used` не шлём — счётчик и так стоит. Раньше здесь стояло
+ * `total = used` из prompt.usage, и кнопка показывала «150K/150K».
+ */
+function emitDevinTokenBudget(ws, run, appSessionId, { force = false } = {}) {
+  const devinSessionId = run.devinSessionId;
+  if (!devinSessionId) {
+    return;
+  }
+  let usage = null;
+  try {
+    usage = readDevinTokenUsage(devinSessionId, {
+      modelHint: run.resolvedModel,
+      xdgDataHome: run.lane?.xdg_data_home ?? null,
+    });
+  } catch {
+    return; // база занята/недоступна — следующий тик или конец хода дочитает
+  }
+  if (!usage || (!force && usage.used === run.lastEmittedUsage)) {
+    return;
+  }
+  // Пересборка контекста: Devin сжал беседу — заполненность окна падает
+  // резко вниз при продолжающемся ответе. Считаем для наблюдаемости (аудит
+  // 13.11.26: 130 пересборок в 10 самых длинных чатах проходили незаметно),
+  // человеку — нейтральный статус, НЕ реплика пользователя.
+  if (
+    typeof run.lastContextTokens === 'number' && run.lastContextTokens > 0
+    && typeof usage.contextTokens === 'number'
+    && usage.contextTokens < run.lastContextTokens * 0.5
+    && run.lastContextTokens > (usage.contextWindow || 0) * 0.5
+  ) {
+    run.contextRebuilds = (run.contextRebuilds || 0) + 1;
+    console.warn(`[Devin] метрика: пересборка контекста #${run.contextRebuilds} чата ${appSessionId || devinSessionId} (окно ${run.lastContextTokens}→${usage.contextTokens} токенов)`);
+    sendMessage(ws, createNormalizedMessage({
+      provider: 'devin',
+      sessionId: appSessionId || devinSessionId,
+      kind: 'status',
+      text: 'Беседа длинная — Devin сжал контекст и продолжает. Если ответ потеряет детали, лучше начать новый чат.',
+    }));
+  }
+  if (typeof usage.contextTokens === 'number') {
+    run.lastContextTokens = usage.contextTokens;
+  }
+  run.lastEmittedUsage = usage.used;
+  sendMessage(ws, createNormalizedMessage({
+    provider: 'devin',
+    sessionId: appSessionId || devinSessionId,
+    kind: 'status',
+    text: 'token_budget',
+    tokenBudget: {
+      used: usage.used,
+      total: usage.contextWindow,
+      inputTokens: usage.inputTokens,
+      outputTokens: usage.outputTokens,
+      cacheReadTokens: usage.cacheReadTokens,
+      cacheCreationTokens: usage.cacheCreationTokens,
+      breakdown: usage.breakdown,
+      contextTokens: usage.contextTokens,
+      contextWindow: usage.contextWindow,
+    },
+  }));
+}
 
 function sendMessage(ws, data) {
   if (ws && typeof ws.send === 'function') {
@@ -112,6 +319,8 @@ function createAcpConnection(child, { onNotification, onRequest, onClose }) {
           if (msg.error) {
             const err = new Error(msg.error.message || `JSON-RPC error ${msg.error.code}`);
             err.code = msg.error.code;
+            // structured payload (cognition.ai/* metadata — lock holder pid etc.)
+            err.data = msg.error.data;
             waiter.reject(err);
           } else {
             waiter.resolve(msg.result ?? {});
@@ -368,9 +577,38 @@ function answerPermissionRequest(request, devinMode, ws, sessionId, run, connect
  * поэтому повтор честный (без дублей и потерь).
  */
 const FAILOVER_TAG = '__devinFailover';
+// Модель не приняла запрос (invalid_argument) до живого вывода — тот же ход повторяем на DEVIN_DEFAULT_MODEL
+// той же подпиской, аккаунт не меняем (Егор 13.10.26: на adaptive ошибка, на High заработало).
+const MODEL_FALLBACK_TAG = '__devinModelFallback';
 
 /** Сколько всего попыток у хода: по одной на подписку, с запасом на будущие. */
 const MAX_TURN_ATTEMPTS = 4;
+/**
+ * Бесплатная модель Devin: живая проба сторожа проходит на ней даже в окне
+ * полной платной блокировки (замер 02.12.26 — 16:30 проба ok, в 16:31 чат на
+ * swe-2-1-medium уже падал с weekly quota). Она же — последний рубеж хода:
+ * когда платная квота кончилась на всех подписках, ход дособирается на ней
+ * вместо мёртвой ошибки в ленте.
+ */
+const DEVIN_FREE_FALLBACK_MODEL = 'swe-2-medium';
+
+/**
+ * Итоговый текст хода, когда подписки кончились. Сбой модели — уже готовая
+ * фраза человеку («Модель «X» недоступна…»), оборачивать её в «Devin
+ * недоступен» вводило бы в заблуждение: живой Devin есть, нет модели.
+ */
+function finalTurnFailureText(error) {
+  if (error && classifyDevinFailure(error.message || '') === 'model') {
+    const model = error.requestedModel ? `«${error.requestedModel}» ` : '';
+    return `Модель ${model}сейчас недоступна на подписках Devin. Повторите сообщение позже или выберите другую модель в списке чата.`;
+  }
+  // Квота — на подписку, не на человека: «я сделал один запрос» роли не играет,
+  // неделю жгут все процессы аккаунта суммарно (Денис 02.12.26).
+  if (error && classifyDevinFailure(error.message || '') === 'rate_limit') {
+    return 'Недельная квота подписки Devin исчерпана. Квота общая на всех пользователей и автоматику аккаунта — она не отмеряет лично ваши запросы. Ходы возобновятся при обновлении квоты в начале следующей недели; до тех пор выберите в списке моделей бесплатную swe-2-medium.';
+  }
+  return `Devin недоступен: ${error?.message || 'no usable connection'}`;
+}
 
 /**
  * Runs one Devin turn over ACP — обёртка выбора линии и подписки.
@@ -406,6 +644,7 @@ async function queryDevin(command, options = {}, ws, context) {
   let lane = null;
   const attempted = [];
   let lastError = null;
+  let turnOptions = options;
   for (let attempt = 0; attempt < MAX_TURN_ATTEMPTS; attempt++) {
     let connection;
     let dataHome;
@@ -417,6 +656,21 @@ async function queryDevin(command, options = {}, ws, context) {
         ? devinConnectionsService.pickCredentialForLane(lane, attempted, preferredConnectionId)
         : devinConnectionsService.pickConnection(attempted, preferredConnectionId);
       dataHome = devinConnectionsService.prepareTurnDataHome(lane ?? connection, connection);
+      // Сторож от «острова» (инцидент 18.11.26): отклеенная тень честно
+      // отвечает session_not_found на беседу, живая в линии, и ход молча
+      // заводил фантомную session/new без истории. Прежде чем процесс
+      // увидит пустой стор — проверяем его сами: тень не видит беседу,
+      // а линия видит → пересобираем тень (зеркало сливает острова) и
+      // проверяем снова; не помогло — стоп, фантома не будет.
+      if (providerSessionId && lane != null && dataHome !== lane.xdg_data_home
+          && !devinConnectionsService.sessionExistsInDataHome(dataHome, providerSessionId)
+          && devinConnectionsService.sessionExistsInDataHome(lane.xdg_data_home, providerSessionId)) {
+        console.warn(`[Devin] тень lane-${lane.id}-cred-${connection.id} не видит беседу ${providerSessionId} — пересобираю`);
+        dataHome = devinConnectionsService.prepareTurnDataHome(lane, connection);
+        if (!devinConnectionsService.sessionExistsInDataHome(dataHome, providerSessionId)) {
+          throw new Error(`тень не видит беседу ${providerSessionId} и после пересборки — ход остановлен, фантомная сессия не создаётся`);
+        }
+      }
     } catch (error) {
       // Каналов нет вовсе или все перепробованы — причину показываем, а не
       // молча заканчиваем ход.
@@ -425,7 +679,7 @@ async function queryDevin(command, options = {}, ws, context) {
         provider: 'devin',
         sessionId: sessionId || providerSessionId || null,
         kind: 'error',
-        content: `Devin недоступен: ${failure.message}`,
+        content: finalTurnFailureText(failure),
       }));
       throw failure;
     }
@@ -433,7 +687,7 @@ async function queryDevin(command, options = {}, ws, context) {
 
     try {
       await attemptDevinTurn(
-        command, options, ws, context, { lane: lane ?? connection, credential: connection, dataHome },
+        command, turnOptions, ws, context, { lane: lane ?? connection, credential: connection, dataHome },
         providerSessionId, attempt + 1 < MAX_TURN_ATTEMPTS,
       );
       return;
@@ -441,7 +695,7 @@ async function queryDevin(command, options = {}, ws, context) {
       lastError = error instanceof Error ? error : new Error(String(error));
       devinConnectionsService.recordOutcome(connection.id, 'failed', lastError.message);
       // Сбой после начала живого ответа повтор не лечит — ход заканчивается ошибкой.
-      if (!lastError[FAILOVER_TAG]) {
+      if (!lastError[FAILOVER_TAG] && !lastError[MODEL_FALLBACK_TAG]) {
         throw lastError;
       }
       // Новый чат успел получить сессию на этой линии — повтор продолжает её же,
@@ -450,11 +704,27 @@ async function queryDevin(command, options = {}, ws, context) {
         providerSessionId = lastError.devinSessionId;
         lane = lane ?? connection;
       }
+      if (lastError[MODEL_FALLBACK_TAG]) {
+        // Та же подписка, другая модель: подписка здорова, не считаем её «испробованной».
+        attempted.pop();
+        turnOptions = { ...turnOptions, forceModel: DEVIN_DEFAULT_MODEL };
+        console.log(`[Devin] ход чата ${sessionId || '-'}: модель ${lastError.requestedModel || '?'} не приняла запрос — повтор на ${DEVIN_DEFAULT_MODEL}`);
+        sendMessage(ws, createNormalizedMessage({
+          provider: 'devin',
+          sessionId: sessionId || null,
+          kind: 'status',
+          text: `Модель ${lastError.requestedModel || ''} не приняла запрос — повторяю на ${DEVIN_DEFAULT_MODEL}. Чтобы не терять время, выберите SWE-2 High в списке моделей.`,
+        }));
+        continue;
+      }
       // Без имени подписки: строку видит и гость, а реестр подписок — только владелец.
-      const reason = classifyDevinFailure(lastError.message) === 'rate_limit'
+      const failureCls = classifyDevinFailure(lastError.message);
+      const reason = failureCls === 'rate_limit'
         ? 'У текущей подписки Devin исчерпан лимит'
-        : 'Текущая подписка Devin не отвечает';
-      console.log(`[Devin] ход чата ${sessionId || '-'}: подписка #${connection.id} (${connection.name}) — ${reason}, переход на другую`);
+        : failureCls === 'model'
+          ? `На этой подписке нет модели «${lastError.requestedModel || '?'}»`
+          : 'Текущая подписка Devin не отвечает';
+      console.log(`[Devin] ход чата ${sessionId || '-'}: подписка #${connection.id} (${connection.name}) — ${reason}, переход на другую (попытка заняла ${lastError.attemptMs ?? '?'}мс)`);
       sendMessage(ws, createNormalizedMessage({
         provider: 'devin',
         sessionId: sessionId || null,
@@ -463,11 +733,39 @@ async function queryDevin(command, options = {}, ws, context) {
       }));
     }
   }
+  // Последний рубеж: недельная квота кончилась на всех подписках — ход
+  // дособирается на бесплатной модели вместо мёртвой ошибки. Уже на ней —
+  // повторять нечего, отдаём исходную ошибку.
+  const finalClass = classifyDevinFailure(lastError?.message || '');
+  const activeModel = turnOptions.forceModel || options.model || null;
+  if (finalClass === 'rate_limit' && activeModel !== DEVIN_FREE_FALLBACK_MODEL) {
+    try {
+      sendMessage(ws, createNormalizedMessage({
+        provider: 'devin',
+        sessionId: sessionId || providerSessionId || null,
+        kind: 'status',
+        text: 'Недельная квота платных моделей на подписках Devin исчерпана — продолжаю на бесплатной swe-2-medium. Она слабее платных: для сложной работы дождитесь обновления квоты.',
+      }));
+      const rescueConnection = lane != null
+        ? devinConnectionsService.pickCredentialForLane(lane, [], preferredConnectionId)
+        : devinConnectionsService.pickConnection([], preferredConnectionId);
+      const rescueDataHome = devinConnectionsService.prepareTurnDataHome(lane ?? rescueConnection, rescueConnection);
+      console.log(`[Devin] ход чата ${sessionId || '-'}: квота исчерпана на всех подписках — спасательный заход на ${DEVIN_FREE_FALLBACK_MODEL}`);
+      await attemptDevinTurn(
+        command, { ...turnOptions, forceModel: DEVIN_FREE_FALLBACK_MODEL }, ws, context,
+        { lane: lane ?? rescueConnection, credential: rescueConnection, dataHome: rescueDataHome },
+        providerSessionId, false,
+      );
+      return;
+    } catch (rescueError) {
+      console.warn(`[Devin] ход чата ${sessionId || '-'}: спасательный заход на ${DEVIN_FREE_FALLBACK_MODEL} тоже не прошёл:`, rescueError instanceof Error ? rescueError.message : rescueError);
+    }
+  }
   sendMessage(ws, createNormalizedMessage({
     provider: 'devin',
     sessionId: sessionId || providerSessionId || null,
     kind: 'error',
-    content: `Devin недоступен: ${lastError?.message || 'no usable connection'}`,
+    content: finalTurnFailureText(lastError),
   }));
   throw lastError ?? new Error('Devin run failed: no usable connection');
 }
@@ -515,9 +813,20 @@ async function attemptDevinTurn(command, options = {}, ws, context, route, provi
     sessionCreatedSent: Boolean(providerSessionId),
     terminalFailure: null,
     startedAt: Date.now(),
+    // Замеры фаз запуска: spawn/init/session/firstOutput — в журнал на finish.
+    timing: {},
     unregisterSurvivor: null,
     finishRun: null,
     failoverRequested: false,
+    // Линия чата (Connection Layer): счётчик токенов читает sessions.db из её
+    // каталога, не из машинного дефолта.
+    lane,
+    // Значения опции 'model' из configOptions сессии (Set<string>) и её
+    // текущее значение — нужны, чтобы не отправлять set_config_option на
+    // модель, которой у канала нет.
+    modelOptions: null,
+    modelCurrent: null,
+    modelSetFailed: new Set(),
     // Первый живой вывод хода (дельта, мысль, запрос разрешения) ушёл в UI.
     liveOutputSent: false,
   };
@@ -526,13 +835,44 @@ async function attemptDevinTurn(command, options = {}, ws, context, route, provi
   // вывода. Сессия при этом уже может существовать — она в линии, и
   // следующая попытка её загрузит.
   const canFailoverNow = () => allowFailover && !run.aborted && !run.liveOutputSent && !run.failoverRequested;
+  // Фаза запуска отмечается один раз — первый вызов побеждает.
+  const markPhase = (name) => { if (run.timing[name] === undefined) run.timing[name] = Date.now(); };
+  const noteLiveOutput = () => { if (!run.liveOutputSent) { run.liveOutputSent = true; markPhase('firstOutput'); } };
   const sessionKey = sessionId || providerSessionId;
   run.sessionKey = sessionKey;
   if (sessionKey) {
     activeDevinRuns.set(sessionKey, run);
   }
 
-  const resolvedModel = await context.resolveResumeModel(sessionId, model);
+  // Каталог разрешён почти весь (Егор 13.10.26), отклоняются только fusion-*/MODEL_* —
+  // старый чат или ручной запрос с такой моделью идёт на модели по умолчанию.
+  const requestedModel = options.forceModel || await context.resolveResumeModel(sessionId, model);
+  // Пустая модель тоже заменяется: иначе Devin взял бы модель из своего конфига, а защита держалась бы на внешнем файле.
+  const resolvedModel = !requestedModel || !isAllowedDevinModel(requestedModel) ? DEVIN_DEFAULT_MODEL : requestedModel;
+  run.resolvedModel = resolvedModel;
+  if (resolvedModel !== requestedModel) {
+    console.warn(`[Devin] model "${requestedModel}" is not in the allowed catalog — running ${DEVIN_DEFAULT_MODEL}`);
+  }
+  // Команды Devin, меняющие модель изнутри чата ("/model opus", "/fusion", "/adaptive"), обошли бы
+  // выбор модели из пикера — до запуска агента такой ход отклоняем.
+  if (/^\s*\/(model|fusion|adaptive)\b/i.test(String(command ?? ''))) {
+    if (sessionKey) {
+      activeDevinRuns.delete(sessionKey);
+    }
+    sendMessage(ws, createNormalizedMessage({
+      provider: 'devin',
+      sessionId: sessionId || null,
+      kind: 'error',
+      content: 'Смена модели Devin командой запрещена — выберите модель в списке моделей чата.',
+    }));
+    sendMessage(ws, createCompleteMessage({
+      provider: 'devin',
+      sessionId: sessionId || null,
+      exitCode: 1,
+      aborted: false,
+    }));
+    return;
+  }
   const workingDirectory = cwd || projectPath || process.cwd();
   const devinMode = mapPermissionModeToDevinMode(permissionMode);
 
@@ -565,16 +905,20 @@ async function attemptDevinTurn(command, options = {}, ws, context, route, provi
       args,
       cwd: workingDirectory,
       env: childEnv,
+      appSessionId: sessionKey || null,
     });
   } catch (supervisorError) {
     console.warn('[Devin] supervisor unavailable, direct spawn:', supervisorError?.message || supervisorError);
-    child = spawn(devinCommand, args, {
+    // Запасной прямой запуск — тоже в своей комнате, иначе агент сидит в группе сайта.
+    const room = wrapInAgentRoom(devinCommand, args, childEnv, sessionKey);
+    child = spawn(room.command, room.args, {
       cwd: workingDirectory,
-      env: childEnv,
+      env: room.env,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
   }
   run.child = child;
+  markPhase('spawn');
 
   // Without an 'error' listener a spawn ENOENT (no devin CLI on PATH) is an
   // uncaughtException — it previously took the whole server down per send.
@@ -611,6 +955,10 @@ async function attemptDevinTurn(command, options = {}, ws, context, route, provi
       return; // exactly one `complete` per turn
     }
     run.finishRun = true;
+    // Хронометраж запуска одной строкой: видно, где тонет «Запускаю чат» —
+    // поднятие процесса, рукопожатие, загрузка беседы или ожидание первого вывода.
+    const rel = (name) => (run.timing[name] != null ? `${run.timing[name] - run.startedAt}мс` : '-');
+    console.log(`[Devin] timing чат ${sessionId || '-'}: spawn=${rel('spawn')} init=${rel('init')} session=${rel('session')} first=${rel('firstOutput')} total=${Date.now() - run.startedAt}мс exit=${exitCode}`);
     if (!aborted) {
       devinConnectionsService.recordOutcome(
         devinConn.id,
@@ -628,6 +976,11 @@ async function attemptDevinTurn(command, options = {}, ws, context, route, provi
       run.unregisterSurvivor = null;
     }
 
+    if (run.usageTimer) {
+      clearInterval(run.usageTimer);
+      run.usageTimer = null;
+    }
+
     if (sessionKey) {
       activeDevinRuns.delete(sessionKey);
     }
@@ -641,6 +994,34 @@ async function attemptDevinTurn(command, options = {}, ws, context, route, provi
     } catch {
       // Already gone.
     }
+
+    // Процесс пережил и «остановить»: канал к супервизору был мёртв, и агент
+    // работает дальше сам по себе (ход реестр счёл завершённым, а его ещё
+    // идёт). Запись live-runs заново — она описывает именно такого сироту:
+    // следующий сервер его усыновит (adoptSurvivors → reattachSurvivor), а
+    // пока он держит замок беседы — новые ходы на неё ждут (см. session/load).
+    const orphanCheck = setTimeout(() => {
+      if (!child?.pid || !isDevinPidAlive(child.pid)) {
+        return;
+      }
+      try {
+        registerProviderRun(child, {
+          provider: 'devin',
+          appSessionId: sessionKey || null,
+          providerSessionId: run.devinSessionId || providerSessionId || null,
+          extra: {
+            socketPath: child.socketPath || null,
+            runId: child.runId || null,
+            supervisorPid: child.supervisorPid || null,
+            devinDataHome: lane.xdg_data_home || null,
+          },
+        });
+        console.warn(`[Devin] процесс ${child.pid} пережил конец хода — оставил живую запись для усыновления (чат ${sessionKey || '?'})`);
+      } catch (error) {
+        console.warn('[Devin] не удалось вернуть запись о сироте:', error?.message || error);
+      }
+    }, ABORT_GRACE_MS + LOCK_HOLDER_POLL_MS);
+    orphanCheck.unref?.();
 
     sendMessage(ws, createCompleteMessage({
       provider: 'devin',
@@ -669,14 +1050,17 @@ async function attemptDevinTurn(command, options = {}, ws, context, route, provi
   };
 
   return await new Promise((resolve, reject) => {
-    const requestFailover = (message) => {
+    const requestFailover = (message, tag = FAILOVER_TAG) => {
       run.failoverRequested = true;
       // Поздний onClose убитого процесса обязан молчать: complete хода теперь
       // принадлежит следующей попытке на другом канале.
       run.finishRun = true;
       silentCleanup();
       const error = new Error(message);
-      error[FAILOVER_TAG] = true;
+      error[tag] = true;
+      error.requestedModel = resolvedModel;
+      // Сколько заняла неудачная попытка — в журнале видно цену перебора подписок.
+      error.attemptMs = Date.now() - run.startedAt;
       // Сессия, которую Devin успел выделить на линии: повтор её загрузит.
       error.devinSessionId = run.devinSessionId || null;
       reject(error);
@@ -701,19 +1085,40 @@ async function attemptDevinTurn(command, options = {}, ws, context, route, provi
           return; // _cognition.ai/* and other control traffic: ignore
         }
         const params = msg.params || {};
+        const update = params.update || {};
+        run.lastAcpUpdateAt = Date.now();
+        // Список доступных каналу моделей приходит и событием (после
+        // session/set_config_option) — держим его свежим.
+        if (update.sessionUpdate === 'config_option_update') {
+          noteConfigOptions(run, update.configOptions);
+        }
         if (run.muted) {
-          return; // session/load replays history — never leak it as live deltas
+          return; // session/load replays history — never leak it into this turn
+        }
+        // Накапливаем текст текущего ответа для защиты от тихого обрывания
+        // после статусных блоков (см. isIncompleteDevinResponse).
+        if (update.sessionUpdate === 'agent_message_chunk') {
+          const chunkBlock = update.content;
+          const text = chunkBlock && typeof chunkBlock.text === 'string' ? chunkBlock.text : '';
+          if (text) {
+            run.turnAssistantText = (run.turnAssistantText || '') + text;
+            run.turnTextAfterLastTool = (run.turnTextAfterLastTool || '') + text;
+          }
+        }
+        if (update.sessionUpdate === 'tool_call') {
+          run.turnHasToolCalls = true;
+          run.turnTextAfterLastTool = '';
         }
         const normalized = context.normalizeMessage(params.update ?? params, sessionId || run.devinSessionId || null);
         for (const message of normalized) {
-          run.liveOutputSent = true;
+          noteLiveOutput();
           sendMessage(ws, message);
         }
       },
 
       onRequest: (msg) => {
         if (msg.method === 'session/request_permission') {
-          run.liveOutputSent = true;
+          noteLiveOutput();
           const result = answerPermissionRequest(msg, devinMode, ws, sessionId || run.devinSessionId, run, connection);
           if (result) {
             connection.respond(msg.id, result);
@@ -726,7 +1131,7 @@ async function attemptDevinTurn(command, options = {}, ws, context, route, provi
       },
 
       onClose: () => {
-        if (run.finishRun) {
+        if (run.finishRun || run.promptResponseReceived) {
           return;
         }
         const tail = connection.getStderrTail();
@@ -763,32 +1168,106 @@ async function attemptDevinTurn(command, options = {}, ws, context, route, provi
         clientCapabilities: {},
         clientInfo: { name: 'cc2-claude-ui', version: '1.0.0' },
       }, HANDSHAKE_TIMEOUT_MS);
+      markPhase('init');
 
       if (spawnError.error) {
         throw spawnError.error;
       }
 
+      let loaded = false;
       if (providerSessionId) {
         run.muted = true;
         try {
-          await connection.call('session/load', {
-            sessionId: providerSessionId,
-            cwd: workingDirectory,
-            mcpServers: [],
-          }, HANDSHAKE_TIMEOUT_MS);
+          // session_locked (10.10.26 зомби, 11.10.26 живой держатель):
+          // - замок мёртвого процесса — пауза и повтор, как раньше;
+          // - замок ЖИВОГО `devin acp` — не ошибка, а «чат занят»: реестр
+          //   потерял чужой ход (канал к его супервизору оборвался), и красная
+          //   ошибка + потеря сообщения сыпались на каждую отправку. Ждём
+          //   конца держателя (он пишет в ту же sessions.db) и грузим сессию —
+          //   для человека это обычная очередь «ответ → следующее сообщение».
+          let lockWaitNotified = false;
+          let zombieRetries = 0;
+          const lockWaitDeadline = Date.now() + LOCK_HOLDER_WAIT_MS;
+          for (;;) {
+            try {
+              const loadResult = await connection.call('session/load', {
+                sessionId: providerSessionId,
+                cwd: workingDirectory,
+                mcpServers: [],
+              }, HANDSHAKE_TIMEOUT_MS);
+              noteConfigOptions(run, loadResult?.configOptions);
+              break;
+            } catch (loadError) {
+              // session_locked (10.10.26 зомби, 11.10.26 живой держатель,
+              // 13.11.26 сирота после abort): замок бывает трёх видов —
+              // процесс-держатель мёртв (зомби), жив и числится в реестре
+              // (чужой живой ход — ждём конца), или жив и НЕ числится
+              // (сирота: ход завершён, канал к супервизору мёртв — убиваем
+              // и грузим сразу, иначе каждая отправка вязнет в красной
+              // ошибке, кейс igor 12.11: 38 минут «чат ещё занят»).
+              const isSessionLocked = loadError?.data?.['cognition.ai/errorKind'] === 'session_locked';
+              if (!isSessionLocked) {
+                throw loadError;
+              }
+              const holderPid = lockHolderPidOf(loadError);
+              if (!run.aborted && holderPid && isUntrackedLockHolder(holderPid)) {
+                console.warn(`[Devin] беседу ${providerSessionId} держит сирота ${holderPid} — снимаю замок и повторяю session/load`);
+                try {
+                  process.kill(holderPid, 'SIGKILL');
+                } catch {
+                  // уже умер между проверкой и сигналом
+                }
+                await new Promise((r) => setTimeout(r, LOCK_ORPHAN_POLL_MS));
+                continue;
+              }
+              if (!run.aborted && holderPid && isDevinPidAlive(holderPid) && Date.now() < lockWaitDeadline) {
+                if (!lockWaitNotified) {
+                  lockWaitNotified = true;
+                  console.warn(`[Devin] беседу ${providerSessionId} держит живой процесс ${holderPid} — жду конца его хода`);
+                  sendMessage(ws, createNormalizedMessage({
+                    provider: 'devin',
+                    sessionId: sessionId || run.devinSessionId || null,
+                    kind: 'status',
+                    text: 'Прошлый ответ в этом чате ещё дописывается — сообщение отправлю, как только он завершится.',
+                  }));
+                }
+                await new Promise((r) => setTimeout(r, LOCK_HOLDER_POLL_MS));
+                continue;
+              }
+              if (run.aborted || Date.now() > lockWaitDeadline || zombieRetries >= LOCK_ZOMBIE_RETRIES) {
+                throw loadError;
+              }
+              zombieRetries += 1;
+              console.warn(`[Devin] беседа ${providerSessionId} под замком — повтор session/load через 3 с`);
+              await new Promise((r) => setTimeout(r, 3000));
+            }
+          }
           // Наследие без привязки (чаты до Connection Layer) прибивается к
           // линии, из чьей sessions.db оно реально поднялось.
           if (sessionId && sessionsDb.getSessionById(sessionId)?.devin_connection_id == null) {
             sessionsDb.setSessionDevinConnection(sessionId, lane.id);
           }
+          loaded = true;
+        } catch (error) {
+          // Беседы с таким номером у Devin нет — продолжать нечего, истории
+          // тоже. Начинаем новую вместо ошибки (04.10.26: чат с ложным номером
+          // отвечал «Session not found» на каждое сообщение и был мёртв).
+          if (error?.data?.['cognition.ai/errorKind'] !== 'session_not_found') {
+            throw error;
+          }
+          console.warn(`[Devin] беседы ${providerSessionId} нет у Devin — начинаю новую`);
+          run.devinSessionId = null;
+          run.sessionCreatedSent = false;
         } finally {
           run.muted = false;
         }
-      } else {
+      }
+      if (!loaded) {
         const created = await connection.call('session/new', {
           cwd: workingDirectory,
           mcpServers: [],
         }, HANDSHAKE_TIMEOUT_MS);
+        noteConfigOptions(run, created?.configOptions);
 
         const newId = created?.sessionId;
         if (newId) {
@@ -815,6 +1294,7 @@ async function attemptDevinTurn(command, options = {}, ws, context, route, provi
         }
       }
 
+      markPhase('session');
       if (devinMode) {
         try {
           await connection.call('session/set_mode', {
@@ -829,34 +1309,160 @@ async function attemptDevinTurn(command, options = {}, ws, context, route, provi
       if (resolvedModel) {
         // `--model` only covers fresh sessions; a loaded session keeps its
         // stored model unless we set the config option explicitly.
-        try {
-          await connection.call('session/set_config_option', {
-            sessionId: run.devinSessionId,
-            configId: 'model',
-            value: resolvedModel,
-          }, HANDSHAKE_TIMEOUT_MS);
-        } catch (error) {
-          console.warn('[Devin] session/set_config_option model failed:', error.message);
+        // The option list is the channel's truth: a model the picker offered
+        // but the channel doesn't have would fail with Invalid params on
+        // every turn and silently run the old model.
+        //
+        // 20.11.26 (инцидент: SWE-2 High пропала из списка ACP у Devin на
+        // утро): модель, которую канал не может выполнить, НЕ подменяем
+        // текущей моделью сессии — молчаливый ход на Flash это скрытый
+        // даунгрейд платной подписки. Честный отказ: ход повторяется на
+        // другой подписке (у неё свой каталог моделей), а если модель не
+        // приняла ни одна — человеку ошибка, а не тихий Flash.
+        const knownUnavailable = run.modelOptions instanceof Set && !run.modelOptions.has(resolvedModel);
+        const refuseUnavailable = (why) => {
+          const detail = `Модель «${resolvedModel}» недоступна на активном канале Devin` +
+            (run.modelCurrent && run.modelCurrent !== resolvedModel ? ` — в сессии сейчас ${run.modelCurrent}` : '') +
+            `. ${why}`;
+          if (canFailoverNow()) {
+            console.warn(`[Devin] ${detail} — пробую другую подписку`);
+            requestFailover(detail);
+            return;
+          }
+          hardFail(`${detail} Повторите позже или выберите другую модель в списке чата.`);
+        };
+        if (knownUnavailable || run.modelSetFailed.has(resolvedModel)) {
+          refuseUnavailable(knownUnavailable ? 'Её нет в списке моделей канала.' : 'Канал отказал в переключении на неё.');
+          return;
+        }
+        if (run.modelCurrent !== resolvedModel) {
+          try {
+            await connection.call('session/set_config_option', {
+              sessionId: run.devinSessionId,
+              configId: 'model',
+              value: resolvedModel,
+            }, HANDSHAKE_TIMEOUT_MS);
+          } catch (error) {
+            // «Слепой» путь (configOptions не пришли): отказ — та же тихая
+            // подмена; говорим честно один раз.
+            run.modelSetFailed.add(resolvedModel);
+            console.warn('[Devin] session/set_config_option model failed:', error.message);
+            refuseUnavailable('Канал отказал в переключении на неё.');
+            return;
+          }
         }
       }
 
       // Attachments ride along as path references (the same <images_input> /
       // <files_input> contract Cursor and OpenCode use): the Devin agent reads
       // them with its own filesystem tools.
-      const promptText = appendFilesInputTag(appendImagesInputTag(command, images), files);
+      let promptText = appendFilesInputTag(appendImagesInputTag(command, images), files);
 
-      const result = await connection.call('session/prompt', {
-        sessionId: run.devinSessionId,
-        prompt: [{ type: 'text', text: promptText }],
-      });
+      // Пока ход идёт, счётчик читается из sessions.db — Devin пишет туда
+      // metrics каждого ответа по ходу работы (см. devin-usage.ts).
+      run.usageTimer = setInterval(() => emitDevinTokenBudget(ws, run, sessionId), DEVIN_USAGE_POLL_MS);
+      run.usageTimer.unref?.();
 
-      if (run.aborted) {
-        finish(0, true);
-        resolve();
-        return;
+      // Запрос у модели — подпись плашки меняется с «Запускаю чат» на
+      // «Думает» сразу, а не когда придёт первый токен (у Claude провайдера
+      // тот же кадр 'requesting' шлётся при отправке).
+      sendMessage(ws, createNormalizedMessage({
+        provider: 'devin',
+        sessionId: sessionId || run.devinSessionId || null,
+        kind: 'run_phase',
+        text: 'thinking',
+      }));
+
+      // Ход может понадобиться продолжить: ACP v1 умеет это только новым
+      // session/prompt, и протокол записывает его репликой пользователя.
+      // Чтобы она не выглядела сообщением человека, текст начинается с метки
+      // DEVIN_AUTO_CONTINUE_TAG — её отфильтровывают все места, где история
+      // Devin превращается в нашу ленту (см. utils.ts). Человек видит лишь
+      // короткий статус «продолжаю автоматически».
+      let result = null;
+      let stopReason = null;
+      for (let attempt = 0; ; attempt += 1) {
+        const isContinuation = attempt > 0;
+        run.promptResponseReceived = false;
+        const promptResult = connection.call('session/prompt', {
+          sessionId: run.devinSessionId,
+          prompt: [{ type: 'text', text: isContinuation ? DEVIN_AUTO_CONTINUE_PROMPT : promptText }],
+        });
+        // Кадр prompt уже записан в сокет супервизора: с этого момента ход
+        // переживает перезапуск сайта (promptInFlight не даёт супервизору
+        // убрать агента, новый сервер переподключится и дочитает ответ).
+        if (!isContinuation) {
+          options.onPromptAnchored?.();
+        }
+        result = await promptResult;
+        run.promptResponseReceived = true;
+        await waitForAcpEventDrain(run);
+
+        if (run.aborted) {
+          if (run.usageTimer) {
+            clearInterval(run.usageTimer);
+            run.usageTimer = null;
+          }
+          finish(0, true);
+          resolve();
+          return;
+        }
+
+        stopReason = result?.stopReason;
+        const incomplete = stopReason === 'end_turn' && isIncompleteDevinResponse(
+          run.turnAssistantText,
+          run.turnHasToolCalls,
+          run.turnTextAfterLastTool,
+        );
+        // Модель повторила тот же вопрос человеку после автопродолжения — это её
+        // осознанный ответ, а не обрыв: завершаем штатно, без второго пинка и без
+        // ошибки. Повторное обещание работы (без «?») — не осознанный ответ:
+        // продолжает крутиться до лимита и видимо фейлится, как раньше.
+        const incompleteTail = incomplete
+          ? String(run.turnTextAfterLastTool || run.turnAssistantText || '').trim().slice(-200)
+          : '';
+        if (incomplete && incompleteTail && incompleteTail === run.lastIncompleteTail && /\?\s*$/.test(incompleteTail)) {
+          break;
+        }
+        run.lastIncompleteTail = incompleteTail;
+        // Восстановимые обрывы: статусный финал и усечение по лимиту. Отказ,
+        // отмену и неизвестные причины продолжать нельзя — сразу видимый сбой.
+        const recoverable = incomplete || stopReason === 'max_tokens';
+        if (!recoverable || attempt >= MAX_AUTO_CONTINUES) {
+          if (incomplete) {
+            hardFail('Devin завершил ход без итогового ответа. Запрос сохранён, но этот ход отмечен ошибкой — система не считает промежуточный текст результатом.');
+            return;
+          }
+          if (stopReason === 'max_tokens') {
+            hardFail('Devin достиг лимита ответа до подтверждённого завершения задачи. Частичный текст сохранён, ход отмечен ошибкой.');
+            return;
+          }
+          if (stopReason !== 'end_turn') {
+            hardFail(`Devin остановил ход без подтверждённого результата (причина: ${stopReason || 'не указана'}). Запрос и частичный текст сохранены.`);
+            return;
+          }
+          break;
+        }
+
+        sendMessage(ws, createNormalizedMessage({
+          provider: 'devin',
+          sessionId: sessionId || run.devinSessionId || null,
+          kind: 'status',
+          text: 'Ответ оборвался на промежуточном шаге — продолжаю автоматически.',
+        }));
+        // Следующую попытку судим по её собственному тексту.
+        run.turnAssistantText = '';
+        run.turnTextAfterLastTool = '';
+        run.turnHasToolCalls = false;
       }
 
-      const stopReason = result?.stopReason;
+      if (run.usageTimer) {
+        clearInterval(run.usageTimer);
+        run.usageTimer = null;
+      }
+
+      // Финальный замер — последний ответ мог дописаться в базу только что.
+      emitDevinTokenBudget(ws, run, sessionId, { force: true });
       const usage = result?.usage;
       if (usage) {
         sendMessage(ws, createNormalizedMessage({
@@ -883,7 +1489,7 @@ async function attemptDevinTurn(command, options = {}, ws, context, route, provi
         kind: 'stream_end',
       }));
 
-      if (stopReason === 'end_turn' || stopReason === 'max_tokens') {
+      if (stopReason === 'end_turn') {
         notifyRunStopped({
           userId: ws?.userId || null,
           provider: 'devin',
@@ -893,7 +1499,7 @@ async function attemptDevinTurn(command, options = {}, ws, context, route, provi
         });
       }
 
-      finish(stopReason === 'end_turn' || stopReason === 'max_tokens' ? 0 : 1, stopReason === 'cancelled');
+      finish(stopReason === 'end_turn' ? 0 : 1, stopReason === 'cancelled');
       resolve();
     })().catch((error) => {
       const message = error instanceof Error ? error.message : String(error);
@@ -913,6 +1519,10 @@ async function attemptDevinTurn(command, options = {}, ws, context, route, provi
         ? `${message} — ${tail.trim().split('\n').pop()}`
         : message;
       const failureClass = classifyDevinFailure(detail);
+      if (failureClass === 'model' && !run.failoverRequested && canFailoverNow() && resolvedModel !== DEVIN_DEFAULT_MODEL) {
+        requestFailover(detail, MODEL_FALLBACK_TAG);
+        return;
+      }
       if (!run.failoverRequested && canFailoverNow() && isFailoverableFailure(failureClass)) {
         requestFailover(detail);
         return;
@@ -941,7 +1551,8 @@ async function attemptDevinTurn(command, options = {}, ws, context, route, provi
         error: detail,
         sessionName: sessionSummary,
       });
-      hardFail(`Devin run failed: ${detail}`);
+      const brief = detail.replace(/\s+/g, ' ').split(/(?<=\.)\s/)[0].slice(0, 160);
+      hardFail(`Devin run failed: ${brief}`);
     });
   });
 }
@@ -975,6 +1586,17 @@ export const devinRuntime = {
           child.kill('SIGKILL');
         } catch {
           // Already gone.
+        }
+        // Страховка: `kill` у виртуального ребёнка — это кадр «stop»
+        // супервизору по сокету; если канал мёртв, кадр уходит в никуда, а
+        // агент живёт дальше и держит замок беседы (сирота). Добиваем по pid
+        // напрямую — если супервизор справился, процесс уже труп.
+        if (child.pid && isDevinPidAlive(child.pid)) {
+          try {
+            process.kill(child.pid, 'SIGKILL');
+          } catch {
+            // уже умер
+          }
         }
       }, ABORT_GRACE_MS);
       timer.unref?.();

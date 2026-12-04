@@ -2,7 +2,7 @@ import { Check, ChevronsUpDown, Users } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 
-import { selectChatProvider, useCodexAccount, useSelectedChatProvider } from '../../../../hooks/useCodexAccount';
+import { switchChatProvider, useCodexAccount, useSelectedChatProvider } from '../../../../hooks/useCodexAccount';
 import {
   selectDevinConnection,
   useDevinConnections,
@@ -10,15 +10,18 @@ import {
   type DevinConnectionOption,
 } from '../../../../hooks/useDevinConnectionPicker';
 import { useOwnerAccountSettings } from '../../../settings/hooks/useOwnerAccountSettings';
+import { scrollMovesAnchor } from '../../../../shared/scrollMovesAnchor';
+import { reportProviderProbe } from '../../../../hooks/providerProbe';
 
 /** Короткая отметка канала Devin в меню: норма — «Devin», иначе — что мешает ходу. */
 function devinConnectionStatus(connection: DevinConnectionOption): string {
-  if (connection.health === 'auth_failed') return 'нужна креда';
+  if (connection.health === 'auth_failed') return 'нужна авторизация';
   const cooldownEnd = connection.cooldownUntil ? Date.parse(`${connection.cooldownUntil.replace(' ', 'T')}Z`) : NaN;
   if (cooldownEnd > Date.now()) {
     const time = new Date(cooldownEnd).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
     return `лимит до ${time}`;
   }
+  if (connection.paidQuotaExhausted) return 'платная квота исчерпана';
   return 'Devin';
 }
 
@@ -59,7 +62,7 @@ export default function SidebarAccountSwitcher({
 
   const available = accounts.filter((account) => account.available);
   // Подписка Codex — третий аккаунт хозяина. Выбор её не переключает слот
-  // Claude, а направляет новые чаты к Codex (см. selectChatProvider).
+  // Claude, а направляет новые чаты к Codex (см. switchChatProvider).
   const codex = useCodexAccount();
   const codexReady = Boolean(codex?.available);
   const selectedProvider = useSelectedChatProvider();
@@ -67,9 +70,26 @@ export default function SidebarAccountSwitcher({
   // Каналы Devin — все подключённые аккаунты (владелец); новый появился в реестре — появился и тут.
   const { connections: devinConnections, reload: reloadDevinConnections } = useDevinConnections();
   const selectedDevinId = useSelectedDevinConnectionId();
-  const devinSelected = selectedProvider === 'devin' && devinConnections.length > 0;
+  const devinSelected = selectedProvider === 'devin';
   const selectedDevin = devinConnections.find((connection) => connection.id === selectedDevinId) ?? null;
-  const canSwitch = available.length + (codexReady ? 1 : 0) + devinConnections.length > 1;
+  // У не-владельца реестр каналов пуст (endpoint админки отдаёт 403), но
+  // корпоративный Devin работает и для него — считаем его обобщённым пунктом,
+  // иначе меню сворачивалось в немой бейдж и до Codex было не добраться.
+  const devinEntryCount = Math.max(devinConnections.length, 1);
+  const canSwitch = available.length + (codexReady ? 1 : 0) + devinEntryCount > 1;
+  // Один и тот же ящик бывает у двух каналов (личный и серверный путь к одной
+  // подписке). Без пометки имени канала два одинаковых email выглядят дублем.
+  const duplicatedDevinEmails = new Set(
+    devinConnections
+      .map((connection) => connection.accountEmail)
+      .filter((email, index, all): email is string => Boolean(email) && all.indexOf(email) !== index),
+  );
+  const devinDisplayName = (connection: DevinConnectionOption): string => {
+    if (connection.accountEmail && duplicatedDevinEmails.has(connection.accountEmail)) {
+      return `${connection.accountEmail} · ${connection.name}`;
+    }
+    return connection.accountEmail ?? connection.name;
+  };
 
   useEffect(() => {
     if (!isOpen) return;
@@ -86,28 +106,39 @@ export default function SidebarAccountSwitcher({
       if (triggerRef.current?.contains(target ?? null)) return;
       setIsOpen(false);
     };
+    // Закрываться только от прокрутки, которая двигает саму кнопку (страница,
+    // панель). Прокрутка ленты чата рядом кнопку не сдвигает, а закрывала меню
+    // за миг до щелчка — щелчок падал в папку под меню и открывал там «Новый
+    // сеанс» (Егор 14.10.26, Mac: «нажимаю аккаунт — перебрасывает в другой чат»).
+    const onScroll = (event: Event) => {
+      if (scrollMovesAnchor(event, triggerRef.current)) setIsOpen(false);
+    };
     document.addEventListener('pointerdown', onPointerDown);
     window.addEventListener('resize', close);
-    window.addEventListener('scroll', close, true);
+    window.addEventListener('scroll', onScroll, true);
     return () => {
       document.removeEventListener('pointerdown', onPointerDown);
       window.removeEventListener('resize', close);
-      window.removeEventListener('scroll', close, true);
+      window.removeEventListener('scroll', onScroll, true);
     };
   }, [isOpen]);
 
-  const activeEmail = devinSelected
-    ? (selectedDevin?.accountEmail ?? selectedDevin?.name ?? 'Devin')
+  // Вторая строка — уточнение первой, а не её повтор: у канала без почты
+  // раньше выходило «Devin / Devin» двумя строками (владелец 30.11.26).
+  const rawActiveEmail = devinSelected
+    ? (selectedDevin?.accountEmail ?? selectedDevin?.name ?? '')
     : codexSelected
       ? (codex?.email ?? 'Codex')
       : (available.find((account) => account.slot === activeSlot)?.email ?? accountEmail);
+  const activeTitle = devinSelected ? 'Devin' : codexSelected ? 'Codex' : accountLabel;
+  const activeEmail = rawActiveEmail && rawActiveEmail !== activeTitle ? rawActiveEmail : null;
 
   const badgeInner = (
     <>
       <Users className="h-4 w-4 flex-shrink-0 text-violet-500 dark:text-violet-400" />
       <div className="min-w-0 flex-1 text-left">
         <span className="block truncate text-xs font-medium text-violet-700 dark:text-violet-300">
-          {devinSelected ? 'Devin' : codexSelected ? 'Codex' : accountLabel}
+          {activeTitle}
         </span>
         {activeEmail && (
           <span
@@ -129,12 +160,12 @@ export default function SidebarAccountSwitcher({
       ? 'flex w-full items-center gap-3 rounded-xl border border-violet-300/60 bg-violet-50/80 px-3.5 py-2 dark:border-violet-700/40 dark:bg-violet-900/15'
       : 'flex w-full items-center gap-2.5 rounded-lg border border-violet-300/60 bg-violet-50/80 px-2.5 py-2 dark:border-violet-700/40 dark:bg-violet-900/15';
 
-  if (hideWithoutEmail && !activeEmail) {
+  if (hideWithoutEmail && !activeEmail && !codexReady && !devinSelected) {
     return null;
   }
 
   if (!canSwitch) {
-    return <div className={shell}>{badgeInner}</div>;
+    return <div className={shell} title="Чья подписка оплачивает ответы агента">{badgeInner}</div>;
   }
 
   const openMenu = () => {
@@ -154,6 +185,7 @@ export default function SidebarAccountSwitcher({
         onClick={openMenu}
         aria-haspopup="menu"
         aria-expanded={isOpen}
+        title="Чья подписка оплачивает ответы агента. Нажмите — выбрать другой аккаунт или канал (Devin, Codex)."
         className={`${shell} transition-colors hover:bg-violet-100/80 active:scale-[0.99] dark:hover:bg-violet-900/25`}
       >
         {badgeInner}
@@ -171,38 +203,24 @@ export default function SidebarAccountSwitcher({
                 <div className="border-b border-border/60 px-3 py-2 text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
                   Ваши аккаунты
                 </div>
-                {available.map((account) => {
-                  const isActive = account.slot === activeSlot && !codexSelected && !devinSelected;
-                  const isBusy = pendingSlot === account.slot;
-                  return (
-                    <button
-                      key={account.slot}
-                      type="button"
-                      role="menuitem"
-                      disabled={isActive || pendingSlot !== null}
-                      onClick={() => {
-                        selectChatProvider('claude');
-                        if (account.slot === activeSlot) {
-                          // Слот уже этот — вернуться с Codex на Claude.
-                          setIsOpen(false);
-                          return;
-                        }
-                        void activateSlot(account.slot);
-                      }}
-                      className="flex w-full items-center gap-2 px-3 py-2.5 text-left text-sm transition-colors hover:bg-accent/60 disabled:cursor-default"
-                    >
-                      <span className="flex h-4 w-4 flex-shrink-0 items-center justify-center">
-                        {isActive && <Check className="h-4 w-4 text-green-600 dark:text-green-400" />}
-                      </span>
-                      <span className="min-w-0 flex-1 truncate">
-                        {account.email ?? `Account ${account.slot}`}
-                      </span>
-                      {isBusy
-                        ? <span className="text-xs text-muted-foreground">…</span>
-                        : <span className="flex-shrink-0 text-[10px] text-muted-foreground">Claude</span>}
-                    </button>
-                  );
-                })}
+                {devinConnections.length === 0 && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      reportProviderProbe('prov-menu', { to: 'devin', conn: 0, cur: selectedProvider });
+                      selectDevinConnection(0);
+                      setIsOpen(false);
+                    }}
+                    className="flex w-full items-center gap-2 px-3 py-2.5 text-left text-sm transition-colors hover:bg-accent/60"
+                  >
+                    <span className="flex h-4 w-4 flex-shrink-0 items-center justify-center">
+                      {devinSelected && selectedDevinId === null && <Check className="h-4 w-4 text-green-600 dark:text-green-400" />}
+                    </span>
+                    <span className="min-w-0 flex-1 truncate">Devin</span>
+                    <span className="flex-shrink-0 text-[10px] text-muted-foreground">корпоративный</span>
+                  </button>
+                )}
                 {devinConnections.map((connection) => {
                   const isActive = devinSelected && connection.id === selectedDevinId;
                   return (
@@ -211,6 +229,7 @@ export default function SidebarAccountSwitcher({
                       type="button"
                       role="menuitem"
                       onClick={() => {
+                        reportProviderProbe('prov-menu', { to: 'devin', conn: connection.id, cur: selectedProvider });
                         selectDevinConnection(connection.id);
                         setIsOpen(false);
                       }}
@@ -220,24 +239,22 @@ export default function SidebarAccountSwitcher({
                         {isActive && <Check className="h-4 w-4 text-green-600 dark:text-green-400" />}
                       </span>
                       <span className="min-w-0 flex-1 truncate" title={connection.description || undefined}>
-                        {connection.accountEmail ?? connection.name}
+                        {devinDisplayName(connection)}
                       </span>
                       <span className="flex-shrink-0 text-[10px] text-muted-foreground">{devinConnectionStatus(connection)}</span>
                     </button>
                   );
                 })}
-                {devinConnections.length > 0 && (
-                  <div className="px-3 pb-2 pt-0.5 text-[10px] leading-snug text-muted-foreground">
-                    Подписка Devin платит за следующий ответ — и в новом, и в открытом чате. Кончился лимит — чат сам продолжится на другой.
-                  </div>
-                )}
+                <div className="px-3 pb-2 pt-0.5 text-[10px] leading-snug text-muted-foreground">
+                  Подписка Devin платит за следующий ответ — и в новом, и в открытом чате. Кончился лимит — чат сам продолжится на другой.
+                </div>
                 {codexReady && (
                   <button
                     type="button"
                     role="menuitem"
                     disabled={codexSelected || pendingSlot !== null}
                     onClick={() => {
-                      selectChatProvider('codex');
+                      switchChatProvider('codex');
                       setIsOpen(false);
                     }}
                     className="flex w-full items-center gap-2 px-3 py-2.5 text-left text-sm transition-colors hover:bg-accent/60 disabled:cursor-default"

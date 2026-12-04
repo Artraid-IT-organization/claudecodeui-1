@@ -1,11 +1,18 @@
 import fsSync from 'node:fs';
 import readline from 'node:readline';
 
-import { sessionsDb } from '@/modules/database/index.js';
+import { chatMessagesDb, sessionsDb } from '@/modules/database/index.js';
+import { classifyCodexError } from '@/modules/providers/list/codex/codex-errors.js';
 import { parseFilesInputTag, toImageAttachments } from '@/shared/image-attachments.js';
 import type { IProviderSessions } from '@/shared/interfaces.js';
 import type { AnyRecord, FetchHistoryOptions, FetchHistoryResult, NormalizedMessage } from '@/shared/types.js';
-import { createNormalizedMessage, generateMessageId, readObjectRecord, sliceTailPage } from '@/shared/utils.js';
+import {
+  createNormalizedMessage,
+  generateMessageId,
+  readCodexContextTokenUsage,
+  readObjectRecord,
+  sliceTailPage,
+} from '@/shared/utils.js';
 
 const PROVIDER = 'codex';
 
@@ -31,6 +38,109 @@ function isVisibleCodexUserMessage(payload: AnyRecord | null | undefined): boole
 
   return typeof payload.message === 'string' && payload.message.trim().length > 0;
 }
+
+/**
+ * Маркеры служебных вставок, которые Codex кладёт в rollout как
+ * `response_item{message, role:'user'}` рядом с настоящим промптом.
+ * С SDK 0.172 события `user_message` больше нет — промпт существует
+ * только в такой записи, и отличить его от инъекций можно только по
+ * началу текста (проверено на живых rollout 0.146/0.172).
+ */
+const CODEX_INJECTED_USER_PREFIXES = [
+  '<environment_context',
+  '# AGENTS.md instructions',
+  '<user_instructions',
+  '<INSTRUCTIONS',
+  '<skills_instructions',
+  '>>> ',
+  'The active permission profile',
+  'Assess the exact planned action',
+  'Host notice:',
+  'The following is the Codex agent history',
+  'Reviewed Codex session id:',
+  '<no retained transcript',
+  'The Codex agent has requested',
+] as const;
+
+function isCodexInjectedUserText(text: string): boolean {
+  const trimmed = text.trimStart();
+  return CODEX_INJECTED_USER_PREFIXES.some((prefix) => trimmed.startsWith(prefix));
+}
+
+/**
+ * Извлекает видимый человеку текст из `response_item{message, role:'user'}`.
+ * Служебные части (env_context, инструкции, служебные маркеры транскрипта)
+ * вырезаются; если после фильтрации ничего не осталось — это не сообщение.
+ * Возвращает null для полностью служебной записи.
+ */
+function extractCodexVisibleUserText(content: unknown): string | null {
+  if (!Array.isArray(content)) {
+    const text = typeof content === 'string' ? content : '';
+    return text.trim() && !isCodexInjectedUserText(text) ? text : null;
+  }
+
+  const parts: string[] = [];
+  for (const item of content) {
+    if (!item || typeof item !== 'object') {
+      continue;
+    }
+    const record = item as AnyRecord;
+    if (record.type !== 'input_text' || typeof record.text !== 'string') {
+      continue;
+    }
+    if (isCodexInjectedUserText(record.text)) {
+      continue;
+    }
+    parts.push(record.text);
+  }
+
+  const text = parts.join('\n').trim();
+  return text ? parts.join('\n') : null;
+}
+
+/**
+ * Изображения из `response_item{message, role:'user'}` нового формата:
+ * части `input_image`/`local_image` с путями на диск.
+ */
+function extractCodexResponseItemUserImages(
+  content: unknown,
+): Array<{ path?: string; data?: string }> | undefined {
+  if (!Array.isArray(content)) {
+    return undefined;
+  }
+  const attachments: Array<{ path?: string; data?: string }> = [];
+  for (const item of content) {
+    if (!item || typeof item !== 'object') {
+      continue;
+    }
+    const record = item as AnyRecord;
+    if (record.type !== 'input_image' && record.type !== 'local_image') {
+      continue;
+    }
+    const candidate = typeof record.path === 'string'
+      ? record.path
+      : typeof record.image_url === 'string'
+        ? record.image_url
+        : '';
+    if (!candidate.trim()) {
+      continue;
+    }
+    if (candidate.startsWith('data:')) {
+      attachments.push({ data: candidate });
+    } else {
+      attachments.push(...toImageAttachments([candidate]));
+    }
+  }
+  return attachments.length > 0 ? attachments : undefined;
+}
+
+/**
+ * Окно дедупликации старого и нового представления промпта: в rollout SDK
+ * до ~0.16x промпт записан И как `event_msg/user_message`, И как
+ * `response_item{message,user}` с почти одинаковой меткой. Совпадение
+ * текста в пределах минуты — копия, а не повторная отправка.
+ */
+const CODEX_USER_MESSAGE_DEDUPE_MS = 60_000;
 
 /**
  * Reads the image attachments Codex records on `user_message` events.
@@ -254,6 +364,9 @@ async function getCodexSessionMessages(
     const completedExecCalls = new Set<string>();
     const subagentsByCallId = new Map<string, CodexSubagentRecord>();
     const subagentsByPath = new Map<string, CodexSubagentRecord>();
+    // Уже отданные тексты пользовательских сообщений: response_item-копия
+    // промпта в старом формате дублирует event_msg/user_message.
+    const recentUserTexts = new Map<string, number>();
     const fileStream = fsSync.createReadStream(sessionFilePath);
     const rl = readline.createInterface({
       input: fileStream,
@@ -268,14 +381,7 @@ async function getCodexSessionMessages(
       try {
         const entry = JSON.parse(line) as AnyRecord;
         if (entry.type === 'event_msg' && entry.payload?.type === 'token_count' && entry.payload?.info) {
-          const info = entry.payload.info as AnyRecord;
-          if (info.total_token_usage) {
-            const usage = info.total_token_usage as AnyRecord;
-            tokenUsage = {
-              used: usage.total_tokens || 0,
-              total: info.model_context_window || 200000,
-            };
-          }
+          tokenUsage = readCodexContextTokenUsage(entry.payload.info) ?? tokenUsage;
         }
 
         if (
@@ -302,6 +408,44 @@ async function getCodexSessionMessages(
             },
             images: extractCodexUserImages(entry.payload as AnyRecord),
           });
+          const emittedAt = Date.parse(entry.timestamp);
+          recentUserTexts.set(
+            String(entry.payload.message).trim(),
+            Number.isFinite(emittedAt) ? emittedAt : Number.POSITIVE_INFINITY,
+          );
+        }
+
+        // SDK ≥0.172: промпт человека больше не пишется событием
+        // user_message — он существует только как response_item.
+        if (
+          entry.type === 'response_item'
+          && entry.payload?.type === 'message'
+          && entry.payload.role === 'user'
+        ) {
+          const text = extractCodexVisibleUserText(entry.payload.content);
+          if (text) {
+            const emittedAt = Date.parse(entry.timestamp);
+            const seenAt = recentUserTexts.get(text.trim());
+            const isDualWriteCopy = seenAt !== undefined
+              && (seenAt === Number.POSITIVE_INFINITY
+                || !Number.isFinite(emittedAt)
+                || Math.abs(emittedAt - seenAt) <= CODEX_USER_MESSAGE_DEDUPE_MS);
+            if (!isDualWriteCopy) {
+              messages.push({
+                type: 'user',
+                timestamp: entry.timestamp,
+                message: {
+                  role: 'user',
+                  content: text,
+                },
+                images: extractCodexResponseItemUserImages(entry.payload.content),
+              });
+              recentUserTexts.set(
+                text.trim(),
+                Number.isFinite(emittedAt) ? emittedAt : Number.POSITIVE_INFINITY,
+              );
+            }
+          }
         }
 
         if (
@@ -312,7 +456,11 @@ async function getCodexSessionMessages(
           const textContent = extractCodexTextContent(entry.payload.content);
           if (textContent.trim()) {
             messages.push({
-              type: 'assistant',
+              // Codex uses commentary for the same progress narration Claude
+              // exposes as work/thinking. It must not split the work stretch
+              // into a sequence of apparent final answers.
+              type: entry.payload.phase === 'commentary' ? 'thinking' : 'assistant',
+              isCommentary: entry.payload.phase === 'commentary',
               timestamp: entry.timestamp,
               message: {
                 role: 'assistant',
@@ -618,6 +766,74 @@ async function getCodexSessionMessages(
   }
 }
 
+/**
+ * Подмешивает в историю промпты из chat_messages, которых транскрипт
+ * провайдера не содержит (SDK 0.172 до фикса парсера; ран, упавший до записи
+ * rollout). Дефицит считается ПО ТЕКСТУ: у каждого текста добавляем
+ * (принято платформой − уже есть в транскрипте), поэтому легитимные
+ * одинаковые сообщения сохраняются, а технического дубля нет — источник
+ * копии журнал принятых, а не схожесть строк.
+ */
+function mergeStoredUserMessages(sessionId: string, normalized: NormalizedMessage[]): void {
+  const stored = chatMessagesDb.listUserMessages(sessionId);
+  if (stored.length === 0) {
+    return;
+  }
+
+  const transcriptCounts = new Map<string, number>();
+  for (const msg of normalized) {
+    if (msg.role === 'user' && typeof msg.content === 'string') {
+      transcriptCounts.set(msg.content, (transcriptCounts.get(msg.content) ?? 0) + 1);
+    }
+  }
+
+  const storedByText = new Map<string, typeof stored>();
+  for (const row of stored) {
+    const text = row.content ?? '';
+    if (!text.trim()) {
+      continue;
+    }
+    const list = storedByText.get(text) ?? [];
+    list.push(row);
+    storedByText.set(text, list);
+  }
+
+  const additions: NormalizedMessage[] = [];
+  for (const [text, rows] of storedByText) {
+    const deficit = rows.length - (transcriptCounts.get(text) ?? 0);
+    // Берём самые поздние из принятых — если часть копий в транскрипте есть,
+    // недостающие по смыслу последние.
+    for (const row of rows.slice(Math.max(0, rows.length - deficit))) {
+      additions.push(createNormalizedMessage({
+        id: `stored_${row.messageKey}`,
+        sessionId,
+        timestamp: row.timestamp ?? undefined,
+        provider: PROVIDER,
+        kind: 'text',
+        role: 'user',
+        content: text,
+      }));
+    }
+  }
+  if (additions.length === 0) {
+    return;
+  }
+
+  additions.sort((a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp));
+  for (const addition of additions) {
+    const ts = Date.parse(addition.timestamp);
+    let index = normalized.length;
+    if (Number.isFinite(ts)) {
+      const found = normalized.findIndex((msg) => {
+        const msgTs = Date.parse(msg.timestamp);
+        return Number.isFinite(msgTs) && msgTs > ts;
+      });
+      index = found === -1 ? normalized.length : found;
+    }
+    normalized.splice(index, 0, addition);
+  }
+}
+
 export class CodexSessionsProvider implements IProviderSessions {
   /**
    * Normalizes a persisted Codex JSONL entry.
@@ -629,7 +845,16 @@ export class CodexSessionsProvider implements IProviderSessions {
     const ts = raw.timestamp || new Date().toISOString();
     const baseId = raw.uuid || generateMessageId('codex');
 
-    if (raw.type === 'thinking' || raw.isReasoning) {
+    // Живое размышление приходит из transformCodexEvent с ролью assistant и
+    // флагом в message.isReasoning — без этой проверки оно уходило обычным
+    // текстом (Егор 29.09.26: размышления крупными заголовками посреди ответа,
+    // блоком «Ход работы · размышления» — только после перезагрузки).
+    if (
+      raw.type === 'thinking'
+      || raw.phase === 'commentary'
+      || raw.isReasoning
+      || raw.message?.isReasoning
+    ) {
       const thinkingContent = typeof raw.message?.content === 'string'
         ? raw.message.content
         : '';
@@ -643,6 +868,7 @@ export class CodexSessionsProvider implements IProviderSessions {
         provider: PROVIDER,
         kind: 'thinking',
         content: thinkingContent,
+        isCommentary: Boolean(raw.isCommentary || raw.phase === 'commentary'),
       })];
     }
 
@@ -745,6 +971,17 @@ export class CodexSessionsProvider implements IProviderSessions {
     if (raw.type === 'item') {
       switch (raw.itemType) {
         case 'agent_message':
+          if (raw.phase === 'commentary') {
+            return [createNormalizedMessage({
+              id: baseId,
+              sessionId,
+              timestamp: ts,
+              provider: PROVIDER,
+              kind: 'thinking',
+              content: raw.message?.content || '',
+              isCommentary: true,
+            })];
+          }
           return [createNormalizedMessage({
             id: baseId,
             sessionId,
@@ -764,46 +1001,80 @@ export class CodexSessionsProvider implements IProviderSessions {
             content: raw.message?.content || '',
           })];
         case 'command_execution':
-          return [createNormalizedMessage({
-            id: baseId,
-            sessionId,
-            timestamp: ts,
-            provider: PROVIDER,
-            kind: 'tool_use',
-            toolName: 'Bash',
-            toolInput: { command: raw.command },
-            toolId: baseId,
-            output: raw.output,
-            exitCode: raw.exitCode,
-            status: raw.status,
-          })];
+          return [
+            createNormalizedMessage({
+              id: baseId,
+              sessionId,
+              timestamp: ts,
+              provider: PROVIDER,
+              kind: 'tool_use',
+              toolName: 'Bash',
+              toolInput: { command: raw.command },
+              toolId: baseId,
+            }),
+            // The chat UI attaches output only from a separate tool_result.
+            // Keeping it as an extra field on tool_use made live Codex commands
+            // look permanently running and hid their output until history reload.
+            createNormalizedMessage({
+              id: `${baseId}_result`,
+              sessionId,
+              timestamp: ts,
+              provider: PROVIDER,
+              kind: 'tool_result',
+              toolId: baseId,
+              content: typeof raw.output === 'string' ? raw.output : '',
+              isError: raw.status === 'failed'
+                || (typeof raw.exitCode === 'number' && raw.exitCode !== 0),
+            }),
+          ];
         case 'file_change':
-          return [createNormalizedMessage({
-            id: baseId,
-            sessionId,
-            timestamp: ts,
-            provider: PROVIDER,
-            kind: 'tool_use',
-            toolName: 'FileChanges',
-            toolInput: raw.changes,
-            toolId: baseId,
-            status: raw.status,
-          })];
+          return [
+            createNormalizedMessage({
+              id: baseId,
+              sessionId,
+              timestamp: ts,
+              provider: PROVIDER,
+              kind: 'tool_use',
+              toolName: 'FileChanges',
+              toolInput: raw.changes,
+              toolId: baseId,
+            }),
+            createNormalizedMessage({
+              id: `${baseId}_result`,
+              sessionId,
+              timestamp: ts,
+              provider: PROVIDER,
+              kind: 'tool_result',
+              toolId: baseId,
+              content: raw.status === 'failed' ? 'File changes failed' : 'File changes applied',
+              isError: raw.status === 'failed',
+            }),
+          ];
         case 'mcp_tool_call':
-          return [createNormalizedMessage({
-            id: baseId,
-            sessionId,
-            timestamp: ts,
-            provider: PROVIDER,
-            kind: 'tool_use',
-            toolName: raw.tool || 'MCP',
-            toolInput: raw.arguments,
-            toolId: baseId,
-            server: raw.server,
-            result: raw.result,
-            error: raw.error,
-            status: raw.status,
-          })];
+          return [
+            createNormalizedMessage({
+              id: baseId,
+              sessionId,
+              timestamp: ts,
+              provider: PROVIDER,
+              kind: 'tool_use',
+              toolName: raw.tool || 'MCP',
+              toolInput: raw.arguments,
+              toolId: baseId,
+              server: raw.server,
+            }),
+            createNormalizedMessage({
+              id: `${baseId}_result`,
+              sessionId,
+              timestamp: ts,
+              provider: PROVIDER,
+              kind: 'tool_result',
+              toolId: baseId,
+              content: raw.error?.message
+                || extractCodexToolOutput(raw.result?.content ?? raw.result),
+              isError: raw.status === 'failed' || Boolean(raw.error),
+            }),
+          ];
         case 'web_search':
           return [createNormalizedMessage({
             id: baseId,
@@ -826,15 +1097,19 @@ export class CodexSessionsProvider implements IProviderSessions {
             toolInput: { items: raw.items },
             toolId: baseId,
           })];
-        case 'error':
+        case 'error': {
+          const classified = classifyCodexError(raw.message?.content || 'Unknown error');
           return [createNormalizedMessage({
             id: baseId,
             sessionId,
             timestamp: ts,
             provider: PROVIDER,
             kind: 'error',
-            content: raw.message?.content || 'Unknown error',
+            content: classified.message,
+            errorCode: classified.code,
+            errorDetail: classified.raw !== classified.message ? classified.raw : undefined,
           })];
+        }
         default:
           return [createNormalizedMessage({
             id: baseId,
@@ -859,13 +1134,16 @@ export class CodexSessionsProvider implements IProviderSessions {
       })];
     }
     if (raw.type === 'turn_failed') {
+      const classified = classifyCodexError(raw.error?.message || 'Turn failed');
       return [createNormalizedMessage({
         id: baseId,
         sessionId,
         timestamp: ts,
         provider: PROVIDER,
         kind: 'error',
-        content: raw.error?.message || 'Turn failed',
+        content: classified.message,
+        errorCode: classified.code,
+        errorDetail: classified.raw !== classified.message ? classified.raw : undefined,
       })];
     }
 
@@ -899,6 +1177,17 @@ export class CodexSessionsProvider implements IProviderSessions {
     const normalized: NormalizedMessage[] = [];
     for (const raw of rawMessages) {
       normalized.push(...this.normalizeHistoryEntry(raw, sessionId));
+    }
+
+    // Страховка истории: промпты, принятые платформой (chat_messages), которых
+    // в транскрипте провайдера нет (SDK 0.172 их не пишет до фикса парсера;
+    // ран, умерший до записи rollout). Добавляем только ДЕФИЦИТ по тексту —
+    // легитимные повторные одинаковые сообщения сохраняются, технический дубль
+    // невозможен: копия идёт из журнала принятых, не из эвристики схожести.
+    try {
+      mergeStoredUserMessages(sessionId, normalized);
+    } catch (mergeError) {
+      console.warn(`[CodexProvider] подмешивание сохранённых промптов не сработало (${sessionId}):`, mergeError);
     }
 
     const toolResultMap = new Map<string, NormalizedMessage>();

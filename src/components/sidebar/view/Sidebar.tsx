@@ -7,7 +7,15 @@ import { useUiPreferences } from '../../../hooks/useUiPreferences';
 import { useAuth } from '../../auth/context/AuthContext';
 import { authenticatedFetch } from '../../../utils/api';
 import { useSidebarController } from '../hooks/useSidebarController';
-import { scopeProjectsToServer, setSecondServerLabel, useSecondServerLabel, useServerScope } from '../hooks/useServerScope';
+import {
+  providerSpaceOf,
+  scopeProjectsToProvider,
+  scopeProjectsToServer,
+  setSecondServerLabel,
+  useSecondServerLabel,
+  useServerScope,
+} from '../hooks/useServerScope';
+import { useSelectedChatProvider } from '../../../hooks/useCodexAccount';
 import { useTaskMaster } from '../../../contexts/TaskMasterContext';
 import { usePaletteOps } from '../../../contexts/PaletteOpsContext';
 import { useTasksSettings } from '../../../contexts/TasksSettingsContext';
@@ -52,8 +60,6 @@ function Sidebar({
   const { t } = useTranslation(['sidebar', 'common']);
   const { isPWA } = useDeviceSettings({ trackMobile: false });
   const {
-    updateAvailable,
-    restartRequired,
     latestVersion,
     currentVersion,
     releaseInfo,
@@ -110,9 +116,17 @@ function Sidebar({
 
   // Панель показывает дела одного блока за раз (правило отбора — в
   // scopeProjectsToServer, общее с главным экраном).
+  // Сверху — отбор по помощнику: чаты Codex и чаты Claude не мешаются.
+  // Единый список: чаты всех помощников вместе (владелец 02.12.26) — см.
+  // useSidebarController. Выбор в меню аккаунтов остаётся про новые чаты.
+  const providerSpace = undefined;
   const scopedProjects = useMemo(
-    () => scopeProjectsToServer(projects, serverScope, Boolean(secondServerLabel)),
-    [projects, serverScope, secondServerLabel],
+    () => scopeProjectsToProvider(
+      scopeProjectsToServer(projects, serverScope, Boolean(secondServerLabel)),
+      providerSpace,
+      serverScope,
+    ),
+    [projects, serverScope, secondServerLabel, providerSpace],
   );
   const { preferences, setPreference } = useUiPreferences();
   const { sidebarVisible } = preferences;
@@ -149,6 +163,8 @@ function Sidebar({
     isArchivedSessionsLoading,
     recentConversations,
     recentConversationsTotal,
+    showInternalChats,
+    toggleInternalChats,
     recentConversationsHasMore,
     isRecentConversationsLoading,
     isLoadingMoreRecentConversations,
@@ -307,9 +323,6 @@ function Sidebar({
         <SidebarCollapsed
           onExpand={handleExpandSidebar}
           onShowSettings={onShowSettings}
-          updateAvailable={updateAvailable}
-          restartRequired={restartRequired}
-          onShowVersionModal={() => setShowVersionModal(true)}
           t={t}
         />
       ) : (
@@ -329,6 +342,8 @@ function Sidebar({
             archivedSessionsCount={archivedSessionsCount}
             isArchivedSessionsLoading={isArchivedSessionsLoading}
             recentConversations={recentConversations}
+            showInternalChats={showInternalChats}
+            onToggleInternalChats={toggleInternalChats}
             recentConversationsTotal={recentConversationsTotal}
             recentConversationsHasMore={recentConversationsHasMore}
             isRecentConversationsLoading={isRecentConversationsLoading}
@@ -392,15 +407,9 @@ function Sidebar({
             isRefreshing={isRefreshing}
             onCreateProject={() => setShowNewProject(true)}
             onCollapseSidebar={handleCollapseSidebar}
-            updateAvailable={updateAvailable}
-            restartRequired={restartRequired}
-            releaseInfo={releaseInfo}
-            latestVersion={latestVersion}
-            currentVersion={currentVersion}
             accountLabel={accountLabel}
             switchAccountUrl={switchAccountUrl}
             accountEmail={accountEmail}
-            onShowVersionModal={() => setShowVersionModal(true)}
             onShowSettings={onShowSettings}
             projectListProps={projectListProps}
             t={t}

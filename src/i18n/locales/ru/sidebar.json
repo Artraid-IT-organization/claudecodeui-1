@@ -11,7 +11,7 @@
     "starred": "Избранное",
     "all": "Все",
     "untitledSession": "Безымянный сеанс",
-    "newSession": "Новый сеанс",
+    "newSession": "Новый чат",
     "codexSession": "Сеанс Codex",
     "fetchingProjects": "Получение ваших проектов и сеансов Claude",
     "projects": "проекты",
@@ -29,7 +29,7 @@
   },
   "sessions": {
     "title": "Сеансы",
-    "newSession": "Новый сеанс",
+    "newSession": "Новый чат",
     "deleteSession": "Удалить сеанс",
     "renameSession": "Переименовать сеанс",
     "noSessions": "Сеансов пока нет",
@@ -76,7 +76,8 @@
     "attentionRequiredIndicator": "Сессия требует внимания",
     "processingSessionIndicator": "Чат сейчас работает",
     "runningNow": "Клод работает сейчас",
-    "sessionOptions": "Действия с чатом «{{name}}»"
+    "sessionOptions": "Действия с чатом «{{name}}»",
+    "focusSearch": "Поиск по разговорам — Ctrl+K (работает на любой раскладке) или нажмите сюда"
   },
   "navigation": {
     "chat": "Чат",
@@ -208,10 +209,27 @@
   "usage": {
     "title": "Расход",
     "session": "Сеанс (5 ч)",
-    "daily": "День (24 ч)",
     "weekly": "Неделя (7 дней)",
     "other": "Прочий лимит",
     "resetsIn": "Обновится через {{time}}",
-    "stale": "данные не свежие"
+    "stale": "данные не свежие",
+    "daily": "День (24 ч)"
+  },
+  "serverUpdate": {
+    "plaque": "Обновление · {{count}} изм.",
+    "plaqueConflict": "есть пересечение с вашими правками",
+    "applying": "Установка обновления…",
+    "dismissedLine": "Есть отложенное обновление ({{count}} изм.)",
+    "dismissedHint": "Обновление отложено — нажмите, чтобы вернуть плашку",
+    "title": "Обновление",
+    "moreCommits": "… и ещё {{count}}",
+    "conflictTitle": "Пересечение с вашими правками",
+    "conflictNote": "«Обновить всё равно» заменит пересекающиеся правки новой версией. «Разобрать в чате» — агент разложит конфликт и предложит варианты.",
+    "resolveInChat": "Разобрать в чате",
+    "applyAnyway": "Обновить всё равно",
+    "apply": "Обновить",
+    "discuss": "Обсудить в чате",
+    "dismiss": "Отложить",
+    "moreConflicts": "… и ещё {{count}} мест"
   }
 }

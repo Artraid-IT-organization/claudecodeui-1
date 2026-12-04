@@ -45,6 +45,8 @@ export interface ChatMessage {
   type: string;
   /** Store-assigned NormalizedMessage id, when the source row carried one (e.g. live thinking/stream rows use a well-known id so their list key stays stable while they update in place). */
   id?: string;
+  /** NormalizedMessage id строки транскрипта без побочки по ключам ленты (user/assistant текст): для rewind и оценки формата. */
+  sourceId?: string;
   content?: string;
   displayText?: string;
   timestamp: string | number | Date;
@@ -68,8 +70,14 @@ export interface ChatMessage {
   isLocalCommand?: boolean;
   isLocalCommandStdout?: boolean;
   isCompactSummary?: boolean;
+  /** Provider-authored progress note: show verbatim as a work stage. */
+  isCommentary?: boolean;
   /** Шаг помощника: id вызова Agent/Task в главном чате (приходит только живьём). */
   parentToolUseId?: string;
+  /** Пометка локальной служебной строки ('connection-lost') — снимается через sessionStore.removeRealtimeWhere. */
+  clientNotice?: string;
+  /** Номер этой отправки: по нему серверное эхо `queued_<номер>` встаёт на место пузыря вместо второй строки. */
+  clientMessageId?: string;
   isSubagentContainer?: boolean;
   subagentState?: {
     childTools: SubagentChildTool[];
@@ -129,6 +137,17 @@ export type SessionEstablishedContext = {
   provider: LLMProvider;
   project: Project;
   summary?: string | null;
+  /**
+   * Переводить ли экран в созданный чат. Сессия нового чата создаётся в фоне,
+   * и к концу создания человек мог сам уйти в другой чат: тащить его обратно
+   * нельзя — снаружи это выглядит как «интерфейс гуляет по чатам», а хуже
+   * того, текущий чат на экране перестаёт совпадать с тем, что человек
+   * выбрал, и следующее сообщение уходит не туда (владелец 01.12.26).
+   * Поэтому сторож доставки помечает создание `activate: false`, когда
+   * человека на экране нового чата уже нет: чат регистрируется и сообщение
+   * доставляется в него, но экран не переключается.
+   */
+  activate?: boolean;
 };
 
 export interface ChatInterfaceProps {
@@ -154,4 +173,6 @@ export interface ChatInterfaceProps {
   onStartNewChat?: (project: Project) => void;
   onTaskClick?: (...args: unknown[]) => void;
   onShowAllTasks?: (() => void) | null;
+  /** Mobile sidebar drawer state: used to hide the chat composer while the drawer is open. */
+  isMobileSidebarOpen?: boolean;
 }

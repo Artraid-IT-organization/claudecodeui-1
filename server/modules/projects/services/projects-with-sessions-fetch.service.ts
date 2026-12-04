@@ -1,18 +1,27 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
-import { projectsDb, sessionsDb } from '@/modules/database/index.js';
+import { projectsDb, scanStateDb, sessionsDb } from '@/modules/database/index.js';
 import { sessionSynchronizerService } from '@/modules/providers/index.js';
 import { WS_OPEN_STATE, connectedClients } from '@/modules/websocket/index.js';
-import { scanStateDb } from '@/modules/database/repositories/scan-state.db.js';
 import { getRequestRuntimeContext } from '@/shared/request-context.js';
 import { getActiveAccountDir } from '@/shared/session-scope.js';
 import type { RealtimeClientConnection, ServerScope } from '@/shared/types.js';
-import { AppError, isPlatformOwnerWebUser, normalizeServerScope } from '@/shared/utils.js';
+import {
+  AppError,
+  PINNED_PROJECT_PROVIDERS,
+  canSeeSharedHostSessions,
+  isCodexAllowedForWebUser,
+  isPlatformOwnerWebUser,
+  normalizeProjectPath,
+  normalizeServerScope,
+} from '@/shared/utils.js';
 
 type SessionSummary = {
   id: string;
   provider: string;
+  /** Путь папки чата — клиенту для гарда закреплённой вкладки («Промпты»). */
+  projectPath: string | null;
   summary: string;
   messageCount: number;
   lastActivity: string;
@@ -22,11 +31,16 @@ type SessionSummary = {
   serverScope: ServerScope | null;
   /** Ярлык-флажок на чате. */
   flagged: boolean;
+  /** Галочка «сделано» на чате. */
+  done: boolean;
+  /** Промпт из чата «Промптов» уже ушёл кнопкой «В новый чат». */
+  promptLaunched: boolean;
 };
 
 type SessionRepositoryRow = {
   provider: string;
   session_id: string;
+  project_path?: string | null;
   custom_name?: string | null;
   updated_at?: string | null;
   created_at?: string | null;
@@ -34,6 +48,8 @@ type SessionRepositoryRow = {
   group_label?: string | null;
   server_scope?: ServerScope | null;
   is_flagged?: number | null;
+  is_done?: number | null;
+  prompt_launched?: number | null;
 };
 
 export type ProjectListItem = {
@@ -48,6 +64,13 @@ export type ProjectListItem = {
   sessionMeta: {
     hasMore: boolean;
     total: number;
+    /**
+     * «Сколько всего» в каждом срезе панели: ключ `<помощник>:<блок>`
+     * (`devin:main`, `claude:second`, …). Панель смотрит список одного
+     * помощника и одного блока, поэтому «есть ли ещё» решается по своему
+     * числу, а не по общему `total`.
+     */
+    scopeTotals?: Record<string, number>;
   };
 };
 
@@ -71,6 +94,14 @@ type GetProjectsWithSessionsOptions = {
 type SessionPaginationOptions = {
   limit?: number;
   offset?: number;
+  /**
+   * Срез под открытый вид панели: чаты одного помощника и одного блока
+   * верхней панели. Без него страница смешанная, и в списке Devin «Показать
+   * ещё чаты» догружало в основном чужие чаты — со стороны кнопка была
+   * мёртвой.
+   */
+  providerSpace?: 'codex' | 'devin' | 'claude';
+  serverScope?: ServerScope;
 };
 
 type ProjectSessionsPageResult = {
@@ -136,6 +167,9 @@ function mapSessionRowToSummary(row: SessionRepositoryRow): SessionSummary {
   return {
     id: row.session_id,
     provider: row.provider,
+    // Путь папки нужен клиенту: чат закреплённой вкладки («Промпты») не
+    // переключает выбранного внизу помощника при открытии (Егор 25.10.26).
+    projectPath: row.project_path ?? null,
     summary: row.custom_name || '',
     messageCount: 0,
     lastActivity: row.updated_at ?? row.created_at ?? new Date().toISOString(),
@@ -143,11 +177,19 @@ function mapSessionRowToSummary(row: SessionRepositoryRow): SessionSummary {
     groupLabel: row.group_label ?? null,
     serverScope: row.server_scope ?? null,
     flagged: Boolean(row.is_flagged),
+    done: Boolean(row.is_done),
+    promptLaunched: Boolean(row.prompt_launched),
   };
 }
 
 function readProjectSessionsIncludingArchived(projectPath: string): ProjectSessionsPageResult {
-  const rows = sessionsDb.getSessionsByProjectPathIncludingArchived(projectPath) as SessionRepositoryRow[];
+  const requestContext = getRequestRuntimeContext();
+  const canUseCodex = requestContext === undefined
+    || isCodexAllowedForWebUser(requestContext.userId);
+  const rows = sessionsDb.getSessionsByProjectPathIncludingArchived(
+    projectPath,
+    canSeeSharedHostSessions(requestContext?.userId) ? 'shared-codex' : 'hide-codex',
+  ) as SessionRepositoryRow[];
 
   return {
     sessions: rows.map(mapSessionRowToSummary),
@@ -164,18 +206,68 @@ function readProjectSessionsPageByPath(
   options: SessionPaginationOptions = {},
 ): ProjectSessionsPageResult {
   const pagination = normalizeSessionPagination(options);
+  const requestContext = getRequestRuntimeContext();
+  const canUseCodex = requestContext === undefined
+    || isCodexAllowedForWebUser(requestContext.userId);
+  const accountVisibility = canSeeSharedHostSessions(requestContext?.userId) ? 'shared-codex' : 'hide-codex';
+  const scope = { providerSpace: options.providerSpace, serverScope: options.serverScope };
   const rows = sessionsDb.getSessionsByProjectPathPage(
     projectPath,
     pagination.limit,
     pagination.offset,
+    accountVisibility,
+    scope,
   ) as SessionRepositoryRow[];
-  const total = sessionsDb.countSessionsByProjectPath(projectPath);
+  const total = sessionsDb.countSessionsByProjectPath(projectPath, accountVisibility, scope);
 
   return {
     sessions: rows.map(mapSessionRowToSummary),
     total,
     hasMore: pagination.offset + rows.length < total,
   };
+}
+
+/**
+ * Раскладка `provider` строк базы в помощник панели: всё, что не Codex и не
+ * Devin, живёт в общем списке Claude — то же правило, что
+ * `providerSpaceOf` на клиенте и фильтр `space` у ленты последних чатов.
+ */
+function providerBucket(provider: string): 'codex' | 'devin' | 'claude' {
+  if (provider === 'codex' || provider === 'devin') {
+    return provider;
+  }
+  return 'claude';
+}
+
+function readProjectSessionScopeTotals(projectPath: string): Record<string, number> {
+  const requestContext = getRequestRuntimeContext();
+  const accountVisibility = canSeeSharedHostSessions(requestContext?.userId) ? 'shared-codex' : 'hide-codex';
+  const rows = sessionsDb.countSessionsByProjectPathGrouped(projectPath, accountVisibility);
+  // Закреплённый проект («Промпты») целиком живёт в пространстве Devin —
+  // счётчики кладём в его корзину при любом провайдере сессии, иначе
+  // «Показать ещё» в списке Devin недосчитывал бы claude-чаты вкладки.
+  const pinnedDevin = PINNED_PROJECT_PROVIDERS.has(projectPath);
+
+  const totals: Record<string, number> = {};
+  for (const row of rows) {
+    const key = `${pinnedDevin ? 'devin' : providerBucket(row.provider)}:${row.serverScope}`;
+    totals[key] = (totals[key] ?? 0) + row.count;
+  }
+  return totals;
+}
+
+/** Тот же формат scopeTotals, но из заранее собранной пачки — без SQL на папку. */
+function scopeTotalsForProject(
+  projectPath: string,
+  grouped: Array<{ provider: string; serverScope: ServerScope; count: number }>,
+): Record<string, number> {
+  const pinnedDevin = PINNED_PROJECT_PROVIDERS.has(projectPath);
+  const totals: Record<string, number> = {};
+  for (const row of grouped) {
+    const key = `${pinnedDevin ? 'devin' : providerBucket(row.provider)}:${row.serverScope}`;
+    totals[key] = (totals[key] ?? 0) + row.count;
+  }
+  return totals;
 }
 
 // Broadcast progress to all connected WebSocket clients.
@@ -268,6 +360,31 @@ export async function getProjectsWithSessions(
     isStarred?: number;
     server_scope?: ServerScope | null;
   }>;
+  // Порции и счётчики чатов для всех папок — одной пачкой запросов: на
+  // ~110 папках это было ~3 запроса на папку, и список на занятом процессоре
+  // отвечал секундами (14.10.26). Один запрос на всё — и порядок не меняется.
+  const projectPaths = projectRows.map((r) => r.project_path);
+  const requestContext = getRequestRuntimeContext();
+  const visibility = canSeeSharedHostSessions(requestContext?.userId) ? 'shared-codex' : 'hide-codex';
+  const pagination = normalizeSessionPagination({
+    limit: options.sessionsLimit,
+    offset: options.sessionsOffset,
+  });
+  const sessionsPages = sessionsDb.getSessionsByProjectPathsPage(
+    projectPaths,
+    pagination.limit,
+    pagination.offset,
+    visibility,
+  );
+  const sessionCounts = sessionsDb.countSessionsByProjectPaths(
+    projectPaths,
+    visibility,
+  );
+  const sessionScopeTotals = sessionsDb.countSessionsByProjectPathsGrouped(
+    projectPaths,
+    visibility,
+  );
+
   const totalProjects = projectRows.length;
   const projects: ProjectListItem[] = [];
   let processedProjects = 0;
@@ -290,10 +407,16 @@ export async function getProjectsWithSessions(
         ? row.custom_project_name
         : await generateDisplayName(path.basename(projectPath) || projectPath, projectPath);
 
-    const sessionsPage = readProjectSessionsPageByPath(projectPath, {
-      limit: options.sessionsLimit,
-      offset: options.sessionsOffset,
-    });
+    const sessRows = sessionsPages.get(normalizeProjectPath(projectPath)) ?? [];
+    const sessionsPage = {
+      sessions: sessRows.map(mapSessionRowToSummary),
+      hasMore: (sessionCounts.get(normalizeProjectPath(projectPath)) ?? 0) > pagination.offset + sessRows.length,
+      total: sessionCounts.get(normalizeProjectPath(projectPath)) ?? 0,
+      scopeTotals: scopeTotalsForProject(
+        projectPath,
+        sessionScopeTotals.get(normalizeProjectPath(projectPath)) ?? [],
+      ),
+    };
 
     projects.push({
       projectId,
@@ -306,6 +429,7 @@ export async function getProjectsWithSessions(
       sessionMeta: {
         hasMore: sessionsPage.hasMore,
         total: sessionsPage.total,
+        scopeTotals: sessionsPage.scopeTotals ?? {},
       },
     });
   }
@@ -383,7 +507,12 @@ export async function getProjectSessionsPage(
     });
   }
 
-  const sessionsPage = readProjectSessionsPageByPath(projectRow.project_path, options);
+  const sessionsPage = readProjectSessionsPageByPath(projectRow.project_path, {
+    limit: options.limit,
+    offset: options.offset,
+    providerSpace: options.providerSpace,
+    serverScope: options.serverScope,
+  });
   return {
     projectId: projectRow.project_id,
     sessions: sessionsPage.sessions,

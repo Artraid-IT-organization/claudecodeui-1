@@ -1,4 +1,4 @@
-import React, { lazy, Suspense, useEffect } from 'react';
+import React, { lazy, Suspense, useCallback, useEffect } from 'react';
 
 import ChatInterface from '../../chat/view/ChatInterface';
 import type { MainContentProps } from '../types/types';
@@ -7,6 +7,7 @@ import { usePaletteOpsRegister } from '../../../contexts/PaletteOpsContext';
 import { useTasksSettings } from '../../../contexts/TasksSettingsContext';
 import { useUiPreferences } from '../../../hooks/useUiPreferences';
 import { useFileOpenResolver } from '../../../hooks/useFileOpenResolver';
+import { api, getStoredAuthToken } from '../../../utils/api';
 import { useEditorSidebar } from '../../code-editor/hooks/useEditorSidebar';
 import type { Project } from '../../../types/app';
 
@@ -84,6 +85,7 @@ function MainContent({
   onSessionArchived,
   onSessionRestored,
   attentionSessionIds,
+  isMobileSidebarOpen,
 }: MainContentProps) {
   const { preferences } = useUiPreferences();
   const { showRawParameters, showThinking, sendByCtrlEnter } = preferences;
@@ -112,6 +114,63 @@ function MainContent({
   // Resolves bare/partial file references (e.g. links inside chat messages) to
   // real project files before opening them in the in-app editor.
   const resolvedFileOpen = useFileOpenResolver(selectedProject, handleFileOpen);
+
+  // Deliverables linked in chat (.docx/.zip/…) download through the same
+  // upstream-proven path the file tree uses: authenticated fetch → blob →
+  // object URL → `a[download]` click. The browser registers it as a normal
+  // download with the correct file name; the editor never opens.
+  const handleWorkspaceFileDownload = useCallback(
+    async (filePath: string) => {
+      if (!selectedProject) {
+        return;
+      }
+      const fileName = filePath.split(/[\\/]/).pop() || 'download';
+      // iOS и standalone-PWA: blob-клик не имеет загрузок — WebView уходит на
+      // blob: и показывает белый экран. Там качаем настоящим URL: window.open
+      // открывает Safari-view, Content-Disposition отдаёт файл в «Файлы».
+      const isStandalone =
+        (navigator as Navigator & { standalone?: boolean }).standalone === true ||
+        window.matchMedia('(display-mode: standalone)').matches;
+      const isIOS =
+        /iP(hone|ad|od)/.test(navigator.userAgent) ||
+        (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+      if (isIOS || isStandalone) {
+        const params = new URLSearchParams({
+          path: filePath,
+          download: '1',
+          resolve: '1',
+          token: getStoredAuthToken() || '',
+        });
+        window.open(
+          `/api/file-tree/projects/${selectedProject.projectId}/files/content?${params}`,
+          '_blank',
+        );
+        return;
+      }
+      // `resolve=1`: ссылку вида `~/…` или голое имя сервер сам раскрывает и
+      // ищет по имени — дерево домашнего проекта шире лимита (413) и
+      // клиентский резолвер тут бессилен. Ошибку НЕ глушим в редактор:
+      // «бинарный файл в редакторе» пользователь читал как «скачать нельзя» —
+      // отказ должен отразиться на чипе, поэтому бросаем наружу.
+      const response = await api.readFileBlob(selectedProject.projectId, filePath, {
+        resolveByName: true,
+      });
+      if (!response.ok) {
+        throw new Error(`Failed to download file: HTTP ${response.status}`);
+      }
+      const blob = await response.blob();
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement('a');
+      anchor.href = url;
+      anchor.download = fileName;
+      document.body.appendChild(anchor);
+      anchor.click();
+      document.body.removeChild(anchor);
+      URL.revokeObjectURL(url);
+    },
+    [selectedProject],
+  );
+  const resolvedFileDownload = useFileOpenResolver(selectedProject, handleWorkspaceFileDownload);
 
   useEffect(() => {
     // Identify projects by DB `projectId`; the TaskMaster context uses the
@@ -144,6 +203,9 @@ function MainContent({
     // Opens the editor side panel in place, keeping the current tab (e.g. chat).
     openFileInEditor: (filePath: string) => {
       resolvedFileOpen(filePath);
+    },
+    downloadFile: (filePath: string) => {
+      resolvedFileDownload(filePath);
     },
   });
 
@@ -242,6 +304,7 @@ function MainContent({
                 newSessionTrigger={newSessionTrigger}
                 onStartNewChat={onStartNewChat}
                 onShowAllTasks={tasksEnabled ? () => setActiveTab('tasks') : null}
+                isMobileSidebarOpen={isMobileSidebarOpen}
               />
             </ErrorBoundary>
           </div>

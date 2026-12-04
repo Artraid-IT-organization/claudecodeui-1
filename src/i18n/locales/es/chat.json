@@ -2,7 +2,9 @@
   "codeBlock": {
     "copy": "Copiar",
     "copied": "Copiado",
-    "copyCode": "Copiar código"
+    "copyCode": "Copiar código",
+    "runInNewChat": "Nuevo chat",
+    "runInNewChatTitle": "Insertar en un chat nuevo y ejecutar"
   },
   "copyMessage": {
     "copy": "Copiar mensaje",
@@ -173,6 +175,7 @@
       "description": "Haz preguntas sobre tu código, pide cambios u obtén ayuda con tareas de desarrollo"
     },
     "loading": {
+      "historySyncing": "Cargando el historial del chat…",
       "olderMessages": "Cargando mensajes anteriores...",
       "sessionMessages": "Cargando mensajes de la sesión..."
     },

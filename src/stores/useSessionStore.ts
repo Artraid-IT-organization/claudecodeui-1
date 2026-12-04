@@ -14,10 +14,12 @@ import type { LLMProvider } from '../types/app';
 
 import {
   appendRealtimeWithQueuedEcho,
-  isLongReplyAlreadyOnServer,
-  removeOptimisticUserEchoes,
+  computeMerged,
+  pruneRealtimeSupersededByServer,
+  readMessageTime,
 } from './sessionMessageReconciliation';
 import {
+  applyOlderServerPage,
   buildSessionMessagesUrl,
   hasReachedCachedTailTimeBoundary,
   mergeLatestServerPage,
@@ -27,6 +29,7 @@ import {
   SESSION_MESSAGES_PAGE_SIZE,
 } from './sessionMessagePagination';
 import type { SessionMessagesRequestOptions } from './sessionMessagePagination';
+import { detectFeedDupe } from './dupeTelemetry';
 
 // ─── NormalizedMessage (mirrors server/adapters/types.js) ────────────────────
 
@@ -79,6 +82,8 @@ export interface NormalizedMessage {
   isLocalCommand?: boolean;
   isLocalCommandStdout?: boolean;
   isCompactSummary?: boolean;
+  /** Provider-authored progress narration rendered verbatim in the work log. */
+  isCommentary?: boolean;
   images?: Array<{ path?: string; data?: string; name?: string }>;
   files?: Array<{ path?: string; name?: string; mimeType?: string; size?: number }>;
   toolName?: string;
@@ -102,6 +107,19 @@ export interface NormalizedMessage {
   subagentTools?: unknown[];
   isFinal?: boolean;
   /**
+   * Пометка локальной служебной строки (не с сервера): сейчас —
+   * 'connection-lost' у плашки «связь прервалась». По ней плашку можно найти
+   * и снять, когда выяснится, что ответ всё же доехал (см. ChatInterface).
+   */
+  clientNotice?: string;
+  /**
+   * Номер одной отправки, придуманный вкладкой до ухода в сокет. Он же —
+   * id строки серверной очереди и середина id эха `queued_<номер>`, поэтому
+   * по нему сверка узнаёт копии одной отправки независимо от меток времени
+   * (локальный пузырь ставит время нажатия, эхо — время доставки из очереди).
+   */
+  clientMessageId?: string;
+  /**
    * Measured seconds a live thinking block streamed for, set once by
    * `finalizeThinkingStreaming` when the block closes. Lets the Reasoning
    * header show an accurate "Thought for Ns" without relying on the
@@ -118,6 +136,36 @@ export interface NormalizedMessage {
 
 export type SessionStatus = 'idle' | 'loading' | 'streaming' | 'error';
 
+/** Причина неудачной загрузки истории — UI показывает конкретное сообщение. */
+export type HistoryErrorKind =
+  | 'auth'
+  | 'denied'
+  | 'notfound'
+  | 'server'
+  | 'timeout'
+  | 'network'
+  | 'unknown';
+
+const classifyHistoryError = (error: unknown): HistoryErrorKind => {
+  const status = error instanceof Error ? Number(/HTTP (\d{3})/.exec(error.message)?.[1]) : NaN;
+  if (status === 401) return 'auth';
+  if (status === 403) return 'denied';
+  if (status === 404) return 'notfound';
+  if (status >= 500 && status < 600) return 'server';
+  if (error instanceof DOMException && (error.name === 'TimeoutError' || error.name === 'AbortError')) {
+    return 'timeout';
+  }
+  if (error instanceof TypeError) return 'network';
+  return 'unknown';
+};
+
+/** Чем кончился последний ход чата — плашка под лентой, когда тишина. */
+export type RunOutcome = {
+  status: 'failed' | 'aborted' | 'interrupted' | 'completed';
+  error: string | null;
+  finishedAt: string | null;
+};
+
 export interface SessionSlot {
   serverMessages: NormalizedMessage[];
   realtimeMessages: NormalizedMessage[];
@@ -130,14 +178,29 @@ export interface SessionSlot {
    * request calculates its offset after any latest-page refresh completes.
    */
   _historyMutationQueue: Promise<void>;
+  /**
+   * @internal Сколько операций с историей (первичная загрузка, ранние
+   * порции, догон хвоста) стоит в очереди или в полёте прямо сейчас.
+   * >0 — «история догружается»: единый источник для индикатора у низа ленты.
+   */
+  historyInFlight: number;
   status: SessionStatus;
   fetchedAt: number;
   total: number;
   hasMore: boolean;
   offset: number;
+  /** Строк, дописанных в хвост после выравнивания кэша по хвосту (растущий чат). */
+  tailDrift: number;
   tokenUsage: unknown;
   /** Номер разговора есть, файла переписки на диске нет — первый ход оборвался. */
   transcriptMissing: boolean;
+  /** Категория последней ошибки загрузки истории (null — ошибок не было). */
+  errorKind: HistoryErrorKind | null;
+  /**
+   * Исход последнего хода от сервера (chat_subscribed.lastRun / run_terminal):
+   * ход, оборвавшийся без результата, показывается плашкой, а не тишиной.
+   */
+  runOutcome: RunOutcome | null;
 }
 
 const EMPTY: NormalizedMessage[] = [];
@@ -159,8 +222,12 @@ function createEmptySlot(): SessionSlot {
     total: 0,
     hasMore: false,
     offset: 0,
+    tailDrift: 0,
     tokenUsage: null,
     transcriptMissing: false,
+    errorKind: null,
+    runOutcome: null,
+    historyInFlight: 0,
     _historyMutationQueue: Promise.resolve(),
   };
 }
@@ -210,381 +277,6 @@ async function requestSessionHistoryPage(
         : {}
     ),
   };
-}
-
-/**
- * Compute merged messages: server + realtime, deduped by id and adjacent
- * assistant echo (same trimmed text), so finalized stream rows do not stack
- * on top of the persisted copy before realtime is cleared.
- */
-function readMessageTime(m: NormalizedMessage): number | null {
-  const time = Date.parse(m.timestamp);
-  return Number.isFinite(time) ? time : null;
-}
-
-function compareMessagesChronologically(a: NormalizedMessage, b: NormalizedMessage): number {
-  const timeA = readMessageTime(a) ?? 0;
-  const timeB = readMessageTime(b) ?? 0;
-  if (timeA !== timeB) {
-    return timeA - timeB;
-  }
-  return 0;
-}
-
-/**
- * Count how many user turns precede `message` in a chronologically merged view
- * of server + realtime rows. Used to match a realtime row to the correct turn
- * on disk when several turns share identical assistant text.
- */
-function getUserTurnOrdinalBefore(
-  message: NormalizedMessage,
-  serverMessages: NormalizedMessage[],
-  realtimeMessages: NormalizedMessage[],
-): number {
-  const messageTime = readMessageTime(message);
-  let userCount = 0;
-
-  for (const candidate of [...serverMessages, ...realtimeMessages].sort(compareMessagesChronologically)) {
-    if (candidate.id === message.id) {
-      break;
-    }
-
-    const candidateTime = readMessageTime(candidate);
-    if (
-      messageTime !== null
-      && candidateTime !== null
-      && candidateTime > messageTime
-    ) {
-      break;
-    }
-
-    if (candidate.kind === 'text' && candidate.role === 'user') {
-      userCount++;
-    }
-  }
-
-  return Math.max(0, userCount - 1);
-}
-
-function findServerTurnRangeByOrdinal(
-  serverMessages: NormalizedMessage[],
-  turnOrdinal: number,
-): { start: number; end: number } | null {
-  let userCount = -1;
-  let start = -1;
-
-  for (let index = 0; index < serverMessages.length; index++) {
-    const message = serverMessages[index];
-    if (message.kind === 'text' && message.role === 'user') {
-      userCount++;
-      if (userCount === turnOrdinal) {
-        start = index;
-        break;
-      }
-    }
-  }
-
-  if (start < 0) {
-    return null;
-  }
-
-  let end = serverMessages.length;
-  for (let index = start + 1; index < serverMessages.length; index++) {
-    if (serverMessages[index].kind === 'text' && serverMessages[index].role === 'user') {
-      end = index;
-      break;
-    }
-  }
-
-  return { start, end };
-}
-
-/**
- * Shared body for `isAssistantTextEchoedInSameTurnOnServer` and
- * `isThinkingEchoedInSameTurnOnServer`: locate the same conversational turn
- * on the persisted server transcript and check whether it already carries a
- * row the given `matches` predicate accepts with identical trimmed content.
- */
-function isContentEchoedInSameTurnOnServer(
-  message: NormalizedMessage,
-  serverMessages: NormalizedMessage[],
-  realtimeMessages: NormalizedMessage[],
-  matches: (serverMessage: NormalizedMessage) => boolean,
-): boolean {
-  const content = (message.content || '').trim();
-  if (!content) {
-    return false;
-  }
-
-  const turnOrdinal = getUserTurnOrdinalBefore(message, serverMessages, realtimeMessages);
-  const turnRange = findServerTurnRangeByOrdinal(serverMessages, turnOrdinal);
-  if (!turnRange) {
-    return false;
-  }
-
-  return serverMessages
-    .slice(turnRange.start + 1, turnRange.end)
-    .some((serverMessage) => matches(serverMessage) && (serverMessage.content || '').trim() === content);
-}
-
-function isAssistantTextEchoedInSameTurnOnServer(
-  message: NormalizedMessage,
-  serverMessages: NormalizedMessage[],
-  realtimeMessages: NormalizedMessage[],
-): boolean {
-  return isContentEchoedInSameTurnOnServer(
-    message,
-    serverMessages,
-    realtimeMessages,
-    (serverMessage) => serverMessage.kind === 'text' && serverMessage.role === 'assistant',
-  );
-}
-
-/**
- * Живая строка ответа — всегда КУСОК того же ответа, который потом ляжет на
- * диск целиком. Поэтому сравнивать её с записью на диске по полному равенству
- * мало: при обрыве связи строка застывает на половине фразы, и рядом с ней
- * встаёт полный ответ с диска. Именно так 11.09.26 у Егора получилось
- * «с чем сравнивать.» отдельным сообщением, а следом — та же фраза целиком.
- *
- * Здесь кусок признаётся куском: если в этом же ходе на диске есть ответ,
- * внутри которого живая строка содержится, живую строку убираем. Для обычных
- * сохранённых ответов такое правило было бы опасно (короткая реплика могла бы
- * случайно оказаться внутри длинной), поэтому оно применяется ТОЛЬКО к живым
- * строкам потока и только начиная с восьми символов.
- */
-function isLiveFragmentOfServerReply(
-  message: NormalizedMessage,
-  serverMessages: NormalizedMessage[],
-  realtimeMessages: NormalizedMessage[],
-): boolean {
-  const fragment = (message.content || '').trim();
-  if (fragment.length < 8) {
-    return false;
-  }
-
-  const turnOrdinal = getUserTurnOrdinalBefore(message, serverMessages, realtimeMessages);
-  const turnRange = findServerTurnRangeByOrdinal(serverMessages, turnOrdinal);
-  if (!turnRange) {
-    return false;
-  }
-
-  return serverMessages
-    .slice(turnRange.start + 1, turnRange.end)
-    .some((serverMessage) => {
-      if (serverMessage.kind !== 'text' || serverMessage.role !== 'assistant') {
-        return false;
-      }
-      const full = (serverMessage.content || '').trim();
-      return full.length >= fragment.length && full.includes(fragment);
-    });
-}
-
-/**
- * Same idea as `isAssistantTextEchoedInSameTurnOnServer`, for a live thinking
- * block instead of the reply text. Persisted `thinking` rows carry no `role`.
- */
-function isThinkingEchoedInSameTurnOnServer(
-  message: NormalizedMessage,
-  serverMessages: NormalizedMessage[],
-  realtimeMessages: NormalizedMessage[],
-): boolean {
-  return isContentEchoedInSameTurnOnServer(
-    message,
-    serverMessages,
-    realtimeMessages,
-    (serverMessage) => serverMessage.kind === 'thinking',
-  );
-}
-
-/**
- * After `finalizeStreaming`, the client holds a synthetic assistant `text` row
- * while the sessions API soon returns the same reply with a different id.
- * Those sit back-to-back in merged order and look like duplicate bubbles until
- * A persisted-tail refresh reconciles realtime. Collapse same-text assistant rows and
- * stream_placeholder → text when content matches.
- */
-function dedupeAdjacentAssistantEchoes(merged: NormalizedMessage[]): NormalizedMessage[] {
-  const out: NormalizedMessage[] = [];
-  for (const m of merged) {
-    const prev = out[out.length - 1];
-    if (prev) {
-      if (prev.kind === 'stream_delta' && m.kind === 'text' && m.role === 'assistant') {
-        const ps = (prev.content || '').trim();
-        const ms = (m.content || '').trim();
-        if (ps.length > 0 && ps === ms) {
-          out[out.length - 1] = m;
-          continue;
-        }
-      }
-      if (prev.kind === 'thinking_delta' && m.kind === 'thinking') {
-        const ps = (prev.content || '').trim();
-        const ms = (m.content || '').trim();
-        if (ps.length > 0 && ps === ms) {
-          out[out.length - 1] = m;
-          continue;
-        }
-      }
-      if (m.kind === 'text' && m.role === 'assistant') {
-        // Сравниваем не с соседом, а с ближайшим предыдущим ответом, пропуская
-        // блоки размышлений.
-        //
-        // Дубль 11.09.26: один и тот же ответ стоял в ленте дважды, а между
-        // копиями — «Думал 4 с». Сосед у второй копии был размышлением, и
-        // проверка на повтор её не замечала. Разделять копии размышлением
-        // естественно: живая строка закрывается и уступает место записи с
-        // диска, а блок размышления встаёт между ними по времени.
-        //
-        // Ложное срабатывание почти исключено: совпасть должен ВЕСЬ текст
-        // ответа целиком, а между копиями — только размышления и ничего
-        // больше. Настоящий повтор такой формы не имеет.
-        //
-        // Дополнение того же дня: между копиями оказалось не только
-        // размышление, но и вызов команды — «Беру сессию этого разговора» /
-        // Bash / «Думал меньше секунды» / та же фраза снова. Пропускаем
-        // поэтому и служебные строки вызова тоже: они сами по себе ответом не
-        // являются. Планка в двадцать символов оставляет короткие реплики
-        // («Готово.», «Да.») в покое — их повтор может быть настоящим.
-        const ms = (m.content || '').trim();
-        if (ms.length >= 20) {
-          let i = out.length - 1;
-          while (
-            i >= 0
-            && (out[i].kind === 'thinking'
-              || out[i].kind === 'thinking_delta'
-              || out[i].kind === 'tool_use'
-              || out[i].kind === 'tool_result')
-          ) {
-            i -= 1;
-          }
-          const previousReply = i >= 0 ? out[i] : null;
-          if (
-            previousReply
-            && previousReply.kind === 'text'
-            && previousReply.role === 'assistant'
-            && ms === (previousReply.content || '').trim()
-          ) {
-            continue;
-          }
-        }
-      }
-      if (prev.kind === 'thinking' && m.kind === 'thinking') {
-        const ms = (m.content || '').trim();
-        if (ms.length > 0 && ms === (prev.content || '').trim()) {
-          continue;
-        }
-      }
-    }
-    out.push(m);
-  }
-  return out;
-}
-
-/**
- * After a server refresh, drop only the realtime rows the persisted transcript
- * already owns. Anything not yet on disk (common right after `complete`, while
- * JSONL indexing lags) stays in `realtimeMessages` so the chat pane never
- * flashes the empty "Continue your conversation" state.
- */
-function pruneRealtimeSupersededByServer(
-  serverMessages: NormalizedMessage[],
-  realtimeMessages: NormalizedMessage[],
-): NormalizedMessage[] {
-  if (realtimeMessages.length === 0) {
-    return realtimeMessages;
-  }
-
-  const serverIds = new Set(serverMessages.map((message) => message.id));
-  const reconciledRealtimeMessages = removeOptimisticUserEchoes(serverMessages, realtimeMessages);
-
-  return reconciledRealtimeMessages.filter((message) => {
-    if (serverIds.has(message.id)) {
-      return false;
-    }
-
-    if (message.kind === 'stream_delta' || message.id === `__streaming_${message.sessionId}`) {
-      if (isAssistantTextEchoedInSameTurnOnServer(message, serverMessages, realtimeMessages)) {
-        return false;
-      }
-      if (isLiveFragmentOfServerReply(message, serverMessages, realtimeMessages)) {
-        return false;
-      }
-      return true;
-    }
-
-    if (message.kind === 'thinking_delta' || message.id === `__thinking_${message.sessionId}`) {
-      if (isThinkingEchoedInSameTurnOnServer(message, serverMessages, realtimeMessages)) {
-        return false;
-      }
-      return true;
-    }
-
-    if (message.kind === 'text' && message.role === 'assistant') {
-      if (isAssistantTextEchoedInSameTurnOnServer(message, serverMessages, realtimeMessages)) {
-        return false;
-      }
-      if (isLongReplyAlreadyOnServer(message, serverMessages)) {
-        return false;
-      }
-      return true;
-    }
-
-    if (message.kind === 'thinking') {
-      if (isThinkingEchoedInSameTurnOnServer(message, serverMessages, realtimeMessages)) {
-        return false;
-      }
-      return true;
-    }
-
-    if (message.kind === 'text' && message.role === 'user') {
-      return true;
-    }
-
-    if (message.kind === 'tool_use' && message.toolId) {
-      if (serverMessages.some((serverMessage) => serverMessage.kind === 'tool_use' && serverMessage.toolId === message.toolId)) {
-        return false;
-      }
-    }
-
-    return true;
-  });
-}
-
-// Открыта наружу нарочно: это единственный шов, на котором проверяется склейка
-// ленты. Случаи из снимков Егора 11.09.26 (дубль через вызов команды и
-// оборванный кусок фразы) прогоняются через неё напрямую, без браузера.
-export function computeMerged(server: NormalizedMessage[], realtime: NormalizedMessage[]): NormalizedMessage[] {
-  if (realtime.length === 0) {
-    return dedupeAdjacentAssistantEchoes(server);
-  }
-  if (server.length === 0) {
-    return dedupeAdjacentAssistantEchoes(realtime);
-  }
-
-  // Сверка ровно одна, общая с обновлением ленты.
-  //
-  // Раньше здесь стояла своя, урезанная: живая строка выбрасывалась, только
-  // если её ОПОЗНАВАТЕЛЬНЫЙ НОМЕР уже встречался среди записей с диска. Но
-  // диск заводит ответу собственный номер, поэтому опознать по нему нельзя
-  // никогда — и живая копия оставалась. Дальше обе копии раскладывались по
-  // времени, между ними вставали вызов команды и блок размышлений, и проверка
-  // «повтор стоит вплотную» их уже не видела. Так у Егора 11.09.26 фраза
-  // «Лента не та — там нет моих ответов» встала в ленту дважды через Bash.
-  //
-  // Полная сверка (та же, что применяется при обновлении с сервера) смотрит на
-  // содержимое внутри одного хода, а не на номер, и снимает копию независимо
-  // от того, что оказалось между ними.
-  const extra = pruneRealtimeSupersededByServer(server, realtime);
-
-  if (extra.length === 0) {
-    return dedupeAdjacentAssistantEchoes(server);
-  }
-
-  // Interleave by timestamp so live rows stay with their turn instead of
-  // piling up at the bottom after every refresh.
-  return dedupeAdjacentAssistantEchoes(
-    [...server, ...extra].sort(compareMessagesChronologically),
-  );
 }
 
 /**
@@ -747,6 +439,7 @@ async function refreshLatestSlotFromServer(
   slot.serverMessages = nextServerMessages;
   slot.total = latestPage.total;
   slot.offset = nextServerMessages.length;
+  slot.tailDrift = 0;
   slot.hasMore = nextHasMore;
   slot.fetchedAt = Date.now();
   slot.realtimeMessages = pruneRealtimeSupersededByServer(
@@ -778,6 +471,14 @@ export function useSessionStore() {
     if (sessionId === activeSessionIdRef.current) {
       setTick(n => n + 1);
     }
+    // Диагностический ловец дублей ленты (снимок Егора 30.11.26) — сигнатуры
+    // пары уходят на сервер, см. dupeTelemetry.ts. Сам ловец отчитывается
+    // один раз на пару и не влияет на склейку.
+    const slot = storeRef.current.get(sessionId);
+    if (slot && slot.merged.length > 1) {
+      const provider = slot.merged.find((message) => message.provider)?.provider ?? 'unknown';
+      detectFeedDupe(sessionId, provider, slot.merged);
+    }
   }, []);
 
   const setActiveSession = useCallback((sessionId: string | null) => {
@@ -797,6 +498,27 @@ export function useSessionStore() {
   }, []);
 
   /**
+   * Обёртка над enqueueHistoryMutation: держит счётчик historyInFlight и
+   * будит рендер просматриваемого чата на переходах 0↔1 — индикатор
+   * «история догружается» показывает реальное состояние, а не таймер.
+   */
+  const trackedHistoryMutation = useCallback(<T,>(
+    sessionId: string,
+    operation: () => Promise<T>,
+  ): Promise<T> => {
+    const slot = getSlot(sessionId);
+    slot.historyInFlight += 1;
+    if (slot.historyInFlight === 1) notify(sessionId);
+    const done = () => {
+      slot.historyInFlight = Math.max(0, slot.historyInFlight - 1);
+      if (slot.historyInFlight === 0) notify(sessionId);
+    };
+    const result = enqueueHistoryMutation(slot, operation);
+    result.then(done, done);
+    return result;
+  }, [getSlot, notify]);
+
+  /**
    * Fetch messages from the provider sessions endpoint and populate serverMessages.
    *
    * Provider and project metadata are resolved server-side from `sessionId`.
@@ -814,7 +536,7 @@ export function useSessionStore() {
     slot.status = 'loading';
     notify(sessionId);
 
-    return enqueueHistoryMutation(slot, async () => {
+    return trackedHistoryMutation(sessionId, async () => {
       const { canRequest = () => true, ...requestOptions } = opts;
       if (!canRequest()) {
         slot.status = 'idle';
@@ -828,9 +550,11 @@ export function useSessionStore() {
         slot.total = data.total;
         slot.hasMore = data.hasMore;
         slot.offset = (requestOptions.offset ?? 0) + data.messages.length;
+        slot.tailDrift = 0;
         slot.transcriptMissing = Boolean(data.transcriptMissing);
         slot.fetchedAt = Date.now();
         slot.status = 'idle';
+        slot.errorKind = null;
         slot.realtimeMessages = pruneRealtimeSupersededByServer(
           slot.serverMessages,
           slot.realtimeMessages,
@@ -845,11 +569,12 @@ export function useSessionStore() {
       } catch (error) {
         console.error(`[SessionStore] fetch failed for ${sessionId}:`, error);
         slot.status = 'error';
+        slot.errorKind = classifyHistoryError(error);
         notify(sessionId);
         return slot;
       }
     });
-  }, [getSlot, notify]);
+  }, [getSlot, notify, trackedHistoryMutation]);
 
   /**
    * Load older (paginated) messages and prepend to serverMessages.
@@ -862,40 +587,34 @@ export function useSessionStore() {
     } = {},
   ) => {
     const slot = getSlot(sessionId);
-    return enqueueHistoryMutation(slot, async () => {
+    return trackedHistoryMutation(sessionId, async () => {
       let prependedCount = 0;
       let changed = false;
       const canRequest = opts.canRequest ?? (() => true);
       if (!slot.hasMore || !canRequest()) return { slot, prependedCount };
 
       try {
-        // A tail-relative offset can shift while JSONL is still growing. One
-        // bounded latest-page reconciliation realigns the cache, after which
-        // the older-page request is retried once with the new raw-row offset.
+        // Ранняя порция применяется с дедупликацией перекрытия: рост
+        // переписки во время запроса — норма живого чата, а не перезапись
+        // (applyOlderServerPage сворачивает перекрытие в tailDrift). Иначе
+        // в растущем чате каждая порция объявлялась «сдвигом» и выбрасывалась,
+        // и подгрузка умирала после нескольких пустых раундов (Егор, 30.11.26).
+        // Перезапись истории (rewind) по-прежнему идёт консервативным путём:
+        // одно выравнивание по хвосту и повтор.
         for (let attempt = 0; attempt < 2 && slot.hasMore; attempt++) {
           if (!canRequest()) break;
 
-          const cachedMessages = slot.serverMessages;
-          const expectedTotal = slot.total;
           const data = await requestSessionHistoryPage(sessionId, {
             limit: opts.limit ?? SESSION_MESSAGES_PAGE_SIZE,
             offset: slot.offset,
           });
-          const olderMerge = mergeOlderServerPage(cachedMessages, data.messages);
-          // Сдвигом считается только РОСТ счёта: переписку дописали, пока
-          // грузили. Уменьшение — это сервер сменил оценку на точное число
-          // (первая страница читает хвост файла и оценивает 335, следующая
-          // дочитывает файл до начала и считает 78); отсчёт от конца при этом
-          // не сдвигается. Раньше любое расхождение отбрасывало порцию, а
-          // перечитанная первая страница снова давала 335 — ранние сообщения
-          // не подгружались ни нажатием, ни прокруткой (Егор, 14.09.26).
-          const shiftedWhileFetching = (
-            data.total > expectedTotal
-            || olderMerge.overlapLength > 0
-            || !olderPagePrecedesCachedHistory(data.messages, cachedMessages)
-          );
+          const application = applyOlderServerPage({
+            cachedMessages: slot.serverMessages,
+            pageMessages: data.messages,
+            previousTailDrift: slot.tailDrift ?? 0,
+          });
 
-          if (shiftedWhileFetching) {
+          if (application.rejected) {
             if (attempt > 0 || !canRequest()) break;
             const latestResult = await refreshLatestSlotFromServer(
               sessionId,
@@ -908,11 +627,12 @@ export function useSessionStore() {
             continue;
           }
 
-          slot.serverMessages = olderMerge.messages;
+          slot.serverMessages = application.messages;
           slot.hasMore = data.hasMore;
           slot.total = data.total;
-          slot.offset = slot.serverMessages.length;
-          prependedCount = olderMerge.prependedCount;
+          slot.tailDrift = application.tailDrift;
+          slot.offset = application.offset;
+          prependedCount = application.prependedCount;
           if (data.tokenUsage !== undefined) {
             slot.tokenUsage = data.tokenUsage;
           }
@@ -929,7 +649,7 @@ export function useSessionStore() {
         return { slot, prependedCount };
       }
     });
-  }, [getSlot, notify]);
+  }, [getSlot, notify, trackedHistoryMutation]);
 
   /**
    * Append a realtime (WebSocket) message to the correct session slot.
@@ -984,7 +704,7 @@ export function useSessionStore() {
   ) => {
     const slot = getSlot(sessionId);
 
-    return enqueueHistoryMutation(slot, async () => {
+    return trackedHistoryMutation(sessionId, async () => {
       try {
         const result = await refreshLatestSlotFromServer(
           sessionId,
@@ -1000,7 +720,7 @@ export function useSessionStore() {
         return { slot, applied: false, changed: false, deferred: false, failed: failed.slice(0, 80) || 'error' };
       }
     });
-  }, [getSlot, notify]);
+  }, [getSlot, notify, trackedHistoryMutation]);
 
   /**
    * Update session status.
@@ -1012,11 +732,39 @@ export function useSessionStore() {
   }, [getSlot, notify]);
 
   /**
+   * Исход последнего хода чата (сервер: chat_subscribed.lastRun или живая
+   * рассылка run_terminal). Плашка «чем кончилось» читает его из слота.
+   */
+  const setRunOutcome = useCallback((sessionId: string, outcome: RunOutcome | null) => {
+    const slot = getSlot(sessionId);
+    if (slot.runOutcome?.status === outcome?.status
+      && slot.runOutcome?.error === outcome?.error
+      && slot.runOutcome?.finishedAt === outcome?.finishedAt) {
+      return;
+    }
+    slot.runOutcome = outcome;
+    notify(sessionId);
+  }, [getSlot, notify]);
+
+  /**
    * Check if a session's data is stale (>30s old).
    */
   const isStale = useCallback((sessionId: string) => {
     const slot = storeRef.current.get(sessionId);
     if (!slot) return true;
+    return Date.now() - slot.fetchedAt > STALE_THRESHOLD_MS;
+  }, []);
+
+  /**
+   * Устаревший хвост И отсутствие работы с историей в очереди/полёте.
+   * Авто-рефреши (реконнект сокета, внешние upsert) зовут это вместо голого
+   * isStale: пока запрос летит (на Devin — до ~20 с), fetchedAt ещё старый,
+   * и без этой проверки каждый триггер ставил бы следующий запрос.
+   */
+  const needsLatestRefresh = useCallback((sessionId: string) => {
+    const slot = storeRef.current.get(sessionId);
+    if (!slot) return true;
+    if (slot.historyInFlight > 0) return false;
     return Date.now() - slot.fetchedAt > STALE_THRESHOLD_MS;
   }, []);
 
@@ -1124,6 +872,19 @@ export function useSessionStore() {
   }, [notify]);
 
   /**
+   * Убрать из realtime-части ленты строки по условию — для снятия локальных
+   * служебных плашек (clientNotice), когда выяснилось, что они лгали.
+   */
+  const removeRealtimeWhere = useCallback((sessionId: string, predicate: (message: NormalizedMessage) => boolean) => {
+    const slot = getSlot(sessionId);
+    const next = slot.realtimeMessages.filter((message) => !predicate(message));
+    if (next.length === slot.realtimeMessages.length) return;
+    slot.realtimeMessages = next;
+    recomputeMergedIfNeeded(slot);
+    notify(sessionId);
+  }, [getSlot, notify]);
+
+  /**
    * Clear realtime messages for a session (e.g., after stream completes and server fetch catches up).
    */
   const clearRealtime = useCallback((sessionId: string) => {
@@ -1159,20 +920,23 @@ export function useSessionStore() {
     refreshLatestFromServer,
     setActiveSession,
     setStatus,
+    setRunOutcome,
     isStale,
+    needsLatestRefresh,
     updateStreaming,
     finalizeStreaming,
     updateThinkingStreaming,
     finalizeThinkingStreaming,
     clearRealtime,
+    removeRealtimeWhere,
     getMessages,
     getSessionSlot,
   }), [
     getSlot, has, fetchFromServer, fetchMore,
     appendRealtime, appendRealtimeBatch, refreshLatestFromServer,
-    setActiveSession, setStatus, isStale, updateStreaming, finalizeStreaming,
+    setActiveSession, setStatus, setRunOutcome, isStale, needsLatestRefresh, updateStreaming, finalizeStreaming,
     updateThinkingStreaming, finalizeThinkingStreaming,
-    clearRealtime, getMessages, getSessionSlot,
+    clearRealtime, removeRealtimeWhere, getMessages, getSessionSlot,
   ]);
 }
 

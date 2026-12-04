@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
 import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -38,13 +39,15 @@ const notify = (method, params) => process.stdout.write(JSON.stringify({ jsonrpc
 const request = (id, method, params) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\\n');
 
 let pendingPrompt = null; // msg.id of session/prompt waiting on permission
+let promptCount = 0; // сколько session/prompt получил этот процесс (для сценариев продолжения)
+let lockOnceDone = false; // DEVIN_LOCK_ONCE: замок держится только на первый session/load
 const finishPrompt = () => {
   if (!pendingPrompt) return;
   const { id, sid } = pendingPrompt;
   pendingPrompt = null;
   notify('session/update', { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'AFTER-PERMISSION' } } });
   respond(id, { stopReason: 'end_turn' });
-  setTimeout(() => process.exit(0), 50);
+  setTimeout(() => process.exit(0), 1000);
 };
 
 rl.on('line', (line) => {
@@ -67,14 +70,17 @@ rl.on('line', (line) => {
       respond(msg.id, { sessionId: 'devin-sess-1' });
       break;
     case 'session/load':
-      if (process.env.DEVIN_SESSION_LOCKED === '1') {
+      if (process.env.DEVIN_SESSION_LOCKED === '1' && !(process.env.DEVIN_LOCK_ONCE === '1' && lockOnceDone)) {
         // Живой ответ Devin 10.10.26: сессию держит процесс прошлого хода.
+        if (process.env.DEVIN_LOCK_ONCE === '1') lockOnceDone = true;
         if (process.env.DEVIN_TURN_LOG) fs.appendFileSync(process.env.DEVIN_TURN_LOG, JSON.stringify({ locked: true, xdg: process.env.XDG_DATA_HOME }) + '\\n');
-        process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, error: { code: -32015, message: "Session '" + msg.params.sessionId + "' is already open in another process (PID 291819). Close the other instance before opening it here.", data: { 'cognition.ai/errorKind': 'session_locked' } } }) + '\\n');
+        const lockPid = process.env.DEVIN_LOCK_PID || '291819';
+        process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, error: { code: -32015, message: "Session '" + msg.params.sessionId + "' is already open in another process (PID " + lockPid + "). Close the other instance before opening it here.", data: { 'cognition.ai/errorKind': 'session_locked' } } }) + '\\n');
         break;
       }
       // Replayed history MUST be muted by the runtime.
       notify('session/update', { sessionId: msg.params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'REPLAYED-OLD-TEXT' } } });
+      notify('session/update', { sessionId: msg.params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '## Как я понял задачу\\n\\nСейчас проверю данные.' } } });
       respond(msg.id, { sessionId: msg.params.sessionId });
       break;
     case 'session/set_mode':
@@ -84,11 +90,17 @@ rl.on('line', (line) => {
     case 'session/prompt': {
       if (process.env.DEVIN_HANG === '1') return; // never answer → abort test
       const sid = msg.params.sessionId;
+      promptCount += 1;
       // Подписка = credentials.toml под XDG_DATA_HOME процесса; «limited» — исчерпана.
       const credPath = require('node:path').join(process.env.XDG_DATA_HOME || '', 'devin', 'credentials.toml');
       const cred = fs.existsSync(credPath) ? fs.readFileSync(credPath, 'utf8') : '';
       if (process.env.DEVIN_TURN_LOG) {
         fs.appendFileSync(process.env.DEVIN_TURN_LOG, JSON.stringify({ xdg: process.env.XDG_DATA_HOME, cred: cred.trim(), methods: seen.map((m) => m.method) }) + '\\n');
+      }
+      if (process.env.DEVIN_REJECT_MODEL && process.argv.includes(process.env.DEVIN_REJECT_MODEL)) {
+        // Живой формат отказа модели (журнал 13.10.26, adaptive в чате с историей SWE-2): ошибка на prompt, до вывода.
+        process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, error: { code: -32013, message: 'Client error: Protocol error (invalid_argument): There is an issue with this request, please try a different model. (trace ID: 9074a8d8c7a08d1b)', data: { 'cognition.ai/retryable': true } } }) + '\\n');
+        return;
       }
       if (cred.includes('limited')) {
         // Живой формат лимита Devin (журнал cc2 09.10.26): ошибка на prompt, до вывода.
@@ -110,11 +122,81 @@ rl.on('line', (line) => {
         });
         return;
       }
+      if (process.env.DEVIN_INCOMPLETE === 'understanding') {
+        notify('session/update', { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '## Как я понял задачу\\n\\nСейчас проверю данные.' } } });
+        respond(msg.id, { stopReason: 'end_turn' });
+        setTimeout(() => process.exit(0), 1000);
+        return;
+      }
+      if (process.env.DEVIN_INCOMPLETE === 'recover') {
+        // Первый prompt обрывается статусом; каждое служебное продолжение
+        // доводит ход до результата.
+        if (promptCount === 1) {
+          notify('session/update', { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '## Как я понял задачу\\n\\nСейчас проверю данные.' } } });
+        } else {
+          notify('session/update', { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '## Ответ\\n\\nПроверка завершена, результат готов.' } } });
+        }
+        respond(msg.id, { stopReason: 'end_turn' });
+        setTimeout(() => process.exit(0), 1000);
+        return;
+      }
+      if (process.env.DEVIN_INCOMPLETE === 'pending_work') {
+        // Реальный обрыв twilight-ursinia (22.10): структурированный пересказ
+        // состояния, заканчивающийся объявленным своим шагом — раньше проходил
+        // эвристику как «полный» из-за списков.
+        if (promptCount === 1) {
+          notify('session/update', { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Где сейчас работа:\\n\\n- Ветка от develop, базовый контракт закоммичен.\\n- В дереве незакоммиченная правка парсера.\\n- Найденный риск: ложные отказы рождаются в intake.\\n- Автоотказ никуда не подключён.\\n- На проде не изменено ничего.\\n\\nДальше: дожму и закоммичу правку, затем разбор intake и прогон обработчика.' } } });
+        } else {
+          notify('session/update', { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '## Ответ\\n\\nПравка закоммичена, обработчик прогнан, всё проверено.' } } });
+        }
+        respond(msg.id, { stopReason: 'end_turn' });
+        setTimeout(() => process.exit(0), 1000);
+        return;
+      }
+      if (process.env.DEVIN_INCOMPLETE === 'same_incomplete_repeat') {
+        // Модель упорно повторяет тот же вопрос-разрешение — это её осознанный
+        // ответ, а не обрыв: один пинок, затем штатное завершение без ошибки.
+        notify('session/update', { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Состояние не изменилось. Продолжаю?' } } });
+        respond(msg.id, { stopReason: 'end_turn' });
+        setTimeout(() => process.exit(0), 1000);
+        return;
+      }
+      if (process.env.DEVIN_INCOMPLETE === 'tool_only') {
+        notify('session/update', { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Проверяю данные.' } } });
+        notify('session/update', { sessionId: sid, update: { sessionUpdate: 'tool_call', toolCallId: 'tc-incomplete', title: 'Read', kind: 'read' } });
+        respond(msg.id, { stopReason: 'end_turn' });
+        setTimeout(() => process.exit(0), 1000);
+        return;
+      }
+      if (process.env.DEVIN_INCOMPLETE === 'complete_after_status') {
+        notify('session/update', { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Сейчас проверю данные.\\n\\n## Ответ\\n\\nПроверка завершена, результат готов.' } } });
+        respond(msg.id, { stopReason: 'end_turn' });
+        setTimeout(() => process.exit(0), 1000);
+        return;
+      }
+      if (process.env.DEVIN_INCOMPLETE === 'late_final_chunk') {
+        notify('session/update', { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '## Как я понял задачу\\n\\nСейчас проверю данные.' } } });
+        respond(msg.id, { stopReason: 'end_turn' });
+        setTimeout(() => notify('session/update', { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '\\n\\n## Ответ\\n\\nПроверка завершена, результат готов.' } } }), 25);
+        setTimeout(() => process.exit(0), 150);
+        return;
+      }
+      if (process.env.DEVIN_INCOMPLETE === 'structured_answer') {
+        // Реалистичный ответ из проекта «Промпты»: разделы Логика, Готовый промпт,
+        // Возможные улучшения, Версия «Максимум» — без заголовков из старого whitelist.
+        notify('session/update', { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '## Логика\\n\\n- Прежний поиск был слишком узким.\\n- Новый поиск строится в два этапа.\\n\\n## Готовый промпт\\n\\nТы — исследователь рынка. Проведи глубокий поиск.\\n\\n## Возможные улучшения\\n\\n- Добавить фото волос.\\n- Указать бюджет.\\n\\n## Версия «Максимум»\\n\\nОсновной вариант уже максимальный для задачи.' } } });
+        respond(msg.id, { stopReason: 'end_turn' });
+        setTimeout(() => process.exit(0), 1000);
+        return;
+      }
       notify('session/update', { sessionId: sid, update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'thinking hard' } } });
       notify('session/update', { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'LIVE-REPLY' } } });
       notify('session/update', { sessionId: sid, update: { sessionUpdate: 'usage_update', used: 100, size: 200000 } });
-      respond(msg.id, { stopReason: 'end_turn', usage: { totalTokens: 42, inputTokens: 30, outputTokens: 12 } });
-      setTimeout(() => process.exit(0), 50);
+      const stopReason = process.env.DEVIN_INCOMPLETE === 'max_tokens'
+        ? 'max_tokens'
+        : process.env.DEVIN_INCOMPLETE === 'refusal' ? 'refusal' : 'end_turn';
+      respond(msg.id, { stopReason, usage: { totalTokens: 42, inputTokens: 30, outputTokens: 12 } });
+      setTimeout(() => process.exit(0), 1000);
       break;
     }
     default:
@@ -146,6 +228,7 @@ async function withFakeDevin(fn) {
   const previousCapture = process.env.DEVIN_RPC_CAPTURE;
   const previousHang = process.env.DEVIN_HANG;
   const previousPermTest = process.env.DEVIN_PERMISSION_TEST;
+  const previousIncomplete = process.env.DEVIN_INCOMPLETE;
   const previousRunsDir = process.env.CLOUDCLI_DEVIN_RUNS_DIR;
   const previousLiveRuns = process.env.CLOUDCLI_LIVE_RUNS_DIR;
   const previousDbPath = process.env.DATABASE_PATH;
@@ -177,6 +260,7 @@ async function withFakeDevin(fn) {
     if (previousCapture === undefined) delete process.env.DEVIN_RPC_CAPTURE; else process.env.DEVIN_RPC_CAPTURE = previousCapture;
     if (previousHang === undefined) delete process.env.DEVIN_HANG; else process.env.DEVIN_HANG = previousHang;
     if (previousPermTest === undefined) delete process.env.DEVIN_PERMISSION_TEST; else process.env.DEVIN_PERMISSION_TEST = previousPermTest;
+    if (previousIncomplete === undefined) delete process.env.DEVIN_INCOMPLETE; else process.env.DEVIN_INCOMPLETE = previousIncomplete;
     if (previousRunsDir === undefined) delete process.env.CLOUDCLI_DEVIN_RUNS_DIR; else process.env.CLOUDCLI_DEVIN_RUNS_DIR = previousRunsDir;
     if (previousLiveRuns === undefined) delete process.env.CLOUDCLI_LIVE_RUNS_DIR; else process.env.CLOUDCLI_LIVE_RUNS_DIR = previousLiveRuns;
     if (previousDbPath === undefined) delete process.env.DATABASE_PATH; else process.env.DATABASE_PATH = previousDbPath;
@@ -218,7 +302,163 @@ test('devin runtime: new session — handshake, session_created, streamed deltas
     const capture = JSON.parse(await readFile(process.env.DEVIN_RPC_CAPTURE, 'utf8'));
     const methods = capture.calls.map((c) => c.method);
     assert.deepEqual(methods.slice(0, 2), ['initialize', 'session/new']);
-    assert.deepEqual(capture.args, ['acp']);
+    // Пустая модель клампится в swe-2-high ещё до спауна — иначе Devin взял бы свой конфиг.
+    assert.deepEqual(capture.args, ['acp', '--model', 'swe-2-high']);
+  });
+});
+
+test('devin runtime: recoverable stalls auto-continue via a marked service prompt, then fail visibly', async () => {
+  for (const scenario of ['understanding', 'tool_only', 'max_tokens']) {
+    await withFakeDevin(async (tempRoot) => {
+      process.env.DEVIN_INCOMPLETE = scenario;
+      const writer = makeWriter();
+
+      await assert.rejects(() => devinRuntime.run(
+        'Original user request',
+        { cwd: tempRoot, sessionId: `app-incomplete-${scenario}` },
+        writer,
+        runtimeContext,
+      ));
+
+      const capture = JSON.parse(await readFile(process.env.DEVIN_RPC_CAPTURE, 'utf8'));
+      const prompts = capture.calls.filter((call) => call.method === 'session/prompt');
+      // Исходный запрос + не более двух служебных продолжений с меткой.
+      assert.equal(prompts.length, 3, `${scenario}: original prompt plus capped auto-continues`);
+      assert.equal(prompts[0].params.prompt[0].text, 'Original user request');
+      for (const continuation of prompts.slice(1)) {
+        assert.ok(
+          continuation.params.prompt[0].text.includes('cc2-auto-continue'),
+          `${scenario}: continuation prompt carries the service marker`,
+        );
+      }
+      assert.ok(
+        writer.messages.some((message) => message.kind === 'status' && /продолжаю автоматически/i.test(message.text || '')),
+        `${scenario}: a subtle auto-continue status is shown`,
+      );
+      assert.ok(writer.messages.some((message) => message.kind === 'error'), `${scenario}: error is visible`);
+      const completes = writer.messages.filter((message) => message.kind === 'complete');
+      assert.equal(completes.length, 1, `${scenario}: exactly one terminal complete`);
+      assert.equal(completes[0].exitCode, 1, `${scenario}: still-incomplete output is not success`);
+    });
+  }
+});
+
+test('devin runtime: waits for a final chunk delivered just after session/prompt resolves', async () => {
+  await withFakeDevin(async (tempRoot) => {
+    process.env.DEVIN_INCOMPLETE = 'late_final_chunk';
+    const writer = makeWriter();
+
+    await devinRuntime.run(
+      'Original user request',
+      { cwd: tempRoot, sessionId: 'app-late-final' },
+      writer,
+      runtimeContext,
+    );
+
+    const capture = JSON.parse(await readFile(process.env.DEVIN_RPC_CAPTURE, 'utf8'));
+    const prompts = capture.calls.filter((call) => call.method === 'session/prompt');
+    assert.equal(prompts.length, 1, 'late final output must not trigger a synthetic continuation');
+    assert.ok(writer.messages.some((message) => message.kind === 'stream_delta' && /Проверка завершена/.test(message.content || '')));
+    assert.ok(!writer.messages.some((message) => message.kind === 'error'));
+    const completes = writer.messages.filter((message) => message.kind === 'complete');
+    assert.equal(completes.length, 1);
+    assert.equal(completes[0].exitCode, 0);
+  });
+});
+
+test('devin runtime: refusal fails without any continuation prompt', async () => {
+  await withFakeDevin(async (tempRoot) => {
+    process.env.DEVIN_INCOMPLETE = 'refusal';
+    const writer = makeWriter();
+
+    await assert.rejects(() => devinRuntime.run(
+      'Original user request',
+      { cwd: tempRoot, sessionId: 'app-incomplete-refusal' },
+      writer,
+      runtimeContext,
+    ));
+
+    const capture = JSON.parse(await readFile(process.env.DEVIN_RPC_CAPTURE, 'utf8'));
+    const prompts = capture.calls.filter((call) => call.method === 'session/prompt');
+    assert.equal(prompts.length, 1, 'refusal: only the original prompt is sent');
+    assert.ok(writer.messages.some((message) => message.kind === 'error'));
+    const completes = writer.messages.filter((message) => message.kind === 'complete');
+    assert.equal(completes.length, 1);
+    assert.equal(completes[0].exitCode, 1);
+  });
+});
+
+test('devin runtime: a stalled first answer recovers via auto-continue without a visible user message', async () => {
+  await withFakeDevin(async (tempRoot) => {
+    process.env.DEVIN_INCOMPLETE = 'recover';
+    const writer = makeWriter();
+
+    await devinRuntime.run(
+      'Original user request',
+      { cwd: tempRoot, sessionId: 'app-recover' },
+      writer,
+      runtimeContext,
+    );
+
+    const capture = JSON.parse(await readFile(process.env.DEVIN_RPC_CAPTURE, 'utf8'));
+    const prompts = capture.calls.filter((call) => call.method === 'session/prompt');
+    assert.equal(prompts.length, 2, 'one continuation was needed');
+    assert.equal(prompts[0].params.prompt[0].text, 'Original user request');
+    assert.ok(prompts[1].params.prompt[0].text.includes('cc2-auto-continue'));
+    // В ленте нет реплики от имени человека — только статус и финальный текст.
+    assert.ok(!writer.messages.some((message) => message.role === 'user' && /продолж/i.test(message.content || '')));
+    assert.ok(writer.messages.some((message) => message.kind === 'status' && /продолжаю автоматически/i.test(message.text || '')));
+    assert.ok(!writer.messages.some((message) => message.kind === 'error'));
+    const completes = writer.messages.filter((message) => message.kind === 'complete');
+    assert.equal(completes.length, 1);
+    assert.equal(completes[0].exitCode, 0);
+  });
+});
+
+test('devin runtime: recap with declared own next step auto-continues (twilight-ursinia regression)', async () => {
+  await withFakeDevin(async (tempRoot) => {
+    process.env.DEVIN_INCOMPLETE = 'pending_work';
+    const writer = makeWriter();
+
+    await devinRuntime.run('Проверь телефоны в CRM', { cwd: tempRoot, sessionId: 'app-pending-work' }, writer, runtimeContext);
+
+    const capture = JSON.parse(await readFile(process.env.DEVIN_RPC_CAPTURE, 'utf8'));
+    const prompts = capture.calls.filter((call) => call.method === 'session/prompt');
+    assert.equal(prompts.length, 2, 'structured recap declaring own work must be continued');
+    assert.ok(prompts[1].params.prompt[0].text.includes('cc2-auto-continue'));
+    assert.ok(!writer.messages.some((message) => message.kind === 'error'));
+    const completes = writer.messages.filter((message) => message.kind === 'complete');
+    assert.equal(completes[0].exitCode, 0);
+  });
+});
+
+test('devin runtime: repeated identical pending tail ends the turn cleanly, no error', async () => {
+  await withFakeDevin(async (tempRoot) => {
+    process.env.DEVIN_INCOMPLETE = 'same_incomplete_repeat';
+    const writer = makeWriter();
+
+    await devinRuntime.run('Статус?', { cwd: tempRoot, sessionId: 'app-repeat-tail' }, writer, runtimeContext);
+
+    const capture = JSON.parse(await readFile(process.env.DEVIN_RPC_CAPTURE, 'utf8'));
+    const prompts = capture.calls.filter((call) => call.method === 'session/prompt');
+    assert.equal(prompts.length, 2, 'one auto-continue, then the deliberate answer stands');
+    assert.ok(!writer.messages.some((message) => message.kind === 'error'), 'conscious repeat is not a failure');
+    const completes = writer.messages.filter((message) => message.kind === 'complete');
+    assert.equal(completes[0].exitCode, 0);
+  });
+});
+
+test('devin runtime: a status followed by a result remains successful', async () => {
+  await withFakeDevin(async (tempRoot) => {
+    process.env.DEVIN_INCOMPLETE = 'complete_after_status';
+    const writer = makeWriter();
+
+    await devinRuntime.run('Original user request', { cwd: tempRoot, sessionId: 'app-complete-after-status' }, writer, runtimeContext);
+
+    assert.ok(!writer.messages.some((message) => message.kind === 'error'));
+    const completes = writer.messages.filter((message) => message.kind === 'complete');
+    assert.equal(completes.length, 1);
+    assert.equal(completes[0].exitCode, 0);
   });
 });
 
@@ -334,7 +574,11 @@ test('devin runtime: сессию держит прошлый ход — без 
       const writer = makeWriter();
       await devinRuntime.run('Hi', { cwd: tempRoot, sessionId: 'app-resume' }, writer, runtimeContext).catch(() => {});
 
-      assert.equal((await readTurns()).length, 1, 'одна попытка — другие подписки замок не снимут');
+      // Мёртвый держатель — зомби-замок: ретраим на одной и той же линии,
+      // подписки не перебираем (перебор замок не снимет, только штрафанёт их).
+      const turns = await readTurns();
+      assert.ok(turns.length >= 1 && turns.length <= 4, `ретраи внутри одной линии, а не перебор подписок: ${turns.length}`);
+      assert.equal(new Set(turns.map((t) => t.xdg)).size, 1, 'все попытки — на одной подписке');
       const errors = writer.messages.filter((m) => m.kind === 'error');
       assert.equal(errors.length, 1);
       assert.match(errors[0].content, /чат ещё занят/);
@@ -343,6 +587,39 @@ test('devin runtime: сессию держит прошлый ход — без 
       assert.equal(devinConnectionsDb.getById(spare.id).health_status, 'unknown');
     } finally {
       delete process.env.DEVIN_SESSION_LOCKED;
+      restoreLaneEnv();
+    }
+  });
+});
+
+test('devin runtime: session_locked сиротой — держателя добивают, сессия грузится без красной ошибки', async () => {
+  await withFakeDevin(async (tempRoot) => {
+    // Сирота: процесс с cmdline «devin acp …» жив, но в live-runs о нём ничего
+    // не известно (реальный кейс igor 12.11 — 29 отказов «ещё занят» подряд).
+    const { spawn } = await import('node:child_process');
+    const orphan = spawn('bash', ['-c', 'exec -a "devin acp x" sleep 60'], { stdio: 'ignore' });
+    await waitFor(() => {
+      try { process.kill(orphan.pid, 0); return true; } catch { return false; }
+    }, 5000, 'orphan pid alive');
+    process.env.DEVIN_SESSION_LOCKED = '1';
+    process.env.DEVIN_LOCK_ONCE = '1';
+    process.env.DEVIN_LOCK_PID = String(orphan.pid);
+    try {
+      const { readTurns } = await setupExhaustedLane(tempRoot, { hostSession: true });
+      const writer = makeWriter();
+      await devinRuntime.run('Hi', { cwd: tempRoot, sessionId: 'app-resume' }, writer, runtimeContext).catch(() => {});
+      const errors = writer.messages.filter((m) => m.kind === 'error');
+      assert.equal(errors.filter((m) => /чат ещё занят/.test(m.content)).length, 0,
+        'сироту не ждём и человеку не шлём «чат занят» — добиваем и грузим сессию');
+      await waitFor(() => {
+        try { process.kill(orphan.pid, 0); return false; } catch { return true; }
+      }, 5000, 'orphan killed');
+      assert.equal(writer.messages.filter((m) => m.kind === 'complete').length, 1);
+    } finally {
+      try { orphan.kill('SIGKILL'); } catch { /* уже добит */ }
+      delete process.env.DEVIN_SESSION_LOCKED;
+      delete process.env.DEVIN_LOCK_ONCE;
+      delete process.env.DEVIN_LOCK_PID;
       restoreLaneEnv();
     }
   });
@@ -366,6 +643,112 @@ test('devin runtime: model + permission mode are passed to the agent', async () 
     assert.equal(setMode?.params?.modeId, 'bypass');
     const setModel = capture.calls.find((c) => c.method === 'session/set_config_option');
     assert.equal(setModel?.params?.value, 'swe-2-max');
+  });
+});
+
+test('devin runtime: fusion-* and legacy MODEL_* ids are replaced by swe-2-high', async () => {
+  for (const forbidden of ['fusion-claude-opus-5-5-medium-sidekick-swe-2-medium', 'MODEL_GPT_5_2_LOW']) {
+    await withFakeDevin(async (tempRoot) => {
+      const writer = makeWriter();
+      await devinRuntime.run('Hi', {
+        cwd: tempRoot,
+        sessionId: `app-forbidden-${forbidden}`,
+        model: forbidden,
+        permissionMode: 'default',
+      }, writer, runtimeContext);
+
+      const capture = JSON.parse(await readFile(process.env.DEVIN_RPC_CAPTURE, 'utf8'));
+      assert.deepEqual(capture.args, ['acp', '--model', 'swe-2-high'], `model ${forbidden} must not reach the agent`);
+      const setModel = capture.calls.find((c) => c.method === 'session/set_config_option');
+      assert.equal(setModel?.params?.value, 'swe-2-high');
+    });
+  }
+});
+
+test('devin runtime: adaptive and ordinary catalog models are allowed and reach the agent as picked', async () => {
+  for (const picked of ['adaptive', 'claude-haiku-5-5-medium']) {
+    await withFakeDevin(async (tempRoot) => {
+      const writer = makeWriter();
+      await devinRuntime.run('Hi', {
+        cwd: tempRoot,
+        sessionId: `app-allowed-${picked}`,
+        model: picked,
+        permissionMode: 'default',
+      }, writer, runtimeContext);
+
+      const capture = JSON.parse(await readFile(process.env.DEVIN_RPC_CAPTURE, 'utf8'));
+      assert.deepEqual(capture.args, ['acp', '--model', picked]);
+      const setModel = capture.calls.find((c) => c.method === 'session/set_config_option');
+      assert.equal(setModel?.params?.value, picked);
+    });
+  }
+});
+
+test('devin runtime: model rejected with invalid_argument is retried once on swe-2-high, same subscription', async () => {
+  await withFakeDevin(async (tempRoot) => {
+    process.env.DEVIN_REJECT_MODEL = 'adaptive';
+    try {
+      const writer = makeWriter();
+      await devinRuntime.run('Hi', {
+        cwd: tempRoot,
+        sessionId: 'app-model-reject',
+        model: 'adaptive',
+        permissionMode: 'default',
+      }, writer, runtimeContext);
+
+      const capture = JSON.parse(await readFile(process.env.DEVIN_RPC_CAPTURE, 'utf8'));
+      assert.deepEqual(capture.args, ['acp', '--model', 'swe-2-high'], 'повтор идёт на swe-2-high');
+      const errors = writer.messages.filter((m) => m.kind === 'error');
+      assert.equal(errors.length, 0, 'человек не видит красной ошибки');
+      const notice = writer.messages.find((m) => m.kind === 'status' && String(m.text).includes('не приняла запрос'));
+      assert.ok(notice, 'в чате строка о повторе на другой модели');
+      assert.match(String(notice.text), /adaptive/);
+      assert.ok(writer.messages.some((m) => JSON.stringify(m).includes('LIVE-REPLY')), 'ответ пришёл');
+    } finally {
+      delete process.env.DEVIN_REJECT_MODEL;
+    }
+  });
+});
+
+test('devin runtime: swe-2-high rejected with invalid_argument is not retried — the error is shown', async () => {
+  await withFakeDevin(async (tempRoot) => {
+    process.env.DEVIN_REJECT_MODEL = 'swe-2-high';
+    try {
+      const writer = makeWriter();
+      await assert.rejects(() => devinRuntime.run('Hi', {
+        cwd: tempRoot,
+        sessionId: 'app-model-reject-default',
+        model: 'swe-2-high',
+        permissionMode: 'default',
+      }, writer, runtimeContext));
+      assert.ok(writer.messages.some((m) => m.kind === 'error'), 'ошибка показана');
+    } finally {
+      delete process.env.DEVIN_REJECT_MODEL;
+    }
+  });
+});
+
+test('devin runtime: /model, /fusion and /adaptive inside the chat are refused without starting the agent', async () => {
+  for (const forbidden of ['/model opus', '  /fusion', '/Adaptive']) {
+    await withFakeDevin(async (tempRoot) => {
+      const writer = makeWriter();
+      await devinRuntime.run(forbidden, { cwd: tempRoot, sessionId: `app-slash-${forbidden.trim()}` }, writer, runtimeContext);
+      const errors = writer.messages.filter((m) => m.kind === 'error');
+      const completes = writer.messages.filter((m) => m.kind === 'complete');
+      assert.equal(errors.length, 1, `${forbidden}: one error`);
+      assert.match(String(errors[0].content), /Смена модели Devin командой запрещена/);
+      assert.equal(completes.length, 1, `${forbidden}: exactly one complete`);
+      assert.equal(existsSync(process.env.DEVIN_RPC_CAPTURE), false, `${forbidden}: the agent must not have been started`);
+    });
+  }
+});
+
+test('devin runtime: an empty model is replaced by swe-2-high, not left to the agent config', async () => {
+  await withFakeDevin(async (tempRoot) => {
+    const writer = makeWriter();
+    await devinRuntime.run('Hi', { cwd: tempRoot, sessionId: 'app-nomodel-1', permissionMode: 'default' }, writer, runtimeContext);
+    const capture = JSON.parse(await readFile(process.env.DEVIN_RPC_CAPTURE, 'utf8'));
+    assert.deepEqual(capture.args, ['acp', '--model', 'swe-2-high']);
   });
 });
 
@@ -425,8 +808,11 @@ test('devin sessions normalizeMessage: ACP updates → NormalizedMessage', () =>
     { sessionUpdate: 'tool_call', toolCallId: 'tc1', title: 'Run command', kind: 'execute', rawInput: { command: 'ls' } },
     's1',
   );
-  assert.equal(tool[0].kind, 'tool_use');
-  assert.equal(tool[0].toolId, 'tc1');
+  // tool_call приходит парой: сначала stream_end закрывает открытый живой блок,
+  // потом сам tool_use — иначе стриминг сливается с вызовом инструмента.
+  assert.equal(tool[0].kind, 'stream_end');
+  assert.equal(tool[1].kind, 'tool_use');
+  assert.equal(tool[1].toolId, 'tc1');
 
   const toolDone = sessionsProvider.normalizeMessage(
     { sessionUpdate: 'tool_call_update', toolCallId: 'tc1', status: 'completed', content: [{ type: 'content', content: { type: 'text', text: 'done' } }] },
@@ -538,6 +924,73 @@ test('devin runtime: bypass auto-allows without touching the gateway', async () 
     const answer = capture.calls.find((c) => c.answer?.id === 900);
     assert.equal(answer?.answer.result.outcome.optionId, 'o-once', 'first allow_* picked');
   });
+});
+
+test('devin runtime: structured prompt answer is not marked incomplete', async () => {
+  await withFakeDevin(async () => {
+    process.env.DEVIN_INCOMPLETE = 'structured_answer';
+    const writer = makeWriter();
+    await devinRuntime.run('Сделай промпт для поиска паст', { cwd: '/tmp', sessionId: 'app-struct-1' }, writer, runtimeContext);
+
+    const completes = writer.messages.filter((m) => m.kind === 'complete');
+    assert.equal(completes.length, 1, 'exactly one complete');
+    assert.equal(completes[0].exitCode, 0, 'structured answer completes successfully');
+    assert.ok(!writer.messages.some((m) => m.kind === 'error'), 'no error for structured answer');
+  });
+});
+
+test('devin runtime: completeness classifier regression', async () => {
+  const { isIncompleteDevinResponse } = await import('@/shared/utils.js');
+
+  // Оригинальный случай: только «Как я понял задачу» + обещание.
+  assert.equal(isIncompleteDevinResponse('## Как я понял задачу\n\nСейчас проверю данные.', false), true);
+  assert.equal(isIncompleteDevinResponse('Сейчас поищу информацию и вернусь.', false), true);
+  assert.equal(isIncompleteDevinResponse('Сейчас поищу информацию и вернусь с результатами.', false), true);
+  assert.equal(isIncompleteDevinResponse('Сейчас проверю данные.', false), true);
+  assert.equal(isIncompleteDevinResponse('Ещё не готово, продолжаю работу.', false), true);
+
+  // Статус в начале, но результат ниже.
+  assert.equal(isIncompleteDevinResponse('Сейчас проверю данные.\n\n## Ответ\n\nПроверка завершена.', false), false);
+  assert.equal(isIncompleteDevinResponse('Сейчас проверю данные\n\n## Ответ\n\nГотово', false), false);
+
+  // Результирующие заголовки и структура должны считаться успехом.
+  assert.equal(isIncompleteDevinResponse('## Возможные улучшения\n- пункт 1\n- пункт 2', false), false);
+  assert.equal(isIncompleteDevinResponse('## Версия «Максимум»\nТекст.', false), false);
+  assert.equal(isIncompleteDevinResponse('## Готовый промпт\n```text\nпромпт\n```', false), false);
+  assert.equal(isIncompleteDevinResponse('## Сравнение\n| a | b |\n|---|---|', false), false);
+  assert.equal(isIncompleteDevinResponse('1. один\n2. два\n3. три', false), false);
+
+  // Инструмент без последующего текста — не завершение.
+  assert.equal(isIncompleteDevinResponse('Проверяю данные.', true, ''), true);
+  assert.equal(isIncompleteDevinResponse('Проверяю данные.', true, 'Вот ответ.'), false);
+
+  // Боевые обрывы 22.10 (twilight-ursinia): структура есть, но хвост объявляет
+  // свою работу или просит разрешения — такой финал недоделан.
+  assert.equal(isIncompleteDevinResponse(
+    'Обновил `agent.md`: описал изменения, отметил необходимость повторных тестов. `git diff --check` — без ошибок.\n\nДальше: дожму и закоммичу правку, затем разбор intake.',
+    true,
+    'Обновил `agent.md`: описал изменения, отметил необходимость повторных тестов. `git diff --check` — без ошибок.\n\nДальше: дожму и закоммичу правку, затем разбор intake.',
+  ), true);
+  assert.equal(isIncompleteDevinResponse(
+    'Где сейчас работа:\n- Ветка закоммичена.\n- Правка в дереве.\n- Риск найден.\n- Автоотказ не подключён.\n- На проде не изменено.\n\nДальше: дожму и закоммичу правку.',
+    false,
+  ), true);
+  assert.equal(isIncompleteDevinResponse('Состояние не изменилось. Ближайшее действие — перепрогнать selftest. Продолжаю?', false), true);
+  assert.equal(isIncompleteDevinResponse('## Ответ\n\nСделано почти всё. Осталось: закоммитить checkpoint и прогнать selftest.', false), true);
+
+  // Легальные финалы: шаги человеку / внешнему процессу — завершение, а не обрыв.
+  assert.equal(isIncompleteDevinResponse('## Ответ\n\n🟡 Готово частично.\n\n## Дальше\nНужно от вас: перезапуск службы — требует sudo.', false), false);
+  assert.equal(isIncompleteDevinResponse('## Дальше\nПо плану: сторож пришлёт результат проверки через 30 минут.', false), false);
+  assert.equal(isIncompleteDevinResponse('## Готово\nPR подготовлен к ревью, в прод не внедрено — решение за человеком, пришлите вердикт.', false), false);
+
+  // Реальный обрывный ответ из сессии sable-fragment (17.10.26) должен был
+  // считаться полноценным, а не ошибкой.
+  try {
+    const realText = await readFile('/tmp/sable-fragment-node41.txt', 'utf8');
+    assert.equal(isIncompleteDevinResponse(realText, false), false, 'real prompt answer should be complete');
+  } catch (err) {
+    if (err.code !== 'ENOENT') throw err;
+  }
 });
 
 test('devin supervisor: ход переживает разрыв клиента, запрос разрешения доезжает до нового', async () => {

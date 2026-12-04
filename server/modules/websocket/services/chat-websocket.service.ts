@@ -2,7 +2,7 @@ import path from 'node:path';
 
 import type { WebSocket } from 'ws';
 
-import { chatMessageQueueDb, sessionsDb, type StoredQueuedChatMessage } from '@/modules/database/index.js';
+import { chatMessageQueueDb, chatMessagesDb, chatRunsDb, devinConnectionsDb, sessionsDb, type StoredQueuedChatMessage } from '@/modules/database/index.js';
 import {
   getSurvivorPhase,
   getSurvivorProvider,
@@ -10,16 +10,22 @@ import {
   providerModelsService,
   resolveEffectiveProvider,
   stopSurvivor,
+  clampDevinModelForUser,
+  clampProjectProviderModel,
+  resolvePinnedSessionProvider,
+  describeDevinFailureForUser,
 } from '@/modules/providers/index.js';
 import { chatRunRegistry, onChatRunCompleted } from '@/modules/websocket/services/chat-run-registry.service.js';
 import {
   broadcastChatQueue,
   clearChatQueue,
   dispatchChatQueues,
+  failQueuedMessageNow,
   listChatQueue,
   queueChatMessage,
   removeChatQueueItem,
   reorderChatQueue,
+  returnClaimedToQueue,
   setQueuedChatMessageRunner,
   startChatQueueHeartbeat,
 } from '@/modules/websocket/services/chat-queue.service.js';
@@ -49,7 +55,7 @@ import type {
   RealtimeClientConnection,
 } from '@/shared/types.js';
 import type { ProviderAdoptedTurn, ProviderAdoptPayload, ProviderSteerPayload } from '@/shared/interfaces.js';
-import { isCodexAllowedForWebUser, isPlatformOwnerWebUser, OPEN_REGISTRATION, parseIncomingJsonObject, resolveScopedWorkingDirectory } from '@/shared/utils.js';
+import { createNormalizedMessage, isCodexAllowedForWebUser, isPlatformOwnerWebUser, OPEN_REGISTRATION, parseIncomingJsonObject, resolveScopedWorkingDirectory } from '@/shared/utils.js';
 import {
   getImageAssetsDirForUser,
   readRequestUserId,
@@ -64,10 +70,25 @@ import {
  * fact that SOME ceiling exists, and 5 is generous for one interactive user
  * while still bounding the worst case (raised from 3 to 5 on 16.09.26 - one
  * person routinely keeps 3+ chats busy; 8 GB server has room).
+ * Both ceilings read from env so the cap is tunable without a rebuild. The
+ * box owner gets a separate, higher ceiling: their chats are most of the
+ * interactive load, while the regular cap still bounds every other user's
+ * aggregate footprint on the shared instance (owner ceiling added 15.10.26).
  */
-const MAX_CONCURRENT_RUNS_PER_USER = 5;
+function parseConcurrentRunLimit(rawValue: string | undefined, fallback: number): number {
+  const parsed = Number.parseInt(rawValue ?? '', 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
 
+const MAX_CONCURRENT_RUNS_PER_USER = parseConcurrentRunLimit(process.env.CLOUDCLI_MAX_RUNS_PER_USER, 5);
+const OWNER_MAX_CONCURRENT_RUNS = parseConcurrentRunLimit(process.env.CLOUDCLI_OWNER_MAX_RUNS, 10);
 
+function maxConcurrentRunsForUser(userId: string | number): number {
+  const numericUserId = Number(userId);
+  return Number.isFinite(numericUserId) && isPlatformOwnerWebUser(numericUserId)
+    ? OWNER_MAX_CONCURRENT_RUNS
+    : MAX_CONCURRENT_RUNS_PER_USER;
+}
 
 /**
  * Trust boundary for client-supplied image attachments: chat.send options come
@@ -174,6 +195,73 @@ function sendProtocolError(
 
 /** Метка страницы, понимающей расписки и `server_capabilities` (src/contexts/WebSocketContext.tsx). */
 const CHAT_SEND_ACK_CAP = 'send-ack-1';
+/**
+ * Метка страницы, принимающей прикладной пинг `server_ping` (15.10.26).
+ *
+ * Протокольный ping/pong (heartbeat в websocket-server.service) для страницы
+ * невидим: браузер отвечает на него сам, JS кадра не получает. Поэтому живой
+ * с виду сокет на замёрзшем пути (смена сети, ТСПУ-«заморозка») страница не
+ * замечала, пока сама что-то не отправляла. Прикладной кадр раз в
+ * SERVER_PING_MS — это сигнал «путь жив», по которому сторож связи в
+ * WebSocketContext считает молчание.
+ */
+const SERVER_PING_CAP = 'server-ping-1';
+const SERVER_PING_MS = 25_000;
+/**
+ * Мягкий предел длины беседы: с этого числа ходов человеку в ленту уходит
+ * совет начать новый чат (аудит 13.11.26 — деградация сосредоточена в чатах
+ * на сотни ходов). Дальше напоминаем каждые STEP ходов.
+ */
+const SESSION_SOFT_TURN_LIMIT = 100;
+const SESSION_SOFT_TURN_STEP = 50;
+
+/**
+ * Совет «начните новый чат» на пороге длины беседы и дальше каждые
+ * SESSION_SOFT_TURN_STEP ходов. Идёт статусом в ленту текущего хода — попадает
+ * и человеку, и в историю. Ничего не блокирует: «мягкий» значит «предлагаем».
+ */
+function notifySessionSoftLimit(input: {
+  sessionId: string;
+  provider: LLMProvider;
+  providerSessionId: string | null;
+  writer: { send(data: unknown): void };
+}): void {
+  const priorTurns = chatRunsDb.countForSession(input.sessionId) - 1;
+  if (priorTurns < SESSION_SOFT_TURN_LIMIT || priorTurns % SESSION_SOFT_TURN_STEP !== 0) {
+    return;
+  }
+  input.writer.send(createNormalizedMessage({
+    provider: input.provider,
+    sessionId: input.providerSessionId,
+    kind: 'status',
+    text: `В этом чате уже ${priorTurns} ходов — длинные беседы отвечают заметно медленнее и чаще ломаются. Лучше продолжить в новом чате: напишите сюда «дай бриф для нового чата», агент соберёт короткое резюме — вставьте его первым сообщением новой беседы.`,
+  }));
+}
+
+/**
+ * Когда повторять сообщение после «Devin недоступен»: конец ближайшего
+ * cooldown среди годных каналов + минута запаса. Поле в базе — UTC-текст
+ * `datetime('now')` («YYYY-MM-DD HH:MM:SS»). Нет пауз — минутный бэкофф,
+ * дальше получаса — тоже минута: неизвестная пауза не должна стоять вечно.
+ */
+function devinOutageRetryAt(): number {
+  const now = Date.now();
+  let retryAt = now + 60_000;
+  try {
+    const ends = devinConnectionsDb
+      .list()
+      .filter((row) => row.enabled && row.health_status !== 'auth_failed' && row.cooldown_until)
+      .map((row) => Date.parse(`${String(row.cooldown_until).replace(' ', 'T')}Z`))
+      .filter((ts) => Number.isFinite(ts));
+    const earliest = Math.min(...ends);
+    if (Number.isFinite(earliest) && earliest > now && earliest <= now + 30 * 60_000) {
+      retryAt = earliest + 60_000;
+    }
+  } catch (error) {
+    console.error('[Chat] не смог посчитать конец cooldown Devin — повтор через минуту', error);
+  }
+  return retryAt;
+}
 
 function readSocketCaps(request: AuthenticatedWebSocketRequest): string[] {
   const rawUrl = (request as { url?: string }).url || '';
@@ -187,6 +275,34 @@ function readSocketCaps(request: AuthenticatedWebSocketRequest): string[] {
 function readRequiredSessionId(data: AnyRecord): string | null {
   const sessionId = typeof data.sessionId === 'string' ? data.sessionId.trim() : '';
   return sessionId.length > 0 ? sessionId : null;
+}
+
+/**
+ * Промпт человека — в собственную историю платформы (chat_messages) в момент
+ * приёма, до любого ответа провайдера. Страховка против транскрипта
+ * провайдера: SDK Codex 0.172 перестал писать user_message, и промпты
+ * исчезали из истории. Сбой записи не отменяет отправку — журнал страховочный.
+ */
+function recordAcceptedUserMessage(input: {
+  clientMessageId: string;
+  sessionId: string;
+  runId?: string | null;
+  provider: string;
+  userId: string | number | null;
+  content: string;
+}): void {
+  try {
+    chatMessagesDb.recordUserMessage({
+      clientMessageId: input.clientMessageId,
+      sessionId: input.sessionId,
+      runId: input.runId ?? null,
+      provider: input.provider,
+      userId: input.userId === null ? null : String(input.userId),
+      content: input.content,
+    });
+  } catch (error) {
+    console.error('[Chat] копия сообщения в chat_messages не записалась:', error instanceof Error ? error.message : error);
+  }
 }
 
 /**
@@ -237,7 +353,36 @@ async function handleChatSend(
     return;
   }
 
+  // Write-ahead сработал: раз сообщение доехало через сокет — серверная
+  // страховочная копия первого сообщения больше не нужна (иначе при
+  // открытии чата клиент отправил бы её повторно).
+  sessionsDb.clearPendingFirstMessage(sessionId);
+
   let provider = session.provider as LLMProvider;
+
+  // Чат привязанного проекта («Промпты»): человек выбрал другого помощника
+  // в меню моделей — options.provider. Сессия переключается с этого
+  // сообщения: новый мозг, честный значок, чат остаётся в списке вкладки
+  // (Егор 25.10.26). Только явный разрешённый выбор — случайное значение
+  // composer'а сессию не двигает.
+  const requestedProvider =
+    typeof (data.options as AnyRecord | undefined)?.provider === 'string'
+      ? (data.options as AnyRecord).provider.trim()
+      : null;
+  const pinnedSwitchTarget = resolvePinnedSessionProvider(
+    session.project_path,
+    provider,
+    requestedProvider,
+  );
+  const providerSwitched = Boolean(
+    pinnedSwitchTarget && dependencies.runtime.hasRuntime(pinnedSwitchTarget),
+  );
+  if (providerSwitched && pinnedSwitchTarget) {
+    sessionsDb.retargetSessionProvider(sessionId, pinnedSwitchTarget);
+    provider = pinnedSwitchTarget;
+    session.provider_session_id = null;
+  }
+
   if (!dependencies.runtime.hasRuntime(provider)) {
     sendProtocolError(ws, 'UNSUPPORTED_PROVIDER', `Provider "${provider}" is not available.`, sessionId, clientMessageId);
     return;
@@ -276,25 +421,35 @@ async function handleChatSend(
     return;
   }
 
-  if (OPEN_REGISTRATION && userId !== null && chatRunRegistry.countRunningRunsForUser(userId) >= MAX_CONCURRENT_RUNS_PER_USER) {
+  const userRunLimit = userId === null ? MAX_CONCURRENT_RUNS_PER_USER : maxConcurrentRunsForUser(userId);
+  if (OPEN_REGISTRATION && userId !== null && chatRunRegistry.countRunningRunsForUser(userId) >= userRunLimit) {
     sendProtocolError(
       ws,
       'TOO_MANY_CONCURRENT_RUNS',
-      `You already have ${MAX_CONCURRENT_RUNS_PER_USER} chats running at once. Wait for one to finish before starting another.`,
+      `You already have ${userRunLimit} chats running at once. Wait for one to finish before starting another.`,
       sessionId,
       clientMessageId,
       // Страница не выбрасывает такое сообщение, а держит в очереди и досылает,
       // когда место освободится (src/contexts/chatOutbox.ts, «ждёт места»).
-      { limit: MAX_CONCURRENT_RUNS_PER_USER },
+      { limit: userRunLimit },
     );
     return;
   }
 
   const clientOptions = (data.options ?? {}) as AnyRecord;
+  // options.provider — служебное поле выбора помощника в привязанном проекте,
+  // съедено выше; провайдер-рантайму оно не нужно.
+  delete clientOptions.provider;
   if (providerMigrated) {
     // Клиент прислал выбор для старого провайдера (модель/усилие Claude) —
     // Devin такие имена не знает, и ход упал бы на `--model claude-…`.
     delete clientOptions.model;
+    delete clientOptions.effort;
+  }
+  if (providerSwitched) {
+    // Явная смена помощника: модель сохраняется (это свежий выбор из меню
+    // нового провайдера), усилие сбрасывается — значения Claude чужому
+    // провайдеру не подходят.
     delete clientOptions.effort;
   }
   const command = typeof data.content === 'string' ? data.content : '';
@@ -305,6 +460,15 @@ async function handleChatSend(
     providerSessionId: session.provider_session_id,
     connection: ws,
     userId,
+    // Сообщение держим на ходу, пока оно не доехало до агента: сервер,
+    // погибший посреди сборки хода, возвращает его в очередь (requeue),
+    // иначе оно сгорало молча между «принято» и session/prompt.
+    pendingMessage: {
+      id: clientMessageId || `q_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`,
+      userId: userId === null ? null : String(userId),
+      content: command,
+      options: clientOptions,
+    },
   });
 
   if (!run && data.sendNow === true) {
@@ -313,6 +477,7 @@ async function handleChatSend(
     if (steered) {
       if (clientMessageId) {
         rememberAcceptedSend(sessionId, clientMessageId);
+        recordAcceptedUserMessage({ clientMessageId, sessionId, provider, userId, content: command });
         sendJson(ws, { kind: 'chat_send_ack', sessionId, clientMessageId, timestamp: new Date().toISOString() });
       }
       return;
@@ -338,6 +503,9 @@ async function handleChatSend(
       options: clientOptions,
     });
     console.log(`[Очередь чата] сообщение ${queueId} ждёт своего хода (чат ${sessionId})`);
+    // Копия в собственной истории платформы: сообщение принято — оно в
+    // chat_messages даже если ран ещё не начался (и даже если не начнётся).
+    recordAcceptedUserMessage({ clientMessageId: queueId, sessionId, provider, userId, content: command });
 
     if (clientMessageId) {
       // Расписка нужна и здесь: без неё телефон считает сообщение недошедшим и
@@ -354,6 +522,38 @@ async function handleChatSend(
     return;
   }
 
+  // Мягкий предел длины беседы (аудит 13.11.26: все таймауты загрузки и почти
+  // вся деградация — в чатах на сотни ходов). Не блокируем: на пороге и дальше
+  // каждые 50 ходов ленте уходит совет начать новый чат с кратким брифом —
+  // агент соберёт резюме, человек вставит его первым сообщением новой беседы.
+  try {
+    notifySessionSoftLimit({ sessionId, provider, providerSessionId: session.provider_session_id, writer: run.writer });
+  } catch (limitError) {
+    console.error('[Chat] проверка мягкого предела длины чата не сработала', limitError);
+  }
+
+  // Строка в очереди как write-ahead: до подтверждённой передачи prompt
+  // агенту (якорь) сообщение лежит в базе захваченным — падение сервера или
+  // хода вернёт его обходом очередей, а не потеряет (14.10.26). Захваченные
+  // строки обход не трогает и док не показывает — внешне ничего не меняется.
+  const pendingForWriteAhead = run.pendingMessage;
+  if (pendingForWriteAhead) {
+    try {
+      chatMessageQueueDb.appendClaimedLast({
+        id: pendingForWriteAhead.id,
+        sessionId,
+        userId: pendingForWriteAhead.userId,
+        content: pendingForWriteAhead.content,
+        options: pendingForWriteAhead.options,
+      });
+    } catch (writeAheadError) {
+      // Без строки сообщение держит только память хода — не лучший вариант,
+      // но ход запускать всё равно надо: ошибка записи не отменяет отправку.
+      const text = writeAheadError instanceof Error ? writeAheadError.message : String(writeAheadError);
+      console.error(`[Chat] write-ahead очереди не записался (чат ${sessionId}): ${text}`);
+    }
+  }
+
   // Расписка в получении — сразу, до обращения к провайдеру, который может
   // думать минуту. Пока её нет, телефон держит сообщение в очереди и
   // досылает (src/contexts/chatOutbox.ts). Номер запоминается ДО расписки:
@@ -361,6 +561,14 @@ async function handleChatSend(
   if (clientMessageId) {
     rememberAcceptedSend(sessionId, clientMessageId);
     console.log(`[Chat] принято сообщение ${clientMessageId} (чат ${sessionId})`);
+    recordAcceptedUserMessage({
+      clientMessageId: run.pendingMessage?.id ?? clientMessageId,
+      sessionId,
+      runId: run.runId,
+      provider,
+      userId,
+      content: command,
+    });
     sendJson(ws, {
       kind: 'chat_send_ack',
       sessionId,
@@ -436,6 +644,22 @@ async function steerIntoRunningTurn(input: {
 type StartedChatRun = NonNullable<ReturnType<typeof chatRunRegistry.startRun>>;
 
 /**
+ * Причина гибели хода словами человека. Devin-классы знают готовые
+ * формулировки (лимит, вход, замок); остальное обрезаем до первой строки —
+ * сырой хвост с trace id и журналом CLI человеку не помогает.
+ */
+function describeRunFailure(provider: LLMProvider, raw: string): string {
+  if (provider === 'devin') {
+    const human = describeDevinFailureForUser(raw);
+    if (human) {
+      return human;
+    }
+  }
+  const firstLine = raw.replace(/\(trace id:[\s\S]*$/i, '').split('\n').map((line) => line.trim()).filter(Boolean)[0] ?? '';
+  return (firstLine || 'Ход завершился ошибкой.').slice(0, 300);
+}
+
+/**
  * Ведёт один ход: разбирает настройки составителя, проверяет вложения и
  * отдаёт запрос провайдеру.
  *
@@ -454,7 +678,16 @@ async function runProviderTurn(input: {
   dependencies: ChatWebSocketDependencies;
 }): Promise<void> {
   const { run, sessionId, provider, userId, projectPath, content, clientOptions, dependencies } = input;
+  let turnError: string | null = null;
   const runtimeContext = resolveWebUserRuntimeContext(userId);
+  // Персональные белые списки (devin-model-policy): недопустимая для этого
+  // аккаунта модель приводится к разрешённой до записи на сессию и до
+  // передачи ходу провайдера — устаревший выбор или прямой вызов не сработают.
+  clientOptions.model = clampDevinModelForUser(provider, userId, clientOptions.model);
+  // Привязка проекта (project-provider-policy): у сессии вкладки «Промпты»
+  // провайдер уже claude, но composer мог прислать модель прошлого выбора
+  // ('swe-2-high') — она заменяется запасной моделью привязки.
+  clientOptions.model = clampProjectProviderModel(provider, projectPath, clientOptions.model);
   // Record what this turn runs with so reopening the session later restores the
   // same model and reasoning effort, and so the resume path has a
   // session-scoped model answer to use.
@@ -512,6 +745,11 @@ async function runProviderTurn(input: {
     claudeConfigDir: runtimeContext.claudeConfigDir ?? undefined,
     anthropicApiKey: runtimeContext.anthropicApiKey ?? undefined,
     isolateInheritedClaudeAuth: runtimeContext.isolateInheritedClaudeAuth || undefined,
+    // Рантайм отмечает, когда prompt реально попал к выживающему процессу
+    // (Devin — session/prompt записан в сокет супервизора, Codex — worker
+    // запущен, Claude — первое событие SDK). До якоря ход держит перезапуск,
+    // а при гашении сообщение возвращается в очередь.
+    onPromptAnchored: () => chatRunRegistry.markRunPromptAnchored(run),
   };
 
   try {
@@ -532,15 +770,71 @@ async function runProviderTurn(input: {
       })
       : null;
     if (adopted) {
+      // Сообщение ушло в уже живой выживающий процесс — ход заякорен.
+      chatRunRegistry.markRunPromptAnchored(run);
       console.log(`[Chat] сообщение передано живому процессу чата ${sessionId} (идёт фоновая работа)`);
       await adopted.done;
     } else {
       await dependencies.runtime.run(provider, content, runtimeOptions, run.writer);
     }
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    console.error(`[Chat] Provider runtime "${provider}" failed`, { sessionId, error: message });
+    turnError = error instanceof Error ? error.message : String(error);
+    console.error(`[Chat] Provider runtime "${provider}" failed`, { sessionId, error: turnError });
+    // Причина — в журнал хода и в плашку человеку: без неё ход «просто
+    // перестал» и страница после перезагрузки не знает, чем он кончился.
+    chatRunRegistry.noteRunFailure(run, describeRunFailure(provider, turnError));
   } finally {
+    // Строка очереди, которую вёз этот ход: доехала — снята с очереди на якоре
+    // (markRunPromptAnchored → markDelivered). Не доехала — возвращаем со
+    // счётчиком попыток, после потолка — видимая ошибка, а не тихая пропажа
+    // (потеря 14.10.26, три сообщения чата 13fa2cd9). Отмена человеком уже
+    // обнулила pendingMessage — отменённое не воскресаем.
+    const pending = run.pendingMessage;
+    if (pending && !run.promptAnchored) {
+      run.pendingMessage = null;
+      // Аутридж провайдера (все каналы Devin в cooldown/auth_failed) — это
+      // пауза сервиса, а не брак доставки: попытки не жжём и ждём до конца
+      // ближайшего cooldown, а не фиксированную минуту. Инцидент 06.11.26:
+      // сообщения дохли после 30 redispatch'ей подряд посреди суточной паузы.
+      const providerOutage = provider === 'devin' && /no usable connection|Devin недоступен/i.test(turnError ?? '');
+      const outcome = returnClaimedToQueue(
+        {
+          id: pending.id,
+          sessionId,
+          userId: pending.userId,
+          content: pending.content,
+          options: (pending.options ?? {}) as Record<string, unknown>,
+          createdAt: '',
+        },
+        turnError ?? 'ход завершился, не успев передать сообщение агенту',
+        providerOutage ? { notBefore: devinOutageRetryAt(), countAttempt: false } : undefined,
+      );
+      if (outcome === 'requeued') {
+        console.warn(`[Chat] сообщение ${pending.id} чата ${sessionId} не дошло до агента (${turnError ?? '?'}) — вернул в очередь`);
+        if (providerOutage) {
+          // Человеку — честный статус: не «ошибка», а «ждёт восстановления
+          // связи и уйдёт само». Строка в доке очереди видна и так, но лента —
+          // первое, куда смотрят.
+          broadcastJson({
+            kind: 'status',
+            sessionId,
+            provider,
+            text: 'Devin сейчас недоступен — сообщение останется в очереди и уйдёт само, когда связь восстановится. Ничего повторять не нужно.',
+            timestamp: new Date().toISOString(),
+          });
+        }
+      } else {
+        // Открытая вкладка видит сбой и в ленте: строка в доке очереди уже
+        // помечена ошибкой, но лента — первое, куда смотрит человек.
+        broadcastJson({
+          kind: 'error',
+          sessionId,
+          provider,
+          content: 'Сервер не смог передать сообщение агенту — оно осталось в очереди с ошибкой.',
+          timestamp: new Date().toISOString(),
+        });
+      }
+    }
     // Safety net: a runtime that crashed (or resolved) without emitting its
     // terminal `complete` would otherwise leave the session stuck in
     // "processing" forever on every connected client. Scoped to THIS run —
@@ -614,12 +908,15 @@ async function runQueuedChatMessage(
   const session = sessionsDb.getSessionById(sessionId);
   if (!session) {
     console.warn(`[Очередь чата] чат ${sessionId} не найден — сообщение ${message.id} отброшено`);
+    // Чата нет — и док показывать некуда: строку просто снимаем.
+    chatMessageQueueDb.markDelivered(message.id);
     return true;
   }
 
   let provider = session.provider as LLMProvider;
   if (!dependencies.runtime.hasRuntime(provider)) {
-    console.warn(`[Очередь чата] провайдер "${provider}" недоступен — сообщение ${message.id} отброшено`);
+    console.warn(`[Очередь чата] провайдер "${provider}" недоступен — сообщение ${message.id} помечено ошибкой`);
+    failQueuedMessageNow(message, `провайдер "${provider}" недоступен`);
     return true;
   }
 
@@ -635,19 +932,21 @@ async function runQueuedChatMessage(
       providerMigrated = true;
       session.provider_session_id = null;
     } else {
-      console.warn(`[Очередь чата] пользователь ${String(userId)} не вошёл в Claude и не добавил ключ — сообщение ${message.id} отброшено`);
+      console.warn(`[Очередь чата] пользователь ${String(userId)} не вошёл в Claude и не добавил ключ — сообщение ${message.id} помечено ошибкой`);
+      failQueuedMessageNow(message, 'нет доступа к Claude (вход или ключ в «Настройки → Агенты»)');
       return true;
     }
   }
 
   if (provider === 'codex' && !isCodexAllowedForWebUser(userId)) {
-    console.warn(`[Очередь чата] Codex недоступен пользователю ${String(userId)} — сообщение ${message.id} отброшено`);
+    console.warn(`[Очередь чата] Codex недоступен пользователю ${String(userId)} — сообщение ${message.id} помечено ошибкой`);
+    failQueuedMessageNow(message, 'Codex недоступен этому пользователю');
     return true;
   }
 
   // Предел одновременных чатов: место освободится — строку заберёт следующий
   // обход очередей, поэтому здесь именно «вернуть в очередь», а не «отбросить».
-  if (OPEN_REGISTRATION && userId !== null && chatRunRegistry.countRunningRunsForUser(userId) >= MAX_CONCURRENT_RUNS_PER_USER) {
+  if (OPEN_REGISTRATION && userId !== null && chatRunRegistry.countRunningRunsForUser(userId) >= maxConcurrentRunsForUser(userId)) {
     return false;
   }
 
@@ -657,12 +956,34 @@ async function runQueuedChatMessage(
     providerSessionId: session.provider_session_id,
     connection: broadcastConnection(provider),
     userId,
+    // Тот же якорь, что у прямой отправки: снятая с очереди строка уже не в
+    // базе — до доставки prompt агенту её держит ход, а при гашении сервера
+    // вернёт в очередь.
+    pendingMessage: {
+      id: message.id,
+      userId: message.userId === null ? null : String(message.userId),
+      content: message.content,
+      options: (message.options ?? {}) as AnyRecord,
+    },
   });
   if (!run) {
     return false;
   }
 
-  const clientOptions = (message.options ?? {}) as AnyRecord;
+  // Тот же мягкий предел длины, что при прямой отправке: снятое с очереди
+  // сообщение запускает ход точно так же.
+  try {
+    notifySessionSoftLimit({ sessionId, provider, providerSessionId: session.provider_session_id, writer: run.writer });
+  } catch (limitError) {
+    console.error('[Очередь чата] проверка мягкого предела длины чата не сработала', limitError);
+  }
+
+  // Копия: `message.options` — тот же объект, что у pendingMessage, а там
+  // живут служебные ключи доставки (__redispatch, __notBefore) — из копии
+  // их убираем, чтобы провайдеру служебное не уезжало, из записи — не стираем.
+  const clientOptions = { ...((message.options ?? {}) as AnyRecord) };
+  delete clientOptions.__redispatch;
+  delete clientOptions.__notBefore;
   if (providerMigrated) {
     // Модель/усилие в сообщении выбраны под старый провайдер — Devin их не знает.
     delete clientOptions.model;
@@ -737,9 +1058,17 @@ export function initChatQueueDispatch(dependencies: ChatWebSocketDependencies): 
   onChatRunCompleted(() => {
     dispatchChatQueues();
   });
-  // Перезапуск сайта (выкатка, перезагрузка) не должен задерживать очередь:
-  // ход, за которым она стояла, к этому моменту уже оборван.
-  dispatchChatQueues();
+  // Захваты прошлого процесса: его держатели мертвы, а строки обязаны доехать.
+  // Снимаем их до первого обхода — иначе строки висели бы невидимками.
+  const released = chatMessageQueueDb.releaseAllClaims();
+  if (released > 0) {
+    console.warn(`[Очередь чата] снято ${released} захват(а/ов) прошлого процесса — строки вернулись в очередь`);
+  }
+  // Перезапуск сайта (выкатка, перезагрузка) не должен задерживать очередь,
+  // но и подхват выживших агентов ещё не закончился: обход отсюда снимал
+  // строку до того, как isSurvivorRunning узнал о держателе сессии, — запуск
+  // упирался в session_locked и сообщение сгорало (потеря 14.10.26). Первый
+  // обход делает index.ts ПОСЛЕ adoptSurvivors, до него — раз в минуту сторож.
   startChatQueueHeartbeat();
 }
 
@@ -766,6 +1095,24 @@ async function handleChatAbort(
   }
 
   const run = chatRunRegistry.getRun(sessionId);
+  // Человек нажал «остановить» ДО того, как prompt доехал до агента: сообщение
+  // не воскрешать — снимаем его и с хода, и со строки очереди, и из журнала
+  // хода, иначе обход отправил бы «отменённое» снова.
+  if (run && run.status === 'running' && !run.promptAnchored && run.pendingMessage) {
+    const cancelled = run.pendingMessage;
+    run.pendingMessage = null;
+    try {
+      chatMessageQueueDb.remove(sessionId, cancelled.id);
+    } catch (error) {
+      const text = error instanceof Error ? error.message : String(error);
+      console.error(`[Chat] остановка хода ${sessionId}: не удалось снять сообщение ${cancelled.id} с очереди: ${text}`);
+    }
+    try {
+      chatRunsDb.clearPending(run.runId);
+    } catch {
+      // журнал не написался — сверка при старте подчистит
+    }
+  }
   // Агент пережил перезапуск сайта: канала к нему у сервера нет, остановить
   // можно только сигналом процессу.
   if ((!run || run.status !== 'running') && isSurvivorRunning(sessionId)) {
@@ -789,6 +1136,7 @@ async function handleChatAbort(
     return;
   }
 
+  chatRunRegistry.markAbortRequested(sessionId);
   const success = await dependencies.runtime.abort(run.provider, sessionId);
 
   chatRunRegistry.completeRun(sessionId, {
@@ -871,6 +1219,27 @@ function handleChatSubscribe(
       ? getSurvivorPhase(sessionId)
       : null;
 
+    // Чем кончился последний ход — вкладке, открывшей чат после конца:
+    // живые события исхода ушли в сокет, которого могло уже не быть
+    // (iOS убивает страницу в фоне), а журнал chat_runs терминальный
+    // исход держит всегда. Показываем только неуспех — «завершился
+    // нормально» баннером не нужен.
+    let lastRun: Record<string, unknown> | null = null;
+    if (!isProcessing) {
+      try {
+        const finished = chatRunsDb.latestFinishedForSession(sessionId);
+        if (finished && finished.status !== 'completed') {
+          lastRun = {
+            status: finished.status,
+            error: finished.error,
+            finishedAt: finished.finishedAt,
+          };
+        }
+      } catch {
+        // журнал не читается — работе подписки это не мешает
+      }
+    }
+
     sendJson(ws, {
       kind: 'chat_subscribed',
       sessionId,
@@ -880,6 +1249,7 @@ function handleChatSubscribe(
       lastSeq: run?.lastSeq ?? 0,
       runStartedAt: run?.startedAt ?? null,
       pendingPermissions,
+      lastRun,
       // Очередь приходит вместе с состоянием чата: вкладка её только
       // показывает, хранит и отправляет сервер.
       queue: listChatQueue(sessionId),
@@ -923,14 +1293,29 @@ async function handleChatQueueSendNow(
     // Уже ушло (второе нажатие, другое устройство, конец хода) — делать нечего.
     return;
   }
+  if (item.claimedAt) {
+    // Строку уже везёт ход — «Сейчас» не нужно, она и так в пути.
+    return;
+  }
+  if (item.state === 'failed') {
+    // «Сейчас» на отказавшей строке — это ручной повтор: ошибку стираем,
+    // строка снова обычная ждущая.
+    chatMessageQueueDb.markQueued(item.id);
+  }
 
   if (!chatRunRegistry.isProcessing(sessionId)) {
-    reorderChatQueue(sessionId, [id, ...queue.filter((entry) => entry.id !== id).map((entry) => entry.id)]);
+    reorderChatQueue(sessionId, [id, ...queue.filter((entry) => entry.id !== id && !entry.claimedAt).map((entry) => entry.id)]);
     dispatchChatQueues();
     return;
   }
 
-  removeChatQueueItem(sessionId, id);
+  // Захватываем строку ДО передачи: пока идёт передача, ход может закончиться,
+  // и обход очереди отправил бы ту же строку второй раз. Не получилось —
+  // захват возвращается, человеку объясняем.
+  if (!chatMessageQueueDb.claim(id)) {
+    return;
+  }
+  broadcastChatQueue(sessionId);
   let steered = false;
   try {
     steered = await steerIntoRunningTurn({
@@ -945,11 +1330,14 @@ async function handleChatQueueSendNow(
     console.error('[Очередь чата] «отправить сейчас» не удалось', { sessionId, error: message });
   }
   if (steered) {
+    // Сообщение уже в идущем ходе — та же подтверждённая доставка, что и якорь.
+    chatMessageQueueDb.markDelivered(id);
+    broadcastChatQueue(sessionId);
     console.log(`[Очередь чата] сообщение ${id} отправлено в идущий ход (чат ${sessionId})`);
     return;
   }
 
-  chatMessageQueueDb.pushFront(item);
+  chatMessageQueueDb.releaseClaim(id);
   broadcastChatQueue(sessionId);
   // Ход мог закончиться, пока шла попытка: тогда строка уйдёт обычным путём.
   dispatchChatQueues();
@@ -1051,7 +1439,9 @@ export function handleChatConnection(
   request: AuthenticatedWebSocketRequest,
   dependencies: ChatWebSocketDependencies
 ): void {
-  console.log('[INFO] Chat WebSocket connected');
+  const ua = String(request.headers?.['user-agent'] ?? '');
+  const uaShort = /iPhone/.test(ua) ? 'iPhone' : /Mac/.test(ua) ? 'Mac' : /Android/.test(ua) ? 'Android' : ua.slice(0, 40) || '?';
+  console.log(`[INFO] Chat WebSocket connected ua=${uaShort}`);
   connectedClients.add(ws);
   // Первым делом — что умеет этот сервер. Страница досылает сообщения только
   // серверу, который расписывается в получении и узнаёт повторы; со старым
@@ -1059,8 +1449,25 @@ export function handleChatConnection(
   // Шлём только странице, которая сама сказала, что понимает это событие
   // (`caps` в адресе подключения): старая страница вывела бы незнакомое
   // событие в ленту строкой.
-  if (readSocketCaps(request).includes(CHAT_SEND_ACK_CAP)) {
-    sendJson(ws, { kind: 'server_capabilities', chatSendAck: true });
+  const socketCaps = readSocketCaps(request);
+  if (socketCaps.includes(CHAT_SEND_ACK_CAP)) {
+    sendJson(ws, { kind: 'server_capabilities', chatSendAck: true, serverPingMs: SERVER_PING_MS });
+  }
+
+  // Прикладной пинг, видимый странице — только ей (кадр `server_ping`):
+  // протокольный ping браузер проглатывает молча, и страница не может
+  // отличить живой сокет от замёрзшего в пути. Шлём только заявившим
+  // `server-ping-1`: старая страница показала бы кадр в ленте строкой.
+  let appPingTimer: ReturnType<typeof setInterval> | null = null;
+  if (socketCaps.includes(SERVER_PING_CAP)) {
+    appPingTimer = setInterval(() => {
+      try {
+        sendJson(ws, { kind: 'server_ping', timestamp: new Date().toISOString() });
+      } catch {
+        // сокет умер между проверкой состояния и отправкой — сторож приберёт
+      }
+    }, SERVER_PING_MS);
+    appPingTimer.unref?.();
   }
 
   const userId = readRequestUserId(request);
@@ -1099,6 +1506,11 @@ export function handleChatConnection(
         case 'chat.queue.sendNow':
           await handleChatQueueSendNow(ws, data, dependencies);
           return;
+        case 'ping':
+          // Проба связи от сторожа страницы: любой ответ доказывает, что
+          // сокет жив. `server_pong` — чтобы отличать от других кадров.
+          sendJson(ws, { kind: 'server_pong', timestamp: new Date().toISOString() });
+          return;
         default:
           sendProtocolError(ws, 'UNKNOWN_MESSAGE_TYPE', `Unknown message type "${messageType}".`);
           return;
@@ -1115,7 +1527,11 @@ export function handleChatConnection(
   // на iPhone не оставлял следа — этот код один из немногих признаков.
   const openedAt = Date.now();
   ws.on('close', (code: number) => {
-    console.log(`[INFO] Chat client disconnected code=${code} livedSec=${Math.round((Date.now() - openedAt) / 1000)}`);
+    console.log(`[INFO] Chat client disconnected code=${code} livedSec=${Math.round((Date.now() - openedAt) / 1000)} ua=${uaShort}`);
+    if (appPingTimer) {
+      clearInterval(appPingTimer);
+      appPingTimer = null;
+    }
     connectedClients.delete(ws);
   });
 }

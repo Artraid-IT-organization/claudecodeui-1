@@ -6,6 +6,11 @@ import { providerAuthService } from '@/modules/providers/services/provider-auth.
 import { providerCapabilitiesService } from '@/modules/providers/services/provider-capabilities.service.js';
 import { providerMcpService } from '@/modules/providers/services/mcp.service.js';
 import { providerModelsService } from '@/modules/providers/services/provider-models.service.js';
+import {
+  applyDevinModelAllowlistToCatalog,
+  assertDevinModelCatalogWritable,
+  clampDevinModelForUser,
+} from '@/modules/providers/services/devin-model-policy.js';
 import { providerTokenUsageService } from '@/modules/providers/services/provider-token-usage.service.js';
 import { providerSkillsService } from '@/modules/providers/services/skills.service.js';
 import { sessionConversationsSearchService } from '@/modules/providers/services/session-conversations-search.service.js';
@@ -26,6 +31,7 @@ import {
   AppError,
   asyncHandler,
   createApiSuccessResponse,
+  isDevinCliInstalled,
   isPlatformOwnerWebUser,
   normalizeServerScope,
   OPEN_REGISTRATION,
@@ -387,11 +393,20 @@ const isDevinSessionRowVisible = (row: { account_dir?: string | null; initiated_
   return row.account_dir != null && row.account_dir === getActiveAccountDir();
 };
 
-// Админка каналов — строго владельцу; идёт первой, чтобы /devin/connections
-// не перехватывался общим правилом ниже.
-router.use('/devin/connections', (_req: Request, _res: Response, next: express.NextFunction) => {
+// Админка каналов (создание/правка/удаление/креды) — строго владельцу; идёт
+// первой, чтобы /devin/connections не перехватывался общим правилом ниже.
+// Чтение списка — всем пользователям: сотрудник видит состояние подписок
+// («лимит до …») и переключается сам, как владелец (решение владельца
+// 03.12.26 — скрытие состояния подписок мешало контролировать ситуацию;
+// до этого список был owner-only и меню сотрудника сворачивалось в одну
+// обобщённую строку «корпоративный»). Секретов в выдаче нет — toView
+// отдаёт метаданные и здоровье, креды лежат в файлах каналов.
+router.use('/devin/connections', (req: Request, _res: Response, next: express.NextFunction) => {
   try {
-    assertDevinAdminAccess();
+    const isCollectionRead = req.method === 'GET' && (req.path === '/' || req.path === '');
+    if (!isCollectionRead) {
+      assertDevinAdminAccess();
+    }
     next();
   } catch (error) {
     next(error);
@@ -687,7 +702,20 @@ router.get(
   '/:provider/models',
   asyncHandler(async (req: Request, res: Response) => {
     const provider = parseProvider(req.params.provider);
-    const models = await providerModelsService.getProviderModels(provider);
+    // No Devin CLI on this host (a selfhost copy) — no model catalog, so the
+    // picker hides the Devin tab exactly as it does for guests.
+    if (provider === 'devin' && !isDevinCliInstalled()) {
+      throw new AppError('Devin CLI is not installed on this server.', {
+        code: 'PROVIDER_NOT_INSTALLED',
+        statusCode: 404,
+      });
+    }
+    // Персональные белые списки: ограниченный аккаунт видит только свои модели.
+    const models = applyDevinModelAllowlistToCatalog(
+      provider,
+      getRequestRuntimeContext()?.userId,
+      await providerModelsService.getProviderModels(provider),
+    );
     res.json(createApiSuccessResponse({ provider, models }));
   }),
 );
@@ -696,6 +724,7 @@ router.post(
   '/:provider/models',
   asyncHandler(async (req: Request, res: Response) => {
     const provider = parseProvider(req.params.provider);
+    assertDevinModelCatalogWritable(provider, getRequestRuntimeContext()?.userId);
     const input = parseCustomProviderModelPayload(req.body);
     const result = await providerModelsService.createCustomModel(provider, input);
     res.status(201).json(createApiSuccessResponse({ provider, ...result }));
@@ -706,6 +735,7 @@ router.patch(
   '/:provider/models/:recordId',
   asyncHandler(async (req: Request, res: Response) => {
     const provider = parseProvider(req.params.provider);
+    assertDevinModelCatalogWritable(provider, getRequestRuntimeContext()?.userId);
     const recordId = parseModelRecordId(req.params.recordId);
     const input = parseCustomProviderModelPayload(req.body);
     const result = await providerModelsService.updateCustomModel(provider, recordId, input);
@@ -717,6 +747,7 @@ router.delete(
   '/:provider/models/:recordId',
   asyncHandler(async (req: Request, res: Response) => {
     const provider = parseProvider(req.params.provider);
+    assertDevinModelCatalogWritable(provider, getRequestRuntimeContext()?.userId);
     const recordId = parseModelRecordId(req.params.recordId);
     const result = await providerModelsService.deleteCustomModel(provider, recordId);
     res.json(createApiSuccessResponse({ provider, ...result }));
@@ -737,6 +768,7 @@ router.get(
     const result = await providerModelsService.resolveSessionModel(provider, {
       sessionId,
       requestedModel,
+      userId: getRequestRuntimeContext()?.userId,
     });
     res.json(createApiSuccessResponse(result));
   }),
@@ -747,7 +779,8 @@ router.post(
   asyncHandler(async (req: Request, res: Response) => {
     const provider = parseProvider(req.params.provider);
     const sessionId = parseSessionId(req.params.sessionId);
-    const model = parseSessionModelPayload(req.body);
+    const requestedModel = parseSessionModelPayload(req.body);
+    const model = clampDevinModelForUser(provider, getRequestRuntimeContext()?.userId, requestedModel) ?? requestedModel;
     const stored = providerModelsService.setSessionModel(provider, sessionId, model);
     // A session row only exists once the gateway has allocated one. Report the
     // selection back either way so the client can hold it until the first send.
@@ -906,6 +939,21 @@ router.post(
   }),
 );
 
+/**
+ * Страховочная копия первого сообщения (write-ahead): клиент открывает
+ * чат, видит его пустым и забирает недоставленный текст для повторной
+ * отправки. Отдаётся только владельцу строки — обычный gate сессии.
+ */
+router.get(
+  '/sessions/:sessionId/pending-first-message',
+  asyncHandler(async (req: Request, res: Response) => {
+    const sessionId = String(req.params.sessionId ?? '');
+    res.json(createApiSuccessResponse({
+      pendingFirstMessage: sessionsService.getPendingFirstMessage(sessionId),
+    }));
+  }),
+);
+
 router.get(
   '/sessions/running',
   asyncHandler(async (_req: Request, res: Response) => {
@@ -929,7 +977,13 @@ router.get(
     const serverScope = typeof req.query.serverScope === 'string'
       ? normalizeServerScope(req.query.serverScope)
       : undefined;
-    const page = sessionsService.listRecentSessions(limit, offset, serverScope);
+    // Body-carried provider does not pass through the /devin router prefix.
+    const providerSpace = req.query.space === 'codex' || req.query.space === 'devin' || req.query.space === 'claude'
+      ? req.query.space
+      : undefined;
+    // includeInternal — показать служебные чаты (auto-запуски, /tmp, e2e-папки), кроме «Промптов».
+    const includeInternal = req.query.includeInternal === '1' || req.query.includeInternal === 'true';
+    const page = sessionsService.listRecentSessions(limit, offset, serverScope, providerSpace, includeInternal);
     res.json(createApiSuccessResponse(page));
   }),
 );
@@ -969,21 +1023,39 @@ router.post(
   }),
 );
 
+const VALID_SESSION_MARKS = new Set(['none', 'flag', 'done']);
+
 router.post(
-  '/sessions/:sessionId/flag',
+  '/sessions/:sessionId/mark',
   asyncHandler(async (req: Request, res: Response) => {
     const sessionId = parseSessionId(req.params.sessionId);
     assertSessionRowAllowed(sessionId);
-    const flagged = (req.body ?? {}).flagged;
-    if (typeof flagged !== 'boolean') {
-      throw new AppError('flagged must be a boolean.', { code: 'INVALID_FLAGGED', statusCode: 400 });
+    const mark = (req.body ?? {}).mark;
+    if (typeof mark !== 'string' || !VALID_SESSION_MARKS.has(mark)) {
+      throw new AppError("mark must be one of: 'none', 'flag', 'done'.", { code: 'INVALID_MARK', statusCode: 400 });
     }
     // Живое обновление чата (session_upserted) здесь не рассылаем: клиент
     // принимает его как «в чате новое» — ставил жёлтую точку внимания, а
     // открытая вкладка теряла строку из списка до перезагрузки (проверено
     // 25.09.26). Нажавшая вкладка меняет ярлык сама, остальные увидят его
     // при следующей загрузке списка.
-    const result = sessionsService.setSessionFlagged(sessionId, flagged);
+    const result = sessionsService.setSessionMark(sessionId, mark as 'none' | 'flag' | 'done');
+    res.json(createApiSuccessResponse(result));
+  }),
+);
+
+/**
+ * Отметка «из чата «Промптов» промпт ушёл кнопкой «В новый чат». Ставит
+ * сама вкладка после того, как текст поставлен в очередь нового чата;
+ * идемпотентна (повторное нажатие кнопки просто оставляет 1).
+ */
+router.post(
+  '/sessions/:sessionId/prompt-launched',
+  asyncHandler(async (req: Request, res: Response) => {
+    const sessionId = parseSessionId(req.params.sessionId);
+    assertSessionRowAllowed(sessionId);
+    const launched = (req.body ?? {}).launched !== false;
+    const result = sessionsService.setSessionPromptLaunched(sessionId, launched);
     res.json(createApiSuccessResponse(result));
   }),
 );
@@ -1096,6 +1168,47 @@ router.get(
   }),
 );
 
+// Полная переписка одним потоком NDJSON — для выгрузки чата в файл.
+//
+// Постраничный `/messages` с limit=null у Claude-читалки отдаёт лишь хвост
+// файла (12 МБ): у длинного чата выгрузка начиналась с середины, первых
+// сообщений не было (Егор 17.10.26: «чат должен быть весь всегда»). Здесь
+// каждое сообщение пишется в ответ по мере чтения источника, поэтому длина
+// переписки не ограничена, а память службы не растёт с размером файла.
+router.get(
+  '/sessions/:sessionId/messages/export',
+  asyncHandler(async (req: Request, res: Response) => {
+    const sessionId = parseSessionId(req.params.sessionId);
+    assertSessionRowAllowed(sessionId);
+
+    res.writeHead(200, {
+      'Content-Type': 'application/x-ndjson; charset=utf-8',
+      'Cache-Control': 'no-cache',
+      'X-Accel-Buffering': 'no',
+    });
+
+    let closed = false;
+    req.on('close', () => {
+      closed = true;
+    });
+
+    try {
+      for await (const message of sessionsService.streamHistory(sessionId)) {
+        if (closed) return;
+        res.write(`${JSON.stringify(message)}\n`);
+      }
+      res.end();
+    } catch (error) {
+      // Заголовки уже ушли — ошибку докладываем маркерной строкой потока.
+      if (!closed) {
+        const reason = error instanceof Error ? error.message : String(error);
+        res.write(`${JSON.stringify({ exportError: reason })}\n`);
+        res.end();
+      }
+    }
+  }),
+);
+
 router.get('/search/sessions', asyncHandler(async (req: Request, res: Response) => {
   const query = parseSessionSearchQuery(req.query.q);
   const limit = parseSessionSearchLimit(req.query.limit);
@@ -1105,6 +1218,9 @@ router.get('/search/sessions', asyncHandler(async (req: Request, res: Response) 
     : null;
   const serverScope = typeof req.query.serverScope === 'string' && req.query.serverScope
     ? normalizeServerScope(req.query.serverScope)
+    : null;
+  const providerSpace = req.query.space === 'codex' || req.query.space === 'devin' || req.query.space === 'claude'
+    ? req.query.space
     : null;
 
   res.writeHead(200, {
@@ -1127,6 +1243,7 @@ router.get('/search/sessions', asyncHandler(async (req: Request, res: Response) 
       limit,
       projectId,
       serverScope,
+      providerSpace,
       signal: abortController.signal,
       onTitleResults: (titleResults) => {
         if (!closed) {

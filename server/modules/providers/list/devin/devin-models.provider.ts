@@ -5,6 +5,7 @@ import path from 'node:path';
 import spawn from 'cross-spawn';
 
 import { devinConnectionsDb, sessionsDb } from '@/modules/database/index.js';
+import { wrapInAgentRoom } from '@/shared/agent-rooms.js';
 import type { IProviderModels } from '@/shared/interfaces.js';
 import type {
   AnyRecord,
@@ -14,10 +15,12 @@ import type {
 } from '@/shared/types.js';
 import {
   getDevinDatabasePath,
+  isAllowedDevinModel,
   readObjectRecord,
   readOptionalString,
   resolveDevinCliCommand,
 } from '@/shared/utils.js';
+import { readChannelModelOptions } from '@/modules/providers/list/devin/devin-runtime.provider.js';
 import { openDevinDatabase } from '@/modules/providers/list/devin/devin-sessions.provider.js';
 
 const PROVIDER = 'devin' as const;
@@ -70,8 +73,9 @@ function parseDevinModelsCatalog(raw: unknown): ProviderModelOption[] {
         continue;
       }
       const label = readOptionalString(variantRecord?.label) || modelUid;
+      const costTier = readOptionalString(variantRecord?.cost_tier);
       const description = readOptionalString(variantRecord?.description)
-        ?? ([familyLabel, readOptionalString(variantRecord?.cost_summary)].filter(Boolean).join(' · ') || undefined);
+        ?? ([familyLabel, costTier === 'Free' ? 'бесплатная' : costTier ? `платная (${costTier})` : '', readOptionalString(variantRecord?.cost_summary)].filter(Boolean).join(' · ') || undefined);
       options.push({
         value: modelUid,
         label,
@@ -83,30 +87,52 @@ function parseDevinModelsCatalog(raw: unknown): ProviderModelOption[] {
   return options;
 }
 
-function readDevinModelsFromCli(): ProviderModelOption[] {
+function readDevinModelsFromCli(): Promise<ProviderModelOption[]> {
   // Каталог моделей одинаков для всех каналов одной подписки — спрашиваем его
   // у первого годного (Connection Layer), legacy-дефолт — запасной ответ.
   const usable = devinConnectionsDb.list().find(
     (conn) => conn.enabled && conn.health_status !== 'auth_failed',
   );
-  const result = spawn.sync(resolveDevinCliCommand(), ['models', 'list', '--format', 'json'], {
-    encoding: 'utf8',
-    timeout: CATALOG_TIMEOUT_MS,
-    maxBuffer: 4 * 1024 * 1024,
-    env: {
+  // Async spawn в своей комнате: sync-вариант до 15 с морозил event loop
+  // сайта целиком, а незавёрнутый процесс ел потолок группы (15.11.26).
+  return new Promise((resolve) => {
+    const room = wrapInAgentRoom(resolveDevinCliCommand(), ['models', 'list', '--format', 'json'], {
       ...process.env,
       PATH: `${path.join(os.homedir(), '.local', 'bin')}:${process.env.PATH || ''}`,
       ...(usable ? { XDG_DATA_HOME: usable.xdg_data_home } : {}),
-    },
+    }, 'models');
+    const child = spawn(room.command, room.args, {
+      env: room.env,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    let stdout = '';
+    const timer = setTimeout(() => {
+      child.kill();
+    }, CATALOG_TIMEOUT_MS);
+    timer.unref?.();
+    child.stdout?.on('data', (chunk: Buffer) => {
+      stdout += chunk.toString();
+      if (stdout.length > 4 * 1024 * 1024) {
+        child.kill();
+      }
+    });
+    child.once('error', () => {
+      clearTimeout(timer);
+      resolve([]);
+    });
+    child.once('exit', (code) => {
+      clearTimeout(timer);
+      if (code !== 0 || !stdout) {
+        resolve([]);
+        return;
+      }
+      try {
+        resolve(parseDevinModelsCatalog(JSON.parse(stdout)));
+      } catch {
+        resolve([]);
+      }
+    });
   });
-  if (result.error || result.status !== 0 || !result.stdout) {
-    return [];
-  }
-  try {
-    return parseDevinModelsCatalog(JSON.parse(result.stdout));
-  } catch {
-    return [];
-  }
 }
 
 /** Reads the model stored on a Devin session row (`sessions.model`) — из базы канала чата. */
@@ -133,7 +159,7 @@ function readSessionModel(sessionId: string): string | null {
 }
 
 /** `~/.config/devin/config.json` → `agent.model` (the owner's configured default). */
-function readConfiguredDefaultModel(): string | null {
+export function readConfiguredDefaultModel(): string | null {
   try {
     const configPath = path.join(os.homedir(), '.config', 'devin', 'config.json');
     const config: AnyRecord = JSON.parse(readFileSync(configPath, 'utf8'));
@@ -155,19 +181,37 @@ export class DevinModelsProvider implements IProviderModels {
       : null;
 
     if (!models) {
-      models = readDevinModelsFromCli();
+      models = await readDevinModelsFromCli();
       if (models.length > 0) {
         cachedCatalog = { at: Date.now(), models };
       }
     }
 
-    const options = models && models.length > 0 ? models : FALLBACK_MODELS;
+    // Everything but fusion-* and legacy MODEL_* (see isAllowedDevinModel); cost tier is in the description.
+    const allowed = (models ?? []).filter((option) => isAllowedDevinModel(option.value));
+    // The CLI catalog is wider than a channel's real list (set_config_option
+    // answered Invalid params on every turn, 10.10.26). Once any session
+    // reported its configOptions, the picker shows only models some channel
+    // actually has (union across channels); before that the SWE-2 list stands.
+    const channelOptions = readChannelModelOptions();
+    const intersected = channelOptions
+      ? allowed.filter((option) => channelOptions.has(option.value))
+      : allowed;
+    // Пересечение пусто: каталог вообще не знает реальных моделей канала —
+    // показываем сам список канала (он истина), а не FALLBACK с моделями,
+    // которых нет и каждый ход кончался бы уведомлением о замене.
+    const options = intersected.length > 0
+      ? intersected
+      : channelOptions
+        ? [...channelOptions].filter(isAllowedDevinModel).map((value) => ({ value, label: value }))
+        : FALLBACK_MODELS;
+    const finalOptions = options.length > 0 ? options : FALLBACK_MODELS;
     const configuredDefault = readConfiguredDefaultModel();
-    const defaultModel = configuredDefault && options.some((option) => option.value === configuredDefault)
+    const defaultModel = configuredDefault && finalOptions.some((option) => option.value === configuredDefault)
       ? configuredDefault
       : DEFAULT_MODEL;
 
-    return { OPTIONS: options, DEFAULT: defaultModel };
+    return { OPTIONS: finalOptions, DEFAULT: defaultModel };
   }
 
   /**

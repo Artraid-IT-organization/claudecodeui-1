@@ -164,6 +164,7 @@ export function normalizedToChatMessages(messages: NormalizedMessage[]): ChatMes
       isLocalCommand: msg.isLocalCommand,
       isLocalCommandStdout: msg.isLocalCommandStdout,
       isCompactSummary: msg.isCompactSummary,
+      isCommentary: msg.isCommentary,
       // Шаг помощника (вызов Agent): без пометки его действия считались шагами
       // чата, а промежуточные реплики помощника — ответом чата.
       parentToolUseId: msg.parentToolUseId,
@@ -231,6 +232,9 @@ export function normalizedToChatMessages(messages: NormalizedMessage[]): ChatMes
             type: 'assistant',
             content: text,
             timestamp: msg.timestamp,
+            // Номер строки разговора — для оценки формата. Как и у
+            // пользовательского: не `id`, чтобы не менять ключи ленты.
+            sourceId: msg.id,
             ...sharedMetadata,
           });
         }

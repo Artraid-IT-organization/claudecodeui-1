@@ -1,6 +1,7 @@
 import { useCallback, useSyncExternalStore } from 'react';
 
 import type { Project } from '../../../types/app';
+import { isPromptsProject } from '../utils/utils';
 
 /*
  * Какой блок верхней панели открыт: «Проекты» (этот сервер) или второй
@@ -102,6 +103,105 @@ export function scopeProjectsToServer(
     );
     return kept;
   }, []);
+}
+
+/*
+ * Чаты Codex и чаты Devin — отдельные списки, как второй блок (Егор 29.09.26:
+ * «его чат находится среди других чатов — странно и неудобно, должна быть
+ * система как между двумя блоками»; про Devin 03.10.26: «чаты отдельно, как с
+ * другими ИИ»). Какой список открыт, решает выбор в меню аккаунтов: Codex —
+ * только чаты Codex, Devin — только чаты Devin, Claude — все остальные. Папки остаются все:
+ * новый чат Codex заводится в той же папке, что и чат Claude.
+ */
+export type ProviderSpace = 'codex' | 'devin' | 'claude';
+
+/** Срез, в котором панель листает чаты: помощник + блок верхней панели. */
+export type SessionListScope = {
+  providerSpace?: ProviderSpace;
+  serverScope?: ServerScope;
+};
+
+/** Ключ среза в `sessionMeta.scopeTotals` — `<помощник>:<блок>`. */
+export function sessionScopeKey(scope: SessionListScope): string {
+  return `${scope.providerSpace ?? 'claude'}:${scope.serverScope ?? 'main'}`;
+}
+
+export function providerSpaceOf(provider: string | null | undefined): ProviderSpace {
+  if (provider === 'codex') return 'codex';
+  if (provider === 'devin') return 'devin';
+  return 'claude';
+}
+
+export function scopeProjectsToProvider(
+  projects: Project[],
+  space: ProviderSpace | undefined,
+  serverScope?: ServerScope,
+): Project[] {
+  // Без среза по помощнику (undefined) панель показывает все чаты вместе —
+  // единый список по решению владельца 02.12.26: переключение Codex/Devin в
+  // меню аккаунтов выбирает мозг НОВОГО чата, а не прячет чужие переписки.
+  if (space === undefined) {
+    return projects.map((project) => {
+      const allSessions = project.sessions ?? [];
+      if (!serverScope) {
+        return project;
+      }
+      // «Есть ли ещё» считается суммой всех корзин помощников этого блока —
+      // scopeTotals ключами `${providerBucket}:${serverScope}`.
+      const totals = project.sessionMeta?.scopeTotals ?? {};
+      const suffix = `:${serverScope}`;
+      const scopedTotal = Object.entries(totals).reduce<number>(
+        (sum, [key, value]) => (key.endsWith(suffix) ? sum + value : sum),
+        0,
+      );
+      const hasScopedTotals = Object.keys(totals).some((key) => key.endsWith(suffix));
+      if (!hasScopedTotals) {
+        return project;
+      }
+      return {
+        ...project,
+        sessionMeta: {
+          hasMore: allSessions.length < scopedTotal,
+          total: scopedTotal,
+          scopeTotals: project.sessionMeta?.scopeTotals,
+        },
+      };
+    });
+  }
+  return projects.map((project) => {
+    const allSessions = project.sessions ?? [];
+    // Чаты закреплённого проекта («Промпты») живут в пространстве Devin при
+    // любом провайдере — мозг хода claude не выносит их из списка владельца
+    // (зеркало pinnedProjectPathSql в sessions.db, Егор 25.10.26).
+    const pinnedToDevin = isPromptsProject(project);
+    const sessions = allSessions.filter(
+      (session) => pinnedToDevin
+        ? space === 'devin'
+        : providerSpaceOf(session.__provider ?? session.provider) === space,
+    );
+
+    // «Есть ли ещё» внутри среза решается по его полному числу из базы
+    // (scopeTotals), а не по общему total со всеми помощниками — иначе в
+    // списке Devin кнопка «Показать ещё чаты» горела, пока не догрузятся
+    // сотни чужих чатов, и клик почти ничего не добавлял.
+    const scopedTotal = serverScope
+      ? project.sessionMeta?.scopeTotals?.[sessionScopeKey({ providerSpace: space, serverScope })]
+      : undefined;
+    if (sessions.length === allSessions.length && scopedTotal === undefined) {
+      return project;
+    }
+
+    return {
+      ...project,
+      sessions,
+      sessionMeta: {
+        hasMore: scopedTotal !== undefined
+          ? sessions.length < scopedTotal
+          : (project.sessionMeta?.hasMore ?? false),
+        total: scopedTotal ?? sessions.length,
+      },
+    };
+  });
 }
 
 /*

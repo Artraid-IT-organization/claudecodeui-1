@@ -2,7 +2,9 @@
   "codeBlock": {
     "copy": "Kopyala",
     "copied": "Kopyalandı",
-    "copyCode": "Kodu kopyala"
+    "copyCode": "Kodu kopyala",
+    "runInNewChat": "Yeni sohbet",
+    "runInNewChatTitle": "Yeni sohbete ekle ve çalıştır"
   },
   "copyMessage": {
     "copy": "Mesajı kopyala",
@@ -145,6 +147,7 @@
       "description": "Kodun hakkında soru sor, değişiklik iste veya geliştirme görevlerinde yardım al"
     },
     "loading": {
+      "historySyncing": "Sohbet geçmişi yükleniyor…",
       "olderMessages": "Eski mesajlar yükleniyor...",
       "sessionMessages": "Oturum mesajları yükleniyor..."
     },
@@ -217,5 +220,8 @@
   },
   "tasks": {
     "nextTaskPrompt": "Sonraki görevi başlat"
+  },
+  "fileDownload": {
+    "tooltip": "Dosyayı indir"
   }
 }

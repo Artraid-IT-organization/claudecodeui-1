@@ -18,11 +18,13 @@ import {
   clearLegacyStarredProjectIds,
   filterProjects,
   getAllSessions,
+  isPromptsProject,
   readLegacyStarredProjectIds,
   readProjectSortOrder,
   sortProjects,
 } from '../utils/utils';
-import { useServerScope } from './useServerScope';
+import { providerSpaceOf, useServerScope, type SessionListScope } from './useServerScope';
+import { useSelectedChatProvider } from '../../../hooks/useCodexAccount';
 
 type SnippetHighlight = {
   start: number;
@@ -109,7 +111,7 @@ type UseSidebarControllerArgs = {
   onProjectSelect: (project: Project) => void;
   onSessionSelect: (session: ProjectSession) => void;
   onSessionDelete?: (sessionId: string) => void;
-  onLoadMoreSessions?: (projectId: string) => Promise<void> | void;
+  onLoadMoreSessions?: (projectId: string, scope?: SessionListScope) => Promise<void> | void;
   // `projectId` is the DB-assigned identifier; callbacks use that post-migration.
   onProjectDelete?: (projectId: string) => void;
   setCurrentProject: (project: Project) => void;
@@ -137,6 +139,10 @@ export function useSidebarController({
   const paletteOps = usePaletteOps();
   // Открытый блок верхней панели: по нему делится и архив.
   const [serverScope] = useServerScope();
+  // Единый список чатов всех помощников (владелец 02.12.26): выбор в меню
+  // аккаунтов направляет новые чаты, а лента и папки показывают переписку
+  // вместе — иначе ушедшие в Codex пользователи теряли из виду чаты Devin.
+  const providerSpace = undefined;
   const [expandedProjects, setExpandedProjects] = useState<Set<string>>(new Set());
   const [editingProject, setEditingProject] = useState<string | null>(null);
   const [showNewProject, setShowNewProject] = useState(false);
@@ -165,6 +171,9 @@ export function useSidebarController({
   const [isRecentConversationsLoading, setIsRecentConversationsLoading] = useState(false);
   const [isLoadingMoreRecentConversations, setIsLoadingMoreRecentConversations] = useState(false);
   const [recentConversationsError, setRecentConversationsError] = useState(false);
+  // Лента по умолчанию прячет служебные чаты (auto-запуски, /tmp, «Промпты»);
+  // кнопка внизу списка показывает их обратно (Егор 15.10.26).
+  const [showInternalChats, setShowInternalChats] = useState(false);
   const [debouncedSearchQuery, setDebouncedSearchQuery] = useState('');
   const [optimisticStarByProjectId, setOptimisticStarByProjectId] = useState<Map<string, boolean>>(new Map());
   const [loadingMoreProjects, setLoadingMoreProjects] = useState<Set<string>>(new Set());
@@ -317,7 +326,7 @@ export function useSidebarController({
     }
   }, []);
 
-  const fetchRecentConversationsPage = useCallback(async (offset: number, append: boolean) => {
+  const fetchRecentConversationsPage = useCallback(async (offset: number, append: boolean, limit = 40) => {
     const requestSequence = ++recentConversationsSeqRef.current;
     if (append) {
       setIsLoadingMoreRecentConversations(true);
@@ -328,7 +337,7 @@ export function useSidebarController({
 
     try {
       // Лента отбирается сервером по открытому блоку верхней панели.
-      const response = await api.recentConversations({ limit: 40, offset, serverScope });
+      const response = await api.recentConversations({ limit, offset, serverScope, providerSpace, includeInternal: showInternalChats });
       if (!response.ok) {
         throw new Error(`Failed to load recent conversations: ${response.status}`);
       }
@@ -367,7 +376,7 @@ export function useSidebarController({
         setIsLoadingMoreRecentConversations(false);
       }
     }
-  }, [serverScope]);
+  }, [serverScope, providerSpace, showInternalChats]);
 
   const reloadRecentConversations = useCallback(() => {
     void fetchRecentConversationsPage(0, false);
@@ -384,6 +393,48 @@ export function useSidebarController({
     recentConversations.length,
     recentConversationsHasMore,
   ]);
+
+  /*
+   * Плоская лента чатов — основной вид панели (Егор 14.10.26). Грузится
+   * сразу при входе, переспросить при смене блока/помощника (срез в запросе
+   * меняет сам fetchRecentConversationsPage) и тихо освежается, когда
+   * projects меняются от session_upserted: во время ответа агента события
+   * идут пачками, поэтому переспрос с отсрочкой и одной страницей на весь
+   * уже показанный хвост — «Показать более ранние» не сбрасывается.
+   * Мёртвая ветка старого режима «conversations» ждала нажатия вкладки,
+   * теперь вкладки нет — тянем сами.
+   */
+  const recentCountRef = useRef(0);
+  useEffect(() => {
+    recentCountRef.current = recentConversations.length;
+  }, [recentConversations.length]);
+
+  const recentBootstrappedRef = useRef(false);
+  useEffect(() => {
+    if (searchMode !== 'projects') {
+      return;
+    }
+    if (!recentBootstrappedRef.current) {
+      recentBootstrappedRef.current = true;
+      void fetchRecentConversationsPage(0, false);
+      return;
+    }
+    const timer = setTimeout(() => {
+      void fetchRecentConversationsPage(
+        0,
+        false,
+        Math.min(100, Math.max(40, recentCountRef.current)),
+      );
+    }, 1200);
+    return () => clearTimeout(timer);
+  }, [projects, searchMode, fetchRecentConversationsPage]);
+
+  // При переключении блока или помощника старый срез стираем сразу, чтобы
+  // чужие чаты не висели в ленте, пока идёт новый запрос.
+  useEffect(() => {
+    setRecentConversations([]);
+    setRecentConversationsHasMore(false);
+  }, [serverScope, providerSpace, showInternalChats]);
 
   useEffect(() => {
     if (migrationStartedRef.current) {
@@ -466,22 +517,81 @@ export function useSidebarController({
     };
   }, [searchFilter]);
 
-  // Debounced conversation search with SSE streaming
+  // Строка в плоской панели ищет на сервере по всем чатам текущего блока и
+  // помощника, а не только по уже загруженной странице последних чатов.
   useEffect(() => {
-    if (eventSourceRef.current) {
-      eventSourceRef.current.close();
-      eventSourceRef.current = null;
+    eventSourceRef.current?.close();
+    eventSourceRef.current = null;
+
+    const query = debouncedSearchQuery;
+    if (searchMode !== 'projects' || query.length < 2) {
+      searchSeqRef.current += 1;
+      setConversationResults(null);
+      setSearchProgress(null);
+      setIsSearching(false);
+      return;
     }
 
-    // Поиск по чатам жил только в режиме «conversations», а его убрали вместе
-    // с вкладкой. Осталась чистка состояния, чтобы после переключения режима
-    // на экране не висели результаты прошлого запроса.
-    searchSeqRef.current += 1;
+    setIsSearching(true);
     setConversationResults(null);
     setSearchProgress(null);
-    setIsSearching(false);
-    return;
-  }, [debouncedSearchQuery, searchMode]);
+    const seq = ++searchSeqRef.current;
+    const es = new EventSource(api.searchConversationsUrl(query, 100, { serverScope, providerSpace }));
+    eventSourceRef.current = es;
+    const accumulated: ConversationProjectResult[] = [];
+    let titleResults: SessionTitleSearchResult[] = [];
+    let totalMatches = 0;
+
+    const publish = () => setConversationResults({
+      results: [...accumulated],
+      titleResults: [...titleResults],
+      totalMatches,
+      query,
+    });
+    es.addEventListener('title-results', (event) => {
+      if (seq !== searchSeqRef.current) return es.close();
+      try {
+        const data = JSON.parse((event as MessageEvent).data) as { titleResults: SessionTitleSearchResult[] };
+        titleResults = Array.isArray(data.titleResults) ? data.titleResults : [];
+        publish();
+      } catch { /* Ignore malformed SSE data. */ }
+    });
+    es.addEventListener('result', (event) => {
+      if (seq !== searchSeqRef.current) return es.close();
+      try {
+        const data = JSON.parse((event as MessageEvent).data) as {
+          projectResult: ConversationProjectResult;
+          totalMatches: number;
+          scannedProjects: number;
+          totalProjects: number;
+        };
+        accumulated.push(data.projectResult);
+        totalMatches = data.totalMatches;
+        setSearchProgress({ scannedProjects: data.scannedProjects, totalProjects: data.totalProjects });
+        publish();
+      } catch { /* Ignore malformed SSE data. */ }
+    });
+    es.addEventListener('progress', (event) => {
+      if (seq !== searchSeqRef.current) return es.close();
+      try {
+        const data = JSON.parse((event as MessageEvent).data) as SearchProgress & { totalMatches: number };
+        totalMatches = data.totalMatches;
+        setSearchProgress({ scannedProjects: data.scannedProjects, totalProjects: data.totalProjects });
+      } catch { /* Ignore malformed SSE data. */ }
+    });
+    const finish = () => {
+      if (seq !== searchSeqRef.current) return;
+      es.close();
+      eventSourceRef.current = null;
+      setIsSearching(false);
+      setSearchProgress(null);
+      publish();
+    };
+    es.addEventListener('done', finish);
+    es.addEventListener('error', finish);
+
+    return () => es.close();
+  }, [debouncedSearchQuery, searchMode, serverScope, providerSpace]);
 
   // All sidebar state keys (expanded, starred, loading, etc.) use the DB
   // `projectId` as their identifier after the migration.
@@ -601,7 +711,10 @@ export function useSidebarController({
     }
 
     try {
-      await onLoadMoreSessions(projectId);
+      // Панель показывает чаты одного помощника и одного блока — догружаем
+      // тот же срез, иначе страница приходит смешанной и в списке почти
+      // ничего не появляется (Егор 05.10: «кнопка не работает»).
+      await onLoadMoreSessions(projectId, { providerSpace, serverScope });
     } catch (error) {
       console.error('[Sidebar] Failed to load more sessions:', error);
       alert(t('messages.refreshError'));
@@ -651,8 +764,24 @@ export function useSidebarController({
   // второго сервера всплывали бы среди архива обычных «Проектов» — ровно то
   // перемешивание, ради которого блоки и разделяли.
   const scopedArchivedSessions = useMemo(
-    () => archivedSessions.filter((session) => (session.serverScope ?? 'main') === serverScope),
-    [archivedSessions, serverScope],
+    () => archivedSessions.filter((session) => {
+      if ((session.serverScope ?? 'main') !== serverScope) {
+        return false;
+      }
+      // Архивный чат закреплённого проекта («Промпты») остаётся в пространстве
+      // Devin при любом провайдере — то же правило, что у живых списков.
+      const sessionProject = archivedProjects.find(
+        (project) => project.projectId === session.projectId,
+      );
+      if (providerSpace === undefined) {
+        return true;
+      }
+      if (sessionProject && isPromptsProject(sessionProject)) {
+        return providerSpace === 'devin';
+      }
+      return providerSpaceOf(session.provider) === providerSpace;
+    }),
+    [archivedSessions, archivedProjects, serverScope, providerSpace],
   );
 
   const scopedArchivedProjects = useMemo(
@@ -925,12 +1054,12 @@ export function useSidebarController({
       await Promise.all([
         Promise.resolve(onRefresh()),
         fetchArchivedSessions(),
-
+        fetchRecentConversationsPage(0, false),
       ]);
     } finally {
       setIsRefreshing(false);
     }
-  }, [fetchArchivedSessions, fetchRecentConversationsPage, onRefresh, searchMode]);
+  }, [fetchArchivedSessions, fetchRecentConversationsPage, onRefresh]);
 
   const updateSessionSummary = useCallback(
     // `_projectId` and `_provider` are preserved for compatibility with
@@ -998,6 +1127,8 @@ export function useSidebarController({
     isRecentConversationsLoading,
     isLoadingMoreRecentConversations,
     recentConversationsError,
+    showInternalChats,
+    toggleInternalChats: useCallback(() => setShowInternalChats((v) => !v), []),
     reloadRecentConversations,
     loadMoreRecentConversations,
     toggleProject,

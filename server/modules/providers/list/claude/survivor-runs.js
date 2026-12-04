@@ -31,15 +31,23 @@ import path from 'node:path';
 
 import Database from 'better-sqlite3';
 
-import { verifyAgentRoom, wrapInAgentRoom } from './agent-rooms.js';
+import { verifyAgentRoom, wrapInAgentRoom } from '@/shared/agent-rooms.js';
 
 let shuttingDown = false;
-/** appSessionId → { pid, providerSessionId, configDir, startedAt, transcriptPath, transcriptMtime } */
+/** appSessionId → { pid, provider, providerSessionId, configDir, eventPath, startedAt, transcriptPath, transcriptMtime } */
 const survivors = new Map();
 let pollTimer = null;
 
+// По умолчанию — рядом с базой сайта (DATABASE_PATH), а не в общем доме.
+// 19.10.26 пробная копия со своей базой в /tmp при старте подобрала отсюда 7
+// живых ходов Devin боя: бой потерял их сокеты, счёл ходы упавшими, а чаты
+// встали на session_locked («чат ещё занят»). У боя база в ~/.cloudcli-shared —
+// его каталог прежний.
 function liveRunsDir() {
-  return process.env.CLOUDCLI_LIVE_RUNS_DIR || path.join(os.homedir(), '.cloudcli-shared', 'live-runs');
+  if (process.env.CLOUDCLI_LIVE_RUNS_DIR) return process.env.CLOUDCLI_LIVE_RUNS_DIR;
+  const db = process.env.DATABASE_PATH?.trim();
+  const root = db ? path.dirname(path.resolve(db)) : path.join(os.homedir(), '.cloudcli-shared');
+  return path.join(root, 'live-runs');
 }
 
 function recordPath(pid) {
@@ -55,6 +63,60 @@ function writeRecord(pid, record) {
   }
 }
 
+/**
+ * Registers a provider process which owns its own lifetime rather than the
+ * web server's lifetime. Claude uses `spawnSurvivableClaude`; Codex uses a
+ * detached worker and calls this immediately after spawning it.
+ */
+export function registerSurvivableProcess(pid, context = {}) {
+  if (!pid || !context.appSessionId) return null;
+  const record = {
+    pid,
+    provider: context.provider || 'claude',
+    appSessionId: context.appSessionId,
+    providerSessionId: context.providerSessionId || null,
+    configDir: context.configDir || null,
+    eventPath: context.eventPath || null,
+    startedAt: context.startedAt || Date.now(),
+  };
+  writeRecord(pid, record);
+  return recordPath(pid);
+}
+
+/** Normal completion while the owning server is still alive. */
+export function forgetSurvivableProcess(pid) {
+  if (!pid) return;
+  removeRecord(pid);
+}
+
+/**
+ * Числится ли pid в реестре live-runs — как pid агента или его супервизора.
+ * Нужен devin-runtime при session_locked: держателя замка беседы убиваем,
+ * только если о нём реестр не знает (сирота); живой чужой ход по-прежнему
+ * ждём конца — за это отвечает ожидание session/load в провайдере.
+ */
+export function isTrackedLiveRunPid(pid) {
+  const num = Number(pid);
+  if (!num) return false;
+  let files = [];
+  try {
+    files = fs.readdirSync(liveRunsDir()).filter((name) => name.endsWith('.json'));
+  } catch {
+    return false;
+  }
+  for (const name of files) {
+    try {
+      const record = JSON.parse(fs.readFileSync(path.join(liveRunsDir(), name), 'utf8'));
+      if (record && (Number(record.pid) === num || Number(record.supervisorPid) === num)) {
+        return true;
+      }
+    } catch {
+      // битая запись — не мешает остальным
+    }
+  }
+  return false;
+}
+
 function removeRecord(pid) {
   try {
     fs.unlinkSync(recordPath(pid));
@@ -63,8 +125,12 @@ function removeRecord(pid) {
   }
 }
 
-/** Жив ли процесс и это ли всё ещё наш агент (PID мог достаться другой программе). */
-function isAgentAlive(pid, record = null) {
+/** Жив ли процесс и это ли всё ещё агент Claude (PID мог достаться другой программе). */
+function isAgentAlive(recordOrPid) {
+  const record = typeof recordOrPid === 'object'
+    ? recordOrPid
+    : { pid: recordOrPid, provider: 'claude' };
+  const pid = Number(record?.pid);
   try {
     process.kill(pid, 0);
   } catch {
@@ -72,6 +138,10 @@ function isAgentAlive(pid, record = null) {
   }
   try {
     const cmdline = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8');
+    if (record.provider === 'codex') {
+      return cmdline.includes('codex-worker.provider')
+        && cmdline.includes('--cloudcli-codex-worker');
+    }
     if (record?.provider === 'devin') {
       return cmdline.includes('devin') && cmdline.includes('acp');
     }
@@ -108,12 +178,11 @@ export function spawnSurvivableClaude(spawnOptions, context = {}) {
   verifyAgentRoom(child.pid, room);
 
   if (child.pid && context.appSessionId) {
-    writeRecord(child.pid, {
-      pid: child.pid,
+    registerSurvivableProcess(child.pid, {
+      provider: 'claude',
       appSessionId: context.appSessionId,
       providerSessionId: context.providerSessionId || null,
       configDir: context.configDir || null,
-      startedAt: Date.now(),
     });
     child.once('exit', () => {
       // Выход во время остановки сервера — не наш случай: сервер умирает, а
@@ -208,6 +277,7 @@ export function noteSurvivorProviderSession(appSessionId, providerSessionId) {
 }
 
 function findTranscript(record) {
+  if (record.provider === 'codex') return record.eventPath || null;
   if (!record.providerSessionId || !record.configDir) return null;
   const root = path.join(record.configDir, 'projects');
   let dirs = [];
@@ -219,6 +289,41 @@ function findTranscript(record) {
   for (const dir of dirs) {
     const candidate = path.join(root, dir, `${record.providerSessionId}.jsonl`);
     if (fs.existsSync(candidate)) return candidate;
+  }
+  return null;
+}
+
+function findCodexTranscript(record) {
+  if (!record.providerSessionId) return null;
+  const root = path.join(record.configDir || path.join(os.homedir(), '.codex'), 'sessions');
+  let names = [];
+  try {
+    names = fs.readdirSync(root, { recursive: true });
+  } catch {
+    return null;
+  }
+  const suffix = `${record.providerSessionId}.jsonl`;
+  const relative = names.find((name) => String(name).endsWith(suffix));
+  return relative ? path.join(root, String(relative)) : null;
+}
+
+function readCodexProviderSession(eventPath) {
+  if (!eventPath) return null;
+  try {
+    const text = fs.readFileSync(eventPath, 'utf8');
+    for (const line of text.split('\n')) {
+      if (!line) continue;
+      try {
+        const event = JSON.parse(line);
+        if (event?.type === 'thread.started') {
+          return event.thread_id || event.id || null;
+        }
+      } catch {
+        // A final line can still be in flight; keep scanning complete lines.
+      }
+    }
+  } catch {
+    // The worker creates the file before the first event; it may still be empty.
   }
   return null;
 }
@@ -370,8 +475,78 @@ export function readTranscriptPhase(transcriptPath) {
   return { phase: last, detail: null };
 }
 
+/** Current Codex phase from the worker's durable raw SDK event stream. */
+export function readCodexEventPhase(eventPath) {
+  if (!eventPath) return null;
+  let text;
+  try {
+    const fd = fs.openSync(eventPath, 'r');
+    try {
+      const size = fs.fstatSync(fd).size;
+      const length = Math.min(size, PHASE_TAIL_BYTES);
+      const buffer = Buffer.alloc(length);
+      fs.readSync(fd, buffer, 0, length, size - length);
+      text = buffer.toString('utf8');
+      if (length < size) text = text.slice(text.indexOf('\n') + 1);
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return null;
+  }
+
+  let phase = null;
+  for (const line of text.split('\n')) {
+    if (!line) continue;
+    let event;
+    try {
+      event = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (event?.type === 'turn.completed' || event?.type === 'turn.failed' || event?.type === 'worker.completed') {
+      phase = null;
+      continue;
+    }
+    if (event?.type === 'turn.started') {
+      phase = { phase: 'thinking', detail: null };
+      continue;
+    }
+    if (!event?.type?.startsWith('item.')) continue;
+    const item = event.item;
+    switch (item?.type) {
+      case 'reasoning':
+        phase = { phase: 'thinking', detail: null };
+        break;
+      case 'agent_message':
+        phase = { phase: 'writing', detail: null };
+        break;
+      case 'command_execution':
+        phase = { phase: 'tool', detail: 'Bash' };
+        break;
+      case 'file_change':
+        phase = { phase: 'tool', detail: 'Edit' };
+        break;
+      case 'mcp_tool_call':
+        phase = { phase: 'tool', detail: item.tool || item.server || 'MCP' };
+        break;
+      case 'web_search':
+        phase = { phase: 'tool', detail: 'WebSearch' };
+        break;
+      case 'todo_list':
+        phase = { phase: 'thinking', detail: null };
+        break;
+      default:
+        break;
+    }
+  }
+  return phase;
+}
+
 function refreshPhase(survivor) {
-  const next = readTranscriptPhase(survivor.transcriptPath);
+  const next = survivor.provider === 'codex'
+    ? readCodexEventPhase(survivor.eventPath)
+    : readTranscriptPhase(survivor.transcriptPath);
   const changed = (next?.phase ?? null) !== (survivor.phase?.phase ?? null)
     || (next?.detail ?? null) !== (survivor.phase?.detail ?? null);
   survivor.phase = next;
@@ -382,14 +557,16 @@ function refreshPhase(survivor) {
  * После старта сервера: найти агентов, переживших прошлый сервер, и следить
  * за ними. `onTranscriptChange(appSessionId)` — переписка изменилась,
  * `onPhase(appSessionId, phase)` — сменился этап работы (см. readTranscriptPhase),
- * `onGone(appSessionId)` — агент закончил.
+ * `onGone(appSessionId, provider, endedCleanly)` — агент закончил;
+`endedCleanly`: true — доехал до результата, false — умер посреди хода
+(claude/codex судят по хвосту переписки), null — неизвестно (devin).
  *
  * `onAdopted(record)` — подробная запись пережившего запуска (pid, socketPath
  * и т.п.): Devin по ней переподключается к супервизору живого хода.
  *
- * @param {{ onTranscriptChange?: (appSessionId: string) => void, onPhase?: (appSessionId: string, provider: string, phase: { phase: string, detail: string | null } | null) => void, onGone?: (appSessionId: string, provider: string) => void, onAdopted?: (record: object) => void, pollMs?: number }} [options]
+ * @param {{ onTranscriptChange?: (appSessionId: string, provider: string) => void, onPhase?: (appSessionId: string, phase: { phase: string, detail: string | null } | null, provider: string) => void, onGone?: (appSessionId: string, provider: string, endedCleanly: boolean | null) => void, onProviderSession?: (appSessionId: string, providerSessionId: string, provider: 'claude' | 'codex', transcriptPath: string | null) => void, onAdopted?: (record: object) => void, pollMs?: number }} [options]
  */
-export function adoptSurvivors({ onTranscriptChange = (_id) => {}, onPhase = (_id, _provider, _phase) => {}, onGone = (_id) => {}, onAdopted = (_record) => {}, pollMs = 3000 } = {}) {
+export function adoptSurvivors({ onTranscriptChange = (_id, _provider) => {}, onPhase = (_id, _phase, _provider) => {}, onGone = (_id, _provider) => {}, onProviderSession = (_id, _providerSessionId, _provider) => {}, onAdopted = (_record) => {}, pollMs = 3000 } = {}) {
   shuttingDown = false;
   let files = [];
   try {
@@ -406,8 +583,22 @@ export function adoptSurvivors({ onTranscriptChange = (_id) => {}, onPhase = (_i
     } catch {
       continue;
     }
-    if (!record?.pid || !record.appSessionId || !isAgentAlive(record.pid, record)) {
+    record.provider ||= 'claude';
+    if (!record?.pid || !record.appSessionId) {
       removeRecord(record?.pid ?? name.replace(/\.json$/, ''));
+      continue;
+    }
+    if (record.provider === 'codex' && !record.providerSessionId) {
+      record.providerSessionId = readCodexProviderSession(record.eventPath);
+      if (record.providerSessionId) {
+        writeRecord(record.pid, record);
+      }
+    }
+    if (record.provider === 'codex' && record.providerSessionId) {
+      onProviderSession(record.appSessionId, record.providerSessionId, record.provider, findCodexTranscript(record));
+    }
+    if (!isAgentAlive(record)) {
+      removeRecord(record.pid);
       continue;
     }
     const transcriptPath = record.provider === 'devin' ? null : findTranscript(record);
@@ -423,7 +614,7 @@ export function adoptSurvivors({ onTranscriptChange = (_id) => {}, onPhase = (_i
       refreshPhase(survivor);
     }
     survivors.set(record.appSessionId, survivor);
-    console.log(`[survivor-runs] чат ${record.appSessionId} пережил перезапуск (PID ${record.pid}), продолжаю показывать его работу`);
+    console.log(`[survivor-runs] чат ${record.appSessionId} (${record.provider}) пережил перезапуск (PID ${record.pid}), продолжаю показывать его работу`);
     try {
       onAdopted(record);
     } catch (error) {
@@ -433,32 +624,105 @@ export function adoptSurvivors({ onTranscriptChange = (_id) => {}, onPhase = (_i
 
   if (pollTimer) clearInterval(pollTimer);
   if (pollMs > 0) {
-    pollTimer = setInterval(() => pollSurvivors({ onTranscriptChange, onPhase, onGone }), pollMs);
+    pollTimer = setInterval(() => pollSurvivors({ onTranscriptChange, onPhase, onGone, onProviderSession }), pollMs);
     pollTimer.unref?.();
   }
   return listSurvivors();
 }
 
 /**
- * @param {{ onTranscriptChange?: (appSessionId: string) => void, onPhase?: (appSessionId: string, provider: string, phase: { phase: string, detail: string | null } | null) => void, onGone?: (appSessionId: string, provider: string) => void }} [options]
+ * @param {{ onTranscriptChange?: (appSessionId: string, provider: string) => void, onPhase?: (appSessionId: string, phase: { phase: string, detail: string | null } | null, provider: string) => void, onGone?: (appSessionId: string, provider: string, endedCleanly: boolean | null) => void, onProviderSession?: (appSessionId: string, providerSessionId: string, provider: 'claude' | 'codex', transcriptPath: string | null) => void }} [options]
  */
-export function pollSurvivors({ onTranscriptChange = (_id) => {}, onPhase = (_id, _provider, _phase) => {}, onGone = (_id, _provider) => {} } = {}) {
+/**
+ * Хвост файла — для определения, дожил ли переживший агент до конца хода.
+ */
+function tailOfFile(filePath, bytes = 131072) {
+  try {
+    const fd = fs.openSync(filePath, 'r');
+    try {
+      const size = fs.fstatSync(fd).size;
+      const start = Math.max(0, size - bytes);
+      const buf = Buffer.alloc(size - start);
+      fs.readSync(fd, buf, 0, buf.length, start);
+      return buf.toString('utf8');
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Дожил ли переживший процесс до результата до своей смерти.
+ *
+ * «Нет процесса» снаружи одинаково выглядит у агента, ответившего и
+ * вышедшего, и у убитого посреди хода (обрыв пайпа при рестарте сайта —
+ * 15.10 тестовый claude-ход так и умер). Различает их переписка: у Claude
+ * ход завершает строка `{"type":"result"}`, у Codex — событие `result` в
+ * events.jsonl. `true` — доехал, `false` — оборвался, `null` — не судим
+ * (devin: финал виден только в ACP-сессии, файла под нас нет).
+ */
+function survivorEndedCleanly(survivor) {
+  const target = survivor.provider === 'codex' ? survivor.eventPath : survivor.transcriptPath;
+  if (!target) {
+    return null;
+  }
+  const tail = tailOfFile(target);
+  if (!tail) {
+    return null;
+  }
+  const lines = tail.split('\n');
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i].trim();
+    if (!line) continue;
+    let parsed;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      continue; // обрезанная/не-JSON строка хвоста — идём выше
+    }
+    if (survivor.provider === 'codex') {
+      if (parsed?.type === 'result' || parsed?.kind === 'result' || parsed?.msg?.type === 'task_complete') {
+        return true;
+      }
+      return false; // осмысленная последняя запись, а не финал
+    }
+    if (parsed?.type === 'result') {
+      return true;
+    }
+    if (parsed?.type === 'user' || parsed?.type === 'assistant' || parsed?.type === 'system') {
+      return false;
+    }
+  }
+  return null;
+}
+
+export function pollSurvivors({ onTranscriptChange = (_id, _provider) => {}, onPhase = (_id, _phase, _provider) => {}, onGone = (_id, _provider) => {}, onProviderSession = (_id, _providerSessionId, _provider) => {} } = {}) {
   for (const [appSessionId, survivor] of survivors) {
-    if (!isAgentAlive(survivor.pid, survivor)) {
+    if (!isAgentAlive(survivor)) {
       survivors.delete(appSessionId);
       removeRecord(survivor.pid);
-      onGone(appSessionId, survivor.provider);
+      onGone(appSessionId, survivor.provider || 'claude', survivorEndedCleanly(survivor));
       continue;
+    }
+    if (survivor.provider === 'codex' && !survivor.providerSessionId) {
+      survivor.providerSessionId = readCodexProviderSession(survivor.eventPath);
+      if (survivor.providerSessionId) {
+        writeRecord(survivor.pid, survivor);
+        onProviderSession(appSessionId, survivor.providerSessionId, survivor.provider, findCodexTranscript(survivor));
+      }
     }
     if (survivor.provider !== 'devin' && !survivor.transcriptPath) {
       survivor.transcriptPath = findTranscript(survivor);
     }
+    // У Claude/Codex метка — mtime файла переписки, у Devin — last_activity_at в sessions.db.
     const stamp = survivorProgressStamp(survivor);
     if (stamp && stamp !== survivor.progressStamp) {
       survivor.progressStamp = stamp;
-      onTranscriptChange(appSessionId);
+      onTranscriptChange(appSessionId, survivor.provider || 'claude');
       if (survivor.provider !== 'devin' && refreshPhase(survivor)) {
-        onPhase(appSessionId, survivor.provider, survivor.phase);
+        onPhase(appSessionId, survivor.phase, survivor.provider || 'claude');
       }
     }
   }
@@ -468,9 +732,46 @@ export function isSurvivorRunning(appSessionId) {
   return Boolean(appSessionId) && survivors.has(appSessionId);
 }
 
+/**
+ * Жив ли процесс агента, записавший себя в live-runs для этого чата.
+ *
+ * `true` — запись есть и процесс настоящий; `false` — запись есть, а
+ * процесс мёртв; `null` — записи нет (провайдер не регистрируется или
+ * запись уже снята при нормальном конце). Сторож ходов по этому отличает
+ * «умер молча» от «записи не было». Обход дешёвый: один readdir + kill(0).
+ */
+export function isRecordedAgentAlive(appSessionId) {
+  if (!appSessionId) return null;
+  const known = survivors.get(appSessionId);
+  if (known) {
+    return isAgentAlive(known);
+  }
+  let files;
+  try {
+    files = fs.readdirSync(liveRunsDir()).filter((name) => name.endsWith('.json'));
+  } catch {
+    return null;
+  }
+  for (const name of files) {
+    try {
+      const record = JSON.parse(fs.readFileSync(path.join(liveRunsDir(), name), 'utf8'));
+      if (record?.appSessionId === appSessionId) {
+        return isAgentAlive(record);
+      }
+    } catch {
+      // битая запись — не чья-то жизнь
+    }
+  }
+  return null;
+}
+
 /** Этап пережившего агента для ответа на подписку вкладки; null — неизвестен или не переживший. */
 export function getSurvivorPhase(appSessionId) {
   return survivors.get(appSessionId)?.phase ?? null;
+}
+
+export function getSurvivorProvider(appSessionId) {
+  return survivors.get(appSessionId)?.provider || null;
 }
 
 export function listSurvivors() {
@@ -485,11 +786,6 @@ export function listSurvivors() {
     supervisorPid: survivor.supervisorPid || null,
     lastSeq: 0,
   }));
-}
-
-/** Провайдер пережившего запуска — abort/уведомления кладут его в ответ. */
-export function getSurvivorProvider(appSessionId) {
-  return survivors.get(appSessionId)?.provider || 'claude';
 }
 
 /** «Стоп» для пережившего перезапуск агента: сервер уже не держит его канал, остаётся сигнал. */

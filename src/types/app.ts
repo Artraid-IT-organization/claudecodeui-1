@@ -10,6 +10,9 @@ export type ProviderModelOption = {
   value: string;
   label: string;
   description?: string;
+  /** Мозг опции в объединённом меню (чаты привязанной вкладки «Промпты»);
+   * у обычного списка провайдера поле не ставится — провайдер один. */
+  provider?: LLMProvider;
   recordId?: number;
   isCustom?: boolean;
   effort?: {
@@ -54,6 +57,8 @@ export interface ProjectSession {
   lastActivity?: string;
   messageCount?: number;
   provider?: LLMProvider;
+  /** Путь папки чата — нужен гарду автопереключения помощника у закреплённой вкладки. */
+  projectPath?: string | null;
   // Topic group this session was placed in (manual or "Organize by topic"
   // auto-grouping). Absent/null means ungrouped.
   groupId?: string | null;
@@ -65,6 +70,10 @@ export interface ProjectSession {
   serverScope?: ServerScope | null;
   /** Ярлык-флажок на чате (меню «…»): только метка, на порядок не влияет. */
   flagged?: boolean;
+  /** Галочка «сделано»: приглушает чат в списке. Взаимоисключает флажок. */
+  done?: boolean;
+  /** Из чата «Промптов» промпт уже ушёл кнопкой «В новый чат» — серая иконка. */
+  promptLaunched?: boolean;
   __provider?: LLMProvider;
   // Tags the session with the owning project's DB `projectId` so UI handlers
   // (session switching, sidebar focus, etc.) can match against selectedProject.
@@ -75,6 +84,13 @@ export interface ProjectSession {
 export interface ProjectSessionMeta {
   total?: number;
   hasMore?: boolean;
+  /**
+   * «Сколько всего» в каждом срезе панели: ключ `<помощник>:<блок>`
+   * (`devin:main`, `claude:second`, …) — панель листает чаты одного
+   * помощника и одного блока, поэтому «есть ли ещё» решается по своему
+   * числу, а не по общему `total`.
+   */
+  scopeTotals?: Record<string, number>;
   [key: string]: unknown;
 }
 

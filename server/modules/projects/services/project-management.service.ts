@@ -1,3 +1,4 @@
+import fs2 from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
@@ -8,7 +9,7 @@ import type {
   ServerScope,
   WorkspacePathValidationResult,
 } from '@/shared/types.js';
-import { AppError, normalizeProjectPath, normalizeServerScope, validateWorkspacePath } from '@/shared/utils.js';
+import { AppError, getWorkspacesRoot, normalizeProjectPath, normalizeServerScope, validateWorkspacePath } from '@/shared/utils.js';
 
 type CreateProjectInput = {
   projectPath: string;
@@ -19,12 +20,14 @@ type CreateProjectInput = {
    * проектах, и человеку пришлось бы переносить её вручную.
    */
   serverScope?: ServerScope;
+  /** Кто создал проект руками — отличает ручную навигацию от автопапок. */
+  createdByUserId?: number | null;
 };
 
 type CreateProjectDependencies = {
   validatePath: (projectPath: string) => Promise<WorkspacePathValidationResult>;
   ensureWorkspaceDirectory: (projectPath: string) => Promise<void>;
-  persistProjectPath: (projectPath: string, customName: string | null) => CreateProjectPathResult;
+  persistProjectPath: (projectPath: string, customName: string | null, createdByUserId?: number | null) => CreateProjectPathResult;
   getProjectByPath: (projectPath: string) => ProjectRepositoryRow | null;
 };
 
@@ -61,8 +64,8 @@ const defaultDependencies: CreateProjectDependencies = {
       });
     }
   },
-  persistProjectPath: (projectPath: string, customName: string | null): CreateProjectPathResult =>
-    projectsDb.createProjectPath(projectPath, customName),
+  persistProjectPath: (projectPath: string, customName: string | null, createdByUserId: number | null = null): CreateProjectPathResult =>
+    projectsDb.createProjectPath(projectPath, customName, createdByUserId),
   getProjectByPath: (projectPath: string): ProjectRepositoryRow | null =>
     projectsDb.getProjectPath(projectPath),
 };
@@ -94,16 +97,56 @@ function mapProjectRowToApiView(projectRow: ProjectRepositoryRow): ProjectApiVie
   };
 }
 
+/**
+ * Путь из имени — владелец 30.11.26: «при создании проекта во всех ИИ просто
+ * создаётся проект, какие нафиг пути». Человек даёт только название, каталог
+ * заводится сам в ~/.cloudcli/workspaces/<слаг> и остаётся внутренней
+ * деталью: devin-чатам локальный путь не нужен вовсе, а машинерия проекта
+ * построена на путях — пусть он будет, но невидимым.
+ */
+function deriveWorkspacePathFromName(customName: string): string {
+  const base = path.join(getWorkspacesRoot(), 'projects');
+  const slug = slugifyProjectName(customName) || 'project';
+  let candidate = path.join(base, slug);
+  let suffix = 2;
+  while (fs2.existsSync(candidate)) {
+    candidate = path.join(base, `${slug}-${suffix}`);
+    suffix += 1;
+  }
+  return candidate;
+}
+
+function slugifyProjectName(name: string): string {
+  const translit: Record<string, string> = {
+    а: 'a', б: 'b', в: 'v', г: 'g', д: 'd', е: 'e', ё: 'e', ж: 'zh', з: 'z',
+    и: 'i', й: 'y', к: 'k', л: 'l', м: 'm', н: 'n', о: 'o', п: 'p', р: 'r',
+    с: 's', т: 't', у: 'u', ф: 'f', х: 'h', ц: 'c', ч: 'ch', ш: 'sh',
+    щ: 'sch', ъ: '', ы: 'y', ь: '', э: 'e', ю: 'yu', я: 'ya',
+  };
+  return name
+    .toLowerCase()
+    .split('')
+    .map((ch) => translit[ch] ?? ch)
+    .join('')
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 48);
+}
+
 export async function createProject(
   input: CreateProjectInput,
   dependencies: CreateProjectDependencies = defaultDependencies,
 ): Promise<CreateProjectServiceResult> {
-  const normalizedPath = normalizeProjectPath(input.projectPath || '');
+  let normalizedPath = normalizeProjectPath(input.projectPath || '');
   if (!normalizedPath) {
-    throw new AppError('path is required', {
-      code: 'PROJECT_PATH_REQUIRED',
-      statusCode: 400,
-    });
+    const name = typeof input.customName === 'string' ? input.customName.trim() : '';
+    if (!name) {
+      throw new AppError('path is required', {
+        code: 'PROJECT_PATH_REQUIRED',
+        statusCode: 400,
+      });
+    }
+    normalizedPath = normalizeProjectPath(deriveWorkspacePathFromName(name));
   }
 
   const pathValidation = await dependencies.validatePath(normalizedPath);
@@ -119,7 +162,7 @@ export async function createProject(
   await dependencies.ensureWorkspaceDirectory(resolvedProjectPath);
 
   const normalizedCustomName = resolveDisplayName(input.customName ?? null, resolvedProjectPath);
-  const persistedProject = dependencies.persistProjectPath(resolvedProjectPath, normalizedCustomName);
+  const persistedProject = dependencies.persistProjectPath(resolvedProjectPath, normalizedCustomName, input.createdByUserId ?? null);
 
   if (persistedProject.outcome === 'active_conflict') {
     throw new AppError('Project path already exists and is active', {

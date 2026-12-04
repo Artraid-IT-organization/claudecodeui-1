@@ -5,8 +5,10 @@ import { ReleaseInfo } from '../shared/types';
 export type InstallMode = 'git' | 'npm';
 
 export const useVersionCheck = () => {
-  // Always empty: the upstream release check that used to populate these was
-  // removed (see the note further down), so the update banner never shows.
+  // Плашки «Доступно обновление» больше нет вовсе (решение владельца 30.11.26):
+  // свежая сборка доезжает сама — lib/appUpdate перезагружает скрытую страницу
+  // сразу, видимую — в бездействии. Флаг держим ложным, чтобы обвязка типов
+  // не менялась; элементы сайдбара, читавшие его, удалены там же.
   const updateAvailable = false;
   const latestVersion: string | null = null;
   const releaseInfo: ReleaseInfo | null = null;

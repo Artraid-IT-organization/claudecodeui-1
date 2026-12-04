@@ -13,6 +13,7 @@ import cors from 'cors';
 
 import { installProcessGuards } from '@/shared/process-guards.js';
 import { adoptSurvivors, markShuttingDown } from '@/modules/providers/list/claude/survivor-runs.js';
+import { agentRoomsAvailable } from '@/shared/agent-rooms.js';
 import { warmSearchIndexes } from '@/modules/providers/services/session-conversations-search.service.js';
 import { broadcastRealtimeEvent } from '@/modules/websocket/services/websocket-state.service.js';
 import { AppError, findApplicationRoot, getClaudeJsonPath, getModuleDirectory, IS_PLATFORM, OPEN_REGISTRATION, terminalTextStyles } from '@/shared/utils.js';
@@ -25,8 +26,8 @@ import {
     startSessionActivitySync,
     stopSessionActivitySync,
 } from '@/modules/providers/index.js';
-import { userDb, initializeDatabase, sessionsDb  } from '@/modules/database/index.js';
-import { createWebSocketServer, dispatchChatQueues } from '@/modules/websocket/index.js';
+import { userDb, initializeDatabase, sessionsDb, chatRunsDb, devinConnectionsDb  } from '@/modules/database/index.js';
+import { chatRunRegistry, createWebSocketServer, dispatchChatQueues, reconcilePersistedRuns, startRunWatchdog } from '@/modules/websocket/index.js';
 
 import { getConnectableHost } from '../shared/networkHosts.js';
 
@@ -46,9 +47,13 @@ import { createAgentModule } from './modules/agent/index.js';
 import projectModuleRoutes from './modules/projects/projects.routes.js';
 import notificationRoutes from './modules/notifications/notifications.routes.js';
 import { promptPresetsRoutes } from './modules/presets/index.js';
+import { savedPromptsRoutes } from './modules/saved-prompts/index.js';
 import { chatGroupsRoutes } from './modules/chat-groups/index.js';
 import { handoffRoutes } from './modules/handoff/index.js';
 import { openTabsRoutes } from './modules/open-tabs/index.js';
+import { messageFeedbackRoutes } from './modules/message-feedback/index.js';
+import diagnosticsRoutes from './modules/diagnostics/diagnostics.routes.js';
+import { updatesRoutes } from './modules/updates/index.js';
 import { startChatGroupClassifier } from './modules/chat-groups/chat-group-classifier.js';
 import { userRoutes } from './modules/user/index.js';
 import {
@@ -66,6 +71,11 @@ import { worktreesRoutes } from './modules/worktrees/index.js';
 import browserUseMcpRoutes from './modules/browser-use/browser-use-mcp.routes.js';
 import { browserUseService } from './modules/browser-use/browser-use.service.js';
 import { configureWebPush } from './modules/notifications/index.js';
+import {
+  createMacStatusRouter,
+  createMacStatusService,
+  getMacStatusConfig,
+} from './modules/mac-status/index.js';
 
 // Модули загружаются раньше любого кода, поэтому защита ставится сразу
 // после блока импортов — до первого запроса и до открытия сокетов.
@@ -150,6 +160,8 @@ const agentRoutes = createAgentModule({
     queryOpenCode,
 });
 
+const macStatusService = createMacStatusService(getMacStatusConfig());
+
 // Single WebSocket server that handles chat, shell, and plugin proxy paths.
 const wss = createWebSocketServer(server, {
     verifyClient: {
@@ -191,6 +203,8 @@ app.use(express.urlencoded({ limit: '50mb', extended: true }));
 
 // Public health check endpoint (no authentication required)
 app.get('/health', (req, res) => {
+    const activeRuns = chatRunRegistry.listRunningRuns();
+    const restartBlockingRuns = chatRunRegistry.listRestartBlockingRuns();
     res.json({
         status: 'ok',
         timestamp: new Date().toISOString(),
@@ -199,7 +213,12 @@ app.get('/health', (req, res) => {
         accountLabel: ACCOUNT_LABEL,
         secondServerLabel: SECOND_SERVER_LABEL,
         switchAccountUrl: SWITCH_ACCOUNT_URL,
-        accountEmail: CLAUDE_ACCOUNT_EMAIL
+        accountEmail: CLAUDE_ACCOUNT_EMAIL,
+        activeRuns: activeRuns.length,
+        restartBlockingRuns: restartBlockingRuns.length,
+        draining: chatRunRegistry.isShutdownDraining(),
+        // Комнаты агентов живы — сторожи (~/self-heal) читают это без разбора журнала.
+        agentRooms: agentRoomsAvailable(),
     });
 });
 
@@ -208,6 +227,9 @@ app.use('/api', validateApiKey);
 
 // Authentication routes (public)
 app.use('/api/auth', authRoutes);
+
+// MacBook connection status (public endpoint used by the header indicator)
+app.use('/api/mac-status', createMacStatusRouter(macStatusService));
 
 // Resolves the authenticated user's own CLAUDE_CONFIG_DIR/workspace/API key
 // for the rest of the request (OPEN_REGISTRATION instances only - a no-op
@@ -243,10 +265,16 @@ app.use('/api/system', withUserRuntimeContext, systemRoutes);
 
 app.use('/api/notifications', withUserRuntimeContext, notificationRoutes);
 app.use('/api/prompt-presets', withUserRuntimeContext, promptPresetsRoutes);
+app.use('/api/saved-prompts', withUserRuntimeContext, savedPromptsRoutes);
 app.use('/api/chat-groups', withUserRuntimeContext, chatGroupsRoutes);
 // «Продолжить в новом чате»: выжимка главного из длинного чата.
 app.use('/api/handoff', withUserRuntimeContext, handoffRoutes);
 app.use('/api/open-tabs', withUserRuntimeContext, openTabsRoutes);
+// Лайк/дизлайк формата ответа — референс ~/response-format-memory, upsert по message_id.
+app.use('/api/messages', withUserRuntimeContext, messageFeedbackRoutes);
+app.use('/api/diagnostics', withUserRuntimeContext, diagnosticsRoutes);
+// Плашка «Обновить»: пул изменений с другого сервера — применить/отложить/разобрать.
+app.use('/api/updates', withUserRuntimeContext, updatesRoutes);
 
 // User API Routes (protected)
 app.use('/api/user', withUserRuntimeContext, userRoutes);
@@ -515,6 +543,9 @@ async function startServer() {
             console.log(`${terminalTextStyles.tip('[TIP]')}  Run "cloudcli status" for full configuration details`);
             console.log('');
 
+            // Start monitoring MacBook SOCKS tunnel (127.0.0.1:1080 by default).
+            macStatusService.start();
+
             // Start watching the projects folder for changes. Skipped on
             // OPEN_REGISTRATION: with no fixed CLAUDE_CONFIG_DIR for this
             // instance, the watcher's boot-time root falls back to the
@@ -553,19 +584,44 @@ async function startServer() {
                 },
                 // Этап по хвосту переписки — иначе плашка до конца работы
                 // писала «Ожидает модель», и чат выглядел зависшим.
-                onPhase: (appSessionId, provider, phase) => {
+                onPhase: (appSessionId, phase, provider) => {
                     if (!phase) return;
                     const event = JSON.stringify({
                         kind: 'run_phase',
                         sessionId: appSessionId,
-                        provider: provider || 'claude',
+                        provider,
                         text: phase.phase,
                         detail: phase.detail,
                         timestamp: new Date().toISOString(),
                     });
                     broadcastRealtimeEvent(event, provider || 'claude');
                 },
-                onGone: (appSessionId, provider) => {
+                onGone: (appSessionId, provider, endedCleanly) => {
+                    // Ход вёл процесс прошлого сервера — его строка в
+                    // chat_runs наша. «Нет процесса» ≠ «дожил»: убитый
+                    // обрывом пайпа/памяти агент — это обрыв, а не ответ.
+                    // endedCleanly: claude/codex судим по хвосту переписки,
+                    // devin финала снаружи не видно — считаем доехавшим.
+                    const endedStatus = endedCleanly === false ? 'interrupted' : 'completed';
+                    const endedError = endedCleanly === false
+                        ? 'Процесс агента оборвался до конца хода — результата не было.'
+                        : null;
+                    try {
+                        chatRunsDb.finishRunningForSession(appSessionId, { status: endedStatus, error: endedError });
+                    } catch { /* журнала может и не быть — старые ходы без строки */ }
+                    if (endedCleanly === false) {
+                        try {
+                            broadcastRealtimeEvent(JSON.stringify({
+                                kind: 'run_terminal',
+                                sessionId: appSessionId,
+                                provider,
+                                status: 'interrupted',
+                                error: endedError,
+                                finishedAt: new Date().toISOString(),
+                                timestamp: new Date().toISOString(),
+                            }), provider || 'claude');
+                        } catch { /* вкладок нет — подписка покажет из журнала */ }
+                    }
                     // Порядок важен: страница не перечитывает переписку, пока
                     // считает чат работающим. Сначала «чат свободен», потом
                     // «перечитай» — иначе последний ответ агента не появлялся
@@ -581,15 +637,26 @@ async function startServer() {
                         kind: 'complete',
                         sessionId: appSessionId,
                         actualSessionId: appSessionId,
-                        provider: provider || 'claude',
-                        exitCode: 0,
-                        success: true,
+                        provider,
+                        exitCode: endedCleanly === false ? 1 : 0,
+                        success: endedCleanly !== false,
                         timestamp: new Date().toISOString(),
                     });
                     broadcastRealtimeEvent(idle, provider || 'claude');
                     // Агент, переживший перезапуск сайта, закончил — значит и
                     // очередь этого чата может идти дальше.
                     dispatchChatQueues();
+                },
+                // Codex can discover its native thread id after the old web
+                // process has already exited. Persist the mapping when the
+                // new server adopts the worker so history/resume still use
+                // the same conversation.
+                onProviderSession: (appSessionId, providerSessionId, _provider, transcriptPath) => {
+                    sessionsDb.assignProviderSessionId(appSessionId, providerSessionId);
+                    if (transcriptPath) {
+                        sessionsDb.setJsonlPathIfMissing(appSessionId, transcriptPath);
+                    }
+                    void broadcastSessionUpserted(appSessionId).catch(() => {});
                 },
                 // У пережившего рестарт Devin-хода есть живой супервизор:
                 // переподключаемся к его сокету, чтобы незакрытые запросы
@@ -608,6 +675,23 @@ async function startServer() {
                     }
                 },
             });
+            // Survivor map is now authoritative: queued messages cannot race
+            // a still-running process from the previous server generation.
+
+            // Журнал chat_runs: строки «running», оставшиеся после усыновления
+            // без живого процесса, — оборванные ходы прошлого сервера (авария,
+            // OOM, kill). Закрываем их с причиной и возвращаем недошедшие
+            // сообщения в очередь — до обхода очередей.
+            try {
+                reconcilePersistedRuns();
+            } catch (error) {
+                console.warn('[run-reconcile] сверка журнала ходов не удалась:', error instanceof Error ? error.message : error);
+            }
+            // Сторож идущих ходов: «running» с мёртвым процессом получает
+            // видимый терминальный статус, а не вечное молчание ленты.
+            startRunWatchdog();
+
+            dispatchChatQueues();
 
             // Выжимки переписки для поиска — заранее и не сразу после старта:
             // первый поиск после выкатки не ждёт разбора всей переписки.
@@ -619,6 +703,39 @@ async function startServer() {
                     .catch((error) => console.warn('[search-index] прогрев не удался:', error?.message ?? error));
             }, 30_000).unref();
 
+            // FTS-индекс чатов: фоновая сверка закрывает хвосты, которые не
+            // вошли в бюджет reconcile на поисковом запросе. Первая — сразу за
+            // прогревом выжимок (индекс читает их же), дальше раз в минуту.
+            // Сверка отдаёт ход между чатами и может идти дольше минуты —
+            // следующая не стартует, пока не закончилась предыдущая.
+            let chatIndexRunning = false;
+            const reconcileChatIndex = async (): Promise<void> => {
+                if (chatIndexRunning) return;
+                chatIndexRunning = true;
+                try {
+                    const { reconcileChatSearchIndex } = await import('@/modules/providers/services/chat-search-index.service.js');
+                    const { extractorFor } = await import('@/modules/providers/services/session-conversations-search.service.js');
+                    const result = await reconcileChatSearchIndex(sessionsDb.getAllSessions(), {
+                        maxSessions: 400,
+                        budgetMs: 10_000,
+                        extractorFor,
+                        devinConnectionsDb,
+                    });
+                    if (result.indexed > 0 || result.deleted > 0 || result.remaining > 0) {
+                        console.log(`[chat-search] индекс: +${result.indexed} −${result.deleted}, осталось ${result.remaining}`);
+                    }
+                } catch (error) {
+                    console.warn('[chat-search] фоновая сверка не удалась:', error instanceof Error ? error.message : error);
+                } finally {
+                    chatIndexRunning = false;
+                }
+            };
+            setTimeout(() => {
+                void reconcileChatIndex().finally(() => {
+                    setInterval(() => void reconcileChatIndex(), 60_000).unref();
+                });
+            }, 45_000).unref();
+
             // Start server-side plugin processes for enabled plugins
             startEnabledPluginServers().catch(err => {
                 console.error('[Plugins] Error during startup:', err.message);
@@ -627,27 +744,100 @@ async function startServer() {
 
         await closeSessionsWatcher();
         stopSessionActivitySync();
-        // Clean up plugin processes on shutdown
-        const shutdownRuntimeServices = async () => {
-            // Первым делом: агенты не должны умереть вместе с сервером.
-            markShuttingDown();
-            try {
-                await browserUseService.stopAllSessions();
-            } catch (err) {
-                console.error('[Browser] Error stopping sessions during shutdown:', getErrorMessage(err));
+        let shutdownPromise: Promise<void> | null = null;
+        const shutdownRuntimeServices = (): Promise<void> => {
+            if (shutdownPromise) {
+                return shutdownPromise;
             }
-            try {
-                await stopAllPlugins();
-            } catch (err) {
-                console.error('[Plugins] Error stopping plugins during shutdown:', getErrorMessage(err));
-            }
-            try {
-                await removeLocalServerMarker();
-            } catch (err) {
-                console.error('[Local Server] Error removing server marker during shutdown:', getErrorMessage(err));
-            }
-            process.exit(0);
+
+            shutdownPromise = (async () => {
+                // Сразу закрываем вход новым запускам: сообщения, пришедшие во
+                // время ожидания, остаются в серверной очереди и уйдут после
+                // подъёма новой версии. Claude и Codex живут отдельно от сайта и
+                // усыновляются новым сервером; ждём только остальные, неживучие runtime.
+                chatRunRegistry.beginShutdownDrain();
+                markShuttingDown();
+
+                const waitingSince = Date.now();
+                let lastProgressLog = 0;
+                while (true) {
+                    const blockingRuns = chatRunRegistry.listRestartBlockingRuns();
+                    if (blockingRuns.length === 0) {
+                        break;
+                    }
+
+                    const now = Date.now();
+                    if (lastProgressLog === 0 || now - lastProgressLog >= 30_000) {
+                        const labels = blockingRuns
+                            .map((run) => `${run.provider}:${run.sessionId}`)
+                            .join(', ');
+                        console.log(
+                            `[shutdown-drain] жду ${blockingRuns.length} активн. ход(а/ов) перед перезапуском: ${labels}`,
+                        );
+                        lastProgressLog = now;
+                    }
+                    await new Promise((resolve) => setTimeout(resolve, 1_000));
+                }
+                if (lastProgressLog !== 0) {
+                    console.log(`[shutdown-drain] активные ходы закончились за ${Math.round((Date.now() - waitingSince) / 1000)} с — перезапускаюсь`);
+                }
+
+                // Ходы, чей prompt так и не доехал до выживающего процесса
+                // (зависшая сборка, поздний SIGTERM), умирают вместе с нами —
+                // их сообщения возвращаем в серверную очередь: обход очередей
+                // после подъёма отправит их заново.
+                try {
+                    chatRunRegistry.requeueUnanchoredRuns();
+                } catch (err) {
+                    console.error('[shutdown-drain] возврат недоставленных сообщений в очередь не удался:', getErrorMessage(err));
+                }
+
+                try {
+                    await browserUseService.stopAllSessions();
+                } catch (err) {
+                    console.error('[Browser] Error stopping sessions during shutdown:', getErrorMessage(err));
+                }
+                try {
+                    await stopAllPlugins();
+                } catch (err) {
+                    console.error('[Plugins] Error stopping plugins during shutdown:', getErrorMessage(err));
+                }
+                try {
+                    macStatusService.stop();
+                } catch (err) {
+                    console.error('[MacStatus] Error stopping monitor during shutdown:', getErrorMessage(err));
+                }
+                try {
+                    await removeLocalServerMarker();
+                } catch (err) {
+                    console.error('[Local Server] Error removing server marker during shutdown:', getErrorMessage(err));
+                }
+                process.exit(0);
+            })();
+
+            return shutdownPromise;
         };
+        // Штатная выкладка заранее закрывает вход новым запускам этим
+        // сигналом и ждёт restartBlockingRuns=0 ещё ДО systemctl restart.
+        // Поэтому даже системный 90-секундный TimeoutStopSec не участвует.
+        // Это аренда на 2 минуты: скрипт повторяет сигнал каждые 5 с, а если
+        // он оборвался — вход открывается сам (chat-run-registry, 04.10.26).
+        // Закрывать вход — только когда мешающих ходов уже нет: 04.10.26 22:01 и
+        // 22:15 выкладка закрыла вход и ждала ход Devin десятки минут — всё это
+        // время чаты Devin отвечали «В очереди». Защита здесь, а не в скрипте:
+        // скрипт каждый чат берёт из своей копии кода, старая копия закрывала бы
+        // вход снова. Скрипт ждёт draining=true при restartBlockingRuns=0 — это
+        // наступит, когда ходы закончатся и придёт следующий сигнал.
+        process.on('SIGUSR2', () => {
+            const blocking = chatRunRegistry.listRestartBlockingRuns();
+            if (blocking.length > 0) {
+                // Аренду не выдаём и не продлеваем: выданная сама погаснет за 2 мин.
+                return;
+            }
+            if (chatRunRegistry.beginPreRestartDrain()) {
+                console.log('[shutdown-drain] новые ходы неживучих провайдеров закрыты до перезапуска, их сообщения остаются в очереди');
+            }
+        });
         process.on('SIGTERM', () => void shutdownRuntimeServices());
         process.on('SIGINT', () => void shutdownRuntimeServices());
     } catch (error) {

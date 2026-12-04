@@ -8,18 +8,25 @@ import { useWebSocket } from '../../../contexts/WebSocketContext';
 import PermissionContext from '../../../contexts/PermissionContext';
 import type { ChatInterfaceProps, ChatMessage, PermissionMode, Provider  } from '../types/types';
 import { useChatProviderState } from '../hooks/useChatProviderState';
-import { useChatSessionState } from '../hooks/useChatSessionState';
+import { useChatSessionState, chatMessageToNormalized } from '../hooks/useChatSessionState';
 import { useChatRealtimeHandlers } from '../hooks/useChatRealtimeHandlers';
+import { createStreamingScheduler } from '../hooks/streamingScheduler';
 import { useChatComposerState } from '../hooks/useChatComposerState';
 import { useSessionStore } from '../../../stores/useSessionStore';
 import { authenticatedFetch } from '../../../utils/api';
+import { registerVoiceDispatcher } from '../../../lib/voiceDelivery';
+import { draftScopeFor } from '../utils/chatStorage';
 
 import ChatMessagesPane from './subcomponents/ChatMessagesPane';
 import ChatRequestBar from './subcomponents/ChatRequestBar';
 import ChatComposer from './subcomponents/ChatComposer';
 import CommandResultModal from './subcomponents/CommandResultModal';
 import RewindConfirmDialog from './subcomponents/RewindConfirmDialog';
+import { RunOutcomeBanner } from './subcomponents/RunOutcomeBanner';
 import { knownRunStartedAt } from '../utils/liveRunCursor';
+import { normalizedToChatMessages } from '../hooks/useChatMessages';
+import { waitForFreshTailAfterReconnect } from '../utils/reconnectVerdict';
+import { readSelectedProviderRaw } from '../../../utils/selectedProvider';
 
 /**
  * Сколько ждать после восстановления связи, прежде чем признать ответ
@@ -27,6 +34,16 @@ import { knownRunStartedAt } from '../utils/liveRunCursor';
  * мгновенно — без этой паузы живой ответ объявлялся бы неудачей.
  */
 const RECONNECT_GRACE_MS = 8000;
+
+/**
+ * Спасение недоставленного первого сообщения (write-ahead 02.12.26): если
+ * чат создался, но первая отправка умерла в браузере до сокета, на сервере
+ * лежит страховочная копия текста. При открытии чата спрашиваем её разово;
+ * есть текст — отправляем обычным chat.send, сервер копию при этом снимает.
+ * Повторной отправки не бывает: колонка очищается приёмом любого сообщения
+ * чата, а пустая копия не возвращается вовсе.
+ */
+const pendingFirstRescuedSessionIds = new Set<string>();
 
 function ChatInterface({
   isActive,
@@ -49,25 +66,60 @@ function ChatInterface({
   newSessionTrigger,
   onStartNewChat,
   onShowAllTasks,
+  isMobileSidebarOpen,
 }: ChatInterfaceProps) {
   const { tasksEnabled, isTaskMasterInstalled } = useTasksSettings();
   const { subscribe, isConnected } = useWebSocket();
   const { t } = useTranslation('chat');
 
   const sessionStore = useSessionStore();
+
+  // Диктовка «с отправкой» для чата, который сейчас не открыт: очередь
+  // voiceDelivery отдаёт текст сюда, а chat.send сам лежит до расписки
+  // сервера — итог одинаков при закрытой вкладке и при обрыве сети.
+  useEffect(() => registerVoiceDispatcher((sessionId, text) => {
+    sendMessage({ type: 'chat.send', sessionId, content: text, options: {} });
+  }), [sendMessage]);
+
+  // Разовое спасение недоставленного первого сообщения при открытии чата.
+  const rescueSessionId = selectedSession?.id ?? null;
+  useEffect(() => {
+    if (!rescueSessionId || !isConnected || pendingFirstRescuedSessionIds.has(rescueSessionId)) {
+      return;
+    }
+    pendingFirstRescuedSessionIds.add(rescueSessionId);
+    let cancelled = false;
+    void (async () => {
+      try {
+        const response = await authenticatedFetch(
+          `/api/providers/sessions/${encodeURIComponent(rescueSessionId)}/pending-first-message`,
+        );
+        if (!response.ok) return;
+        const body = await response.json();
+        const text = typeof body?.data?.pendingFirstMessage === 'string'
+          ? body.data.pendingFirstMessage.trim()
+          : '';
+        if (!text || cancelled) return;
+        sendMessage({
+          type: 'chat.send',
+          sessionId: rescueSessionId,
+          content: text,
+          options: {},
+        });
+      } catch {
+        // Сеть/таймаут — копия лежит на сервере, спасение повторится при
+        // следующем открытии чата (реестр срабатываний локальный, на вкладку).
+        pendingFirstRescuedSessionIds.delete(rescueSessionId);
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [rescueSessionId, isConnected, sendMessage]);
   // Keyed by session id, NOT one buffer for the whole component. A client can
   // receive live deltas for more than one session at a time — watching a run
   // started elsewhere (another device, the CLI) while typing in your own is
-  // the ordinary case, not an edge case. With a single shared buffer those
+  // the ordinary case, not an edge case. With a single shared scheduler those
   // two streams concatenate into each other and both sessions render text
   // that belongs to the other one.
-  const streamTimerRef = useRef(new Map<string, number>());
-  const accumulatedStreamRef = useRef(new Map<string, string>());
-  // Mirrors streamTimerRef/accumulatedStreamRef for the live thinking block —
-  // a separate accumulator because thinking and reply text are independent
-  // live rows within one turn (see useChatRealtimeHandlers' flushThinking).
-  const thinkingStreamTimerRef = useRef(new Map<string, number>());
-  const accumulatedThinkingRef = useRef(new Map<string, string>());
   const thinkingStartedAtRef = useRef(new Map<string, number>());
   // When each session's `chat.subscribe` was last sent; idle acks older than
   // a later local request are discarded as stale.
@@ -76,16 +128,6 @@ function ChatInterface({
   // on every sequenced frame, read whenever a `chat.subscribe` is sent so the
   // server replays only the events this client actually missed.
   const lastSeqRef = useRef(new Map<string, number>());
-
-  const resetStreamingState = useCallback(() => {
-    for (const timer of streamTimerRef.current.values()) clearTimeout(timer);
-    for (const timer of thinkingStreamTimerRef.current.values()) clearTimeout(timer);
-    streamTimerRef.current.clear();
-    thinkingStreamTimerRef.current.clear();
-    accumulatedStreamRef.current.clear();
-    accumulatedThinkingRef.current.clear();
-    thinkingStartedAtRef.current.clear();
-  }, []);
 
   const {
     provider,
@@ -115,15 +157,45 @@ function ChatInterface({
     providerModelActions,
     selectProviderModel,
     selectProviderEffort,
+    selectComposerModel,
+    isPinnedProject,
+    brainProvider,
+    pendingBrainProvider,
+    setPendingBrainProvider,
     resolvePermissionModeForProvider,
   } = useChatProviderState({
     selectedSession,
     selectedProject,
   });
 
+  // Frame-coalesced schedulers for live text/thinking streams. The scheduler
+  // callback reads the provider from a ref so a mid-stream provider switch
+  // does not flush stale metadata.
+  const providerRef = useRef(provider);
+  // Подпись/значок ленты: у чата закреплённой вкладки — мозг самой сессии
+  // (brainProvider), у остальных — глобальный выбор composer'а, как раньше.
+  // Иначе ответ Claude в «Промптах» подписывался бы Devin (Егор 26.10.26).
+  const feedProvider = isPinnedProject ? brainProvider : provider;
+  providerRef.current = feedProvider;
+  const streamSchedulerRef = useRef(createStreamingScheduler((sid, text) => {
+    sessionStore.updateStreaming(sid, text, providerRef.current);
+  }));
+  const thinkingSchedulerRef = useRef(createStreamingScheduler((sid, text) => {
+    sessionStore.updateThinkingStreaming(sid, text, providerRef.current);
+  }));
+
+  const resetStreamingState = useCallback(() => {
+    streamSchedulerRef.current?.reset();
+    thinkingSchedulerRef.current?.reset();
+    thinkingStartedAtRef.current.clear();
+  }, []);
+
   const {
     chatMessages,
     addMessage,
+    addPendingSendMessage,
+    bindPendingMessages,
+    discardPendingSendMessages,
     sessionActivity,
     isProcessing,
     canAbortSession,
@@ -153,9 +225,11 @@ function ChatInterface({
     requestLatestMessages,
     loadOlderMessagesNow,
     historyLoadError,
+    historyLoadErrorKind,
     retryHistoryLoad,
     transcriptMissing,
     setTopSentinel,
+    isHistorySyncing,
   } = useChatSessionState({
     isActive,
     selectedProject,
@@ -176,8 +250,16 @@ function ChatInterface({
   // the session gateway before the first send. Record it locally and put it
   // in the URL — this id never changes again, so there is no later handoff.
   const handleSessionEstablished = useCallback<NonNullable<ChatInterfaceProps['onSessionEstablished']>>((sessionId, context) => {
-    setCurrentSessionId(sessionId);
+    // activate === false: к концу фонового создания человек уже ушёл с экрана
+    // нового чата в другой — экран не трогаем вообще. Чат регистрируется
+    // (родительский onSessionEstablished) и сообщение доезжает в него по id,
+    // а currentSessionId этого экрана остаётся про выбранный человеком чат —
+    // иначе следующая отправка уходила не в тот разговор (владелец 01.12.26).
     onSessionEstablished?.(sessionId, context);
+    if (context?.activate === false) {
+      return;
+    }
+    setCurrentSessionId(sessionId);
     onNavigateToSession?.(sessionId);
   }, [setCurrentSessionId, onSessionEstablished, onNavigateToSession]);
 
@@ -204,6 +286,7 @@ function ChatInterface({
     attachedFiles,
     setAttachedFiles,
     uploadingFiles,
+    isUploadingAttachments,
     fileErrors,
     getRootProps,
     getInputProps,
@@ -241,6 +324,12 @@ function ChatInterface({
     selectedSession,
     currentSessionId,
     provider,
+    // Папка «Промпты»: options.provider — только ЯВНЫЙ выбор человека в меню
+    // моделей (pendingBrainProvider). Записанный/глобальный мозг не шлём —
+    // сервер принял бы его за явную смену и сбил память папки на Devin
+    // (Егор 27.10.26: «чат показывает Claude, а сообщение запускает Devin»).
+    pinnedBrainProvider: isPinnedProject ? pendingBrainProvider : null,
+    sessionCreateProvider: feedProvider,
     permissionMode,
     cyclePermissionMode,
     currentProviderModel,
@@ -255,6 +344,9 @@ function ChatInterface({
     onStartNewChat,
     onSessionProcessing,
     onSessionEstablished: handleSessionEstablished,
+    addPendingSendMessage,
+    bindPendingMessages,
+    discardPendingSendMessages,
     onInputFocusChange,
     onFileOpen,
     onShowSettings,
@@ -289,6 +381,16 @@ function ChatInterface({
   const lostWhileWaitingRef = useRef(false);
   const isProcessingRef = useRef(isProcessing);
   isProcessingRef.current = isProcessing;
+  const isConnectedRef = useRef(isConnected);
+  isConnectedRef.current = isConnected;
+  // Чат вердикта фиксируется в момент обрыва: если за время ожидания открыть
+  // другую сессию, и догрузка, и проверка, и плашка обязаны остаться в том
+  // чате, где ждали ответ.
+  const liveSessionIdRef = useRef<string | null>(selectedSession?.id ?? null);
+  liveSessionIdRef.current = selectedSession?.id ?? null;
+  const verdictSessionIdRef = useRef<string | null>(null);
+  const reconnectedAtRef = useRef(0);
+  const connectionLostShownRef = useRef(false);
 
   // Ответ мог не только продолжиться — он мог и ЗАКОНЧИТЬСЯ, пока связи не
   // было. Снимок Егора 11.09.26: сообщение обрывается на полуслове («**Что»),
@@ -303,15 +405,20 @@ function ChatInterface({
   const chatMessagesRef = useRef(chatMessages);
   chatMessagesRef.current = chatMessages;
 
-  const replyArrivedAfterLastUserMessage = useCallback(() => {
-    const rows = chatMessagesRef.current;
+  // При выданном sessionId смотрим не в последний рендер, а в сам стор —
+  // догрузка хвоста применяется к нему раньше, чем доедет до chatMessages,
+  // и её видно сразу, без ожидания кадра.
+  const replyArrivedAfterLastUserMessage = useCallback((sessionId?: string) => {
+    const rows = sessionId
+      ? normalizedToChatMessages(sessionStore.getMessages(sessionId))
+      : chatMessagesRef.current;
     for (let index = rows.length - 1; index >= 0; index--) {
       const type = rows[index]?.type;
       if (type === 'user') return false;
       if (type === 'assistant' && (rows[index].content || '').trim().length > 0) return true;
     }
     return false;
-  }, []);
+  }, [sessionStore]);
 
   const wasConnectedRef = useRef(isConnected);
   useEffect(() => {
@@ -320,6 +427,7 @@ function ChatInterface({
 
     if (wasConnected && !isConnected && isProcessing) {
       lostWhileWaitingRef.current = true;
+      verdictSessionIdRef.current = liveSessionIdRef.current;
       return;
     }
 
@@ -329,22 +437,51 @@ function ChatInterface({
 
     // Связь вернулась. Даём серверу время подтвердить, что ответ ещё живёт:
     // подписка уходит сразу, а подтверждение приходит не мгновенно.
+    reconnectedAtRef.current = Date.now();
     const timer = setTimeout(() => {
-      if (!lostWhileWaitingRef.current) return;
-      lostWhileWaitingRef.current = false;
-      if (isProcessingRef.current) return;
-      if (replyArrivedAfterLastUserMessage()) return;
-      addMessage({
-        type: 'error',
-        content: t(
+      void (async () => {
+        // 06.10.26: грейс (8 с) короче таймаута догрузки хвоста (10 с). На
+        // проснувшемся iPhone первый запрос висит в мёртвом соединении до
+        // срока — приговор выносился по УСТАРЕВШЕЙ ленте и объявлял потерю
+        // под готовым ответом; по совету «отправьте ещё раз» уходил дубль.
+        // Сначала ждём, пока хвост реально перечитается (fetchedAt новее
+        // момента реконнекта) — сами дёргая догрузку, — и только потом судим.
+        const readiness = await waitForFreshTailAfterReconnect({
+          sessionId: () => verdictSessionIdRef.current,
+          isProcessing: () => isProcessingRef.current,
+          isConnected: () => isConnectedRef.current,
+          stillArmed: () => lostWhileWaitingRef.current,
+          getFetchedAt: (sid) => sessionStore.getSessionSlot(sid)?.fetchedAt ?? 0,
+          requestLatest: (sid) => requestLatestMessages(sid, true, 'reconnect-verdict'),
+          reconnectedAt: reconnectedAtRef.current,
+        });
+        if (readiness !== 'fresh-tail' && readiness !== 'deadline') return;
+        if (!lostWhileWaitingRef.current) return;
+        lostWhileWaitingRef.current = false;
+        const armedSid = verdictSessionIdRef.current;
+        if (replyArrivedAfterLastUserMessage(armedSid ?? undefined)) return;
+        connectionLostShownRef.current = true;
+        const content = t(
           'errors.connectionLostWhileWaiting',
           'Связь с сервером прервалась, ответ не получен. Отправьте сообщение ещё раз.',
-        ),
-        timestamp: new Date(),
-      });
+        );
+        if (armedSid) {
+          // Плашка принадлежит чату, где ждали ответ: addMessage целился бы
+          // в открытый к этому моменту чат, а снятие ниже ищет в armedSid.
+          const prov = (readSelectedProviderRaw() as Provider) || 'claude';
+          const normalized = chatMessageToNormalized(
+            { type: 'error', clientNotice: 'connection-lost', content, timestamp: new Date() },
+            armedSid,
+            prov,
+          );
+          if (normalized) sessionStore.appendRealtime(armedSid, normalized);
+        } else {
+          addMessage({ type: 'error', clientNotice: 'connection-lost', content, timestamp: new Date() });
+        }
+      })();
     }, RECONNECT_GRACE_MS);
     return () => clearTimeout(timer);
-  }, [isConnected, isProcessing, addMessage, replyArrivedAfterLastUserMessage, t]);
+  }, [isConnected, isProcessing, addMessage, requestLatestMessages, replyArrivedAfterLastUserMessage, sessionStore, t]);
 
   // Ответ продолжился сам — извиняться не за что, снимаем ожидание молча.
   useEffect(() => {
@@ -352,6 +489,19 @@ function ChatInterface({
       lostWhileWaitingRef.current = false;
     }
   }, [isProcessing, isConnected]);
+
+  // Плашка «ответ не получен» сама уходит, когда приговор оказывается ложным:
+  // ход возобновился или ответ доехал после её показа. Оставленная висеть, она
+  // продолжала советовать пересылку под уже пришедшим ответом.
+  useEffect(() => {
+    if (!connectionLostShownRef.current) return;
+    const sid = verdictSessionIdRef.current;
+    if (!isProcessing && !replyArrivedAfterLastUserMessage(sid ?? undefined)) return;
+    connectionLostShownRef.current = false;
+    if (sid) {
+      sessionStore.removeRealtimeWhere(sid, (row) => row.clientNotice === 'connection-lost');
+    }
+  }, [isProcessing, chatMessages, replyArrivedAfterLastUserMessage, sessionStore]);
 
   // Пока связи нет, а ответ ждали, строка состояния показывает не пустоту и не
   // приговор, а честное «восстанавливаем». Прерывать в этот момент нечего,
@@ -374,7 +524,13 @@ function ChatInterface({
   // missed live events, and re-attaches a still-running stream to this socket.
   const handleWebSocketReconnect = useCallback(async () => {
     if (!selectedProject || !selectedSession) return;
-    await requestLatestMessages(selectedSession.id, isActive, 'reconnect');
+    // Сокет на нестабильной сети переподключается пачками (iPhone, RU-выход):
+    // рефреш хвоста на каждый реконнект гнал бы REST-запросы спина-к-спине.
+    // Свежий хвост (<30 с) перечитывать не надо — replay по lastSeq уже добирает
+    // пропущенное, а лишние запросы мигают индикатором истории и дёргают ленту.
+    if (sessionStore.needsLatestRefresh(selectedSession.id)) {
+      await requestLatestMessages(selectedSession.id, isActive, 'reconnect');
+    }
     statusCheckSentAtRef.current.set(selectedSession.id, Date.now());
     sendMessage({
       type: 'chat.subscribe',
@@ -384,7 +540,7 @@ function ChatInterface({
         runStartedAt: knownRunStartedAt(selectedSession.id) ?? null,
       }],
     });
-  }, [isActive, requestLatestMessages, selectedProject, selectedSession, sendMessage]);
+  }, [isActive, requestLatestMessages, selectedProject, selectedSession, sendMessage, sessionStore]);
 
   useChatRealtimeHandlers({
     isActive,
@@ -395,11 +551,9 @@ function ChatInterface({
     setTokenBudget,
     pendingPermissionRequests,
     setPendingPermissionRequests,
-    streamTimerRef,
-    accumulatedStreamRef,
-    thinkingStreamTimerRef,
-    accumulatedThinkingRef,
     thinkingStartedAtRef,
+    streamSchedulerRef,
+    thinkingSchedulerRef,
     lastSeqRef,
     statusCheckSentAtRef,
     onSessionProcessing,
@@ -439,6 +593,14 @@ function ChatInterface({
     pendingPermissionRequests,
     handlePermissionDecision,
   }), [pendingPermissionRequests, handlePermissionDecision]);
+
+  // Чат-адресат надиктованного: область черновика считается ровно так же,
+  // как в useChatComposerState (draftScopeFor), иначе текст попадёт не туда.
+  const voiceSessionId = selectedSession?.id || currentSessionId || null;
+  const voiceTarget = useMemo(() => ({
+    sessionId: voiceSessionId,
+    scope: draftScopeFor(selectedProject?.projectId, voiceSessionId),
+  }), [voiceSessionId, selectedProject?.projectId]);
 
   // A composer pick becomes the default for new chats and, when a session is
   // open, is recorded against that session so reopening it restores this model.
@@ -510,11 +672,11 @@ function ChatInterface({
 
   const handleSelectComposerModel = useCallback(async (model: string) => {
     try {
-      await selectProviderModel(provider, model, currentSessionId || selectedSession?.id || null);
+      await selectComposerModel(model, currentSessionId || selectedSession?.id || null);
     } catch (error) {
       console.error('Error changing the active session model:', error);
     }
-  }, [currentSessionId, provider, selectProviderModel, selectedSession?.id]);
+  }, [currentSessionId, selectComposerModel, selectedSession?.id]);
 
   const handleSelectComposerEffort = useCallback(async (effort: string) => {
     try {
@@ -529,16 +691,25 @@ function ChatInterface({
   // overlapping the last message.
   const hasActivityIndicator = Boolean(sessionActivity && pendingPermissionRequests.length === 0);
 
-  const selectedProviderLabel =
-    provider === 'cursor'
+  // Чем кончился последний ход — из слота стора (сервер: chat_subscribed
+  // .lastRun / рассылка run_terminal). Пока идёт ход — плашки нет, её
+  // место занимает индикатор работы.
+  const outcomeSessionId = currentSessionId || selectedSession?.id || null;
+  const runOutcome = !isProcessing && outcomeSessionId
+    ? (sessionStore.getSessionSlot(outcomeSessionId)?.runOutcome ?? null)
+    : null;
+
+  const feedProviderLabel =
+    feedProvider === 'cursor'
       ? t('messageTypes.cursor')
-      : provider === 'codex'
+      : feedProvider === 'codex'
         ? t('messageTypes.codex')
-        : provider === 'opencode'
+        : feedProvider === 'opencode'
             ? t('messageTypes.opencode', { defaultValue: 'OpenCode' })
-          : provider === 'devin'
+          : feedProvider === 'devin'
             ? t('messageTypes.devin', { defaultValue: 'Devin' })
           : t('messageTypes.claude');
+  const selectedProviderLabel = feedProviderLabel;
 
   if (!selectedProject) {
     return (
@@ -572,7 +743,7 @@ function ChatInterface({
           chatMessages={chatMessages}
           selectedSession={selectedSession}
           currentSessionId={currentSessionId}
-          provider={provider}
+          provider={feedProvider}
           setProvider={(nextProvider) => setProvider(nextProvider as Provider)}
           textareaRef={textareaRef}
           claudeModel={claudeModel}
@@ -592,11 +763,14 @@ function ChatInterface({
           isTaskMasterInstalled={isTaskMasterInstalled}
           onShowAllTasks={onShowAllTasks}
           setInput={setInput}
+          onPromptBrainPick={setPendingBrainProvider}
           isLoadingMoreMessages={isLoadingMoreMessages}
+          isHistorySyncing={isHistorySyncing}
           hasMoreMessages={hasMoreMessages}
           onLoadOlderMessages={loadOlderMessagesNow}
           topSentinelRef={setTopSentinel}
           historyLoadError={historyLoadError}
+          historyLoadErrorKind={historyLoadErrorKind}
           onRetryHistoryLoad={retryHistoryLoad}
           transcriptMissing={transcriptMissing}
           totalMessages={totalMessages}
@@ -611,7 +785,7 @@ function ChatInterface({
           onGrantToolPermission={handleGrantToolPermission}
           showRawParameters={showRawParameters}
           showThinking={showThinking}
-          onRewindToMessage={provider === 'claude' && rewindSessionId ? handleRewindToMessage : undefined}
+          onRewindToMessage={(provider === 'claude' || provider === 'devin') && rewindSessionId ? handleRewindToMessage : undefined}
           selectedProject={selectedProject}
         />
 
@@ -625,17 +799,19 @@ function ChatInterface({
           />
         )}
 
+        {runOutcome && <RunOutcomeBanner outcome={runOutcome} />}
+
         <div className="relative flex-shrink-0">
           {isUserScrolledUp && chatMessages.length > 0 && (
-            <div className="pointer-events-none absolute -top-11 left-0 right-0 z-20 flex justify-center">
+            <div className={`pointer-events-none absolute left-0 right-0 z-20 flex justify-center ${hasActivityIndicator ? '-top-20' : '-top-12'}`}>
               <button
                 type="button"
                 onClick={scrollToBottomAndReset}
                 aria-label={t('input.scrollToBottom', { defaultValue: 'Scroll to bottom' })}
-                className="pointer-events-auto flex h-8 w-8 items-center justify-center rounded-full border border-border/50 bg-card text-muted-foreground shadow-sm transition-all duration-200 hover:bg-accent hover:text-foreground"
+                className="pointer-events-auto flex h-[30px] w-[30px] touch-manipulation items-center justify-center rounded-full border border-primary/40 bg-card text-primary shadow-[0_0_0_1px_hsl(var(--primary)/0.08),0_0_12px_hsl(var(--primary)/0.24)] transition-all duration-200 hover:border-primary/60 hover:bg-accent hover:shadow-[0_0_0_1px_hsl(var(--primary)/0.12),0_0_16px_hsl(var(--primary)/0.34)] active:scale-95"
                 title={t('input.scrollToBottom', { defaultValue: 'Scroll to bottom' })}
               >
-                <ArrowDownIcon className="h-4 w-4" aria-hidden />
+                <ArrowDownIcon className="h-3.5 w-3.5" aria-hidden />
               </button>
             </div>
           )}
@@ -679,6 +855,7 @@ function ChatInterface({
             )
           }
           uploadingFiles={uploadingFiles}
+          isUploadingAttachments={isUploadingAttachments}
           fileErrors={fileErrors}
           showFileDropdown={showFileDropdown}
           filteredFiles={filteredFiles}
@@ -698,6 +875,7 @@ function ChatInterface({
           textareaRef={textareaRef}
           input={input}
           onVoiceTranscript={handleVoiceTranscript}
+          voiceTarget={voiceTarget}
           onInputChange={handleInputChange}
           onTextareaClick={handleTextareaClick}
           onTextareaKeyDown={handleKeyDown}
@@ -709,6 +887,7 @@ function ChatInterface({
           placeholder={t('input.placeholder', { provider: selectedProviderLabel })}
           isTextareaExpanded={isTextareaExpanded}
           sendByCtrlEnter={sendByCtrlEnter}
+          isMobileSidebarOpen={isMobileSidebarOpen}
         />
         </div>
       </div>

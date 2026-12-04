@@ -2,7 +2,9 @@
   "codeBlock": {
     "copy": "复制",
     "copied": "已复制",
-    "copyCode": "复制代码"
+    "copyCode": "复制代码",
+    "runInNewChat": "新聊天",
+    "runInNewChatTitle": "插入新聊天并运行"
   },
   "copyMessage": {
     "copy": "复制消息",
@@ -107,6 +109,7 @@
   "voice": {
     "input": "语音输入",
     "stopRecording": "停止录音",
+    "micPaused": "麦克风已暂停——请保持应用在前台",
     "transcribing": "转写中…",
     "speak": "朗读",
     "stopSpeaking": "停止",
@@ -165,6 +168,7 @@
       "description": "询问有关代码的问题、请求更改或获取开发任务的帮助"
     },
     "loading": {
+      "historySyncing": "正在加载聊天记录…",
       "olderMessages": "正在加载更早的消息...",
       "sessionMessages": "正在加载会话消息..."
     },
@@ -238,5 +242,8 @@
   },
   "tasks": {
     "nextTaskPrompt": "开始下一个任务"
+  },
+  "fileDownload": {
+    "tooltip": "下载文件"
   }
 }

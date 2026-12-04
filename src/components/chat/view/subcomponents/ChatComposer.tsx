@@ -14,6 +14,7 @@ import { PaperclipIcon, Loader2, ArrowUpIcon, MessageSquareShare, Minimize2 } fr
 
 import { useVoiceInput } from '../../hooks/useVoiceInput';
 import { isTouchKeyboard } from '../../../../utils/touchKeyboard';
+import type { VoiceTarget } from '../../../../lib/voiceDelivery';
 import { useVoiceAvailable } from '../../hooks/useVoiceAvailable';
 import type { QueuedDraft } from '../../hooks/useChatComposerState';
 import type { SessionActivity } from '../../../../hooks/useSessionProtection';
@@ -97,6 +98,7 @@ interface ChatComposerProps {
   attachedFiles: File[];
   onRemoveAttachment: (index: number) => void;
   uploadingFiles: Map<string, number>;
+  isUploadingAttachments?: boolean;
   fileErrors: Map<string, string>;
   showFileDropdown: boolean;
   filteredFiles: MentionableFile[];
@@ -116,6 +118,8 @@ interface ChatComposerProps {
   textareaRef: RefObject<HTMLTextAreaElement>;
   input: string;
   onVoiceTranscript?: (text: string, send?: boolean) => void;
+  /** Чат, которому принадлежит диктовка: с ним текст доедет, даже если человек ушёл в другой чат или закрыл сайт. */
+  voiceTarget?: VoiceTarget;
   onInputChange: (event: ChangeEvent<HTMLTextAreaElement>) => void;
   onTextareaClick: (event: MouseEvent<HTMLTextAreaElement>) => void;
   onTextareaKeyDown: (event: KeyboardEvent<HTMLTextAreaElement>) => void;
@@ -127,6 +131,8 @@ interface ChatComposerProps {
   placeholder: string;
   isTextareaExpanded: boolean;
   sendByCtrlEnter?: boolean;
+  /** Hides the composer while the mobile sidebar drawer is open. */
+  isMobileSidebarOpen?: boolean;
 }
 
 export default function ChatComposer({
@@ -163,6 +169,7 @@ export default function ChatComposer({
   attachedFiles,
   onRemoveAttachment,
   uploadingFiles,
+  isUploadingAttachments = false,
   fileErrors,
   showFileDropdown,
   filteredFiles,
@@ -182,6 +189,7 @@ export default function ChatComposer({
   textareaRef,
   input,
   onVoiceTranscript,
+  voiceTarget,
   onInputChange,
   onTextareaClick,
   onTextareaKeyDown,
@@ -193,6 +201,7 @@ export default function ChatComposer({
   placeholder,
   isTextareaExpanded,
   sendByCtrlEnter,
+  isMobileSidebarOpen,
 }: ChatComposerProps) {
   const handoffRunning = handoffStatus === 'running';
   const handoffLevel = contextLevel(tokenBudget);
@@ -261,9 +270,10 @@ export default function ChatComposer({
     if (voiceErrorTimer.current) clearTimeout(voiceErrorTimer.current);
   }, []);
   const noopTranscript = useCallback(() => {}, []);
-  const { state: voiceState, toggle: voiceToggle, stop: voiceStop, requestSend: voiceRequestSend } = useVoiceInput(
+  const { state: voiceState, toggle: voiceToggle, stop: voiceStop, requestSend: voiceRequestSend, micPaused: voiceMicPaused } = useVoiceInput(
     onVoiceTranscript ?? noopTranscript,
     handleVoiceError,
+    voiceTarget,
   );
   const isRecording = voiceState === 'recording';
   const isTranscribing = voiceState === 'transcribing';
@@ -384,6 +394,10 @@ export default function ChatComposer({
   // sitting "too high" with wasted space below it. max() fixes that while
   // still guaranteeing the small base (0.25rem/0.5rem/0.75rem, half the old
   // flat pb-2/sm:pb-4/md:pb-6) as a floor on devices with no safe area.
+  if (isMobileSidebarOpen) {
+    return null;
+  }
+
   return (
     <div className="chat-composer-shell relative flex-shrink-0 px-2 pb-[max(0.25rem,env(safe-area-inset-bottom,0px))] pt-0 sm:px-4 sm:pb-[max(0.5rem,env(safe-area-inset-bottom,0px))] md:px-4 md:pb-[max(0.75rem,env(safe-area-inset-bottom,0px))]">
       {!hasPendingPermissions && (
@@ -407,6 +421,7 @@ export default function ChatComposer({
           id: draft.id,
           content: draft.content,
           attachmentCount: draft.uploadedAttachments?.length ?? draft.attachments.length,
+          error: draft.error,
         }))}
         onEdit={onEditQueuedDraft}
         onDelete={onDeleteQueuedDraft}
@@ -549,6 +564,7 @@ export default function ChatComposer({
             {onVoiceTranscript && voiceAvailable && (
               <VoiceInputButton
                 state={voiceState}
+                micPaused={voiceMicPaused}
                 onToggle={handleVoiceToggle}
                 onEnter={handleVoiceSendKey}
                 errorMsg={voiceError}
@@ -597,7 +613,7 @@ export default function ChatComposer({
                     {
                       key: 'compact',
                       label: 'Сжать в этом чате',
-                      description: 'Встроенное сжатие Claude: тот же чат, лучше сохраняет детали. 1–3 минуты',
+                      description: `Встроенное сжатие ${providerLabel}: тот же чат, лучше сохраняет детали. 1–3 минуты`,
                       icon: Minimize2,
                       onSelect: onCompactHere,
                     },
@@ -645,7 +661,14 @@ export default function ChatComposer({
                 glyph mangling the hint ("странный символ слева"), not as a
                 scrollable row. xl reuses the exact width the original
                 weekly-usage-indicator change already verified clean
-                (1280-1440px) instead of inventing a new cutoff. */}
+                (1280-1440px) instead of inventing a new cutoff.
+
+                On touch-keyboard devices (pointer: coarse) the hint is not
+                rendered at all: there is no Enter key to teach, the row
+                never has room for the whole string, and the fit-measurement
+                can transiently show it clipped mid-word - it rendered as a
+                stray "Entе" fragment next to the model button on a phone. */}
+            {!touchKeyboard && (
             <div
               ref={hintRef}
               aria-hidden={!hintFits}
@@ -655,6 +678,7 @@ export default function ChatComposer({
             >
               {submitHint}
             </div>
+            )}
 
             <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
             <ComposerModelMenu
@@ -695,15 +719,15 @@ export default function ChatComposer({
                   ? false
                   : isRecording
                     ? false
-                    : isTranscribing
+                    : isTranscribing || isUploadingAttachments
                       ? true
                       : !input.trim() && attachedFiles.length === 0
               }
               aria-label={submitAriaLabel}
-              title={submitAriaLabel}
+              title={isUploadingAttachments ? 'Загружаются файлы…' : submitAriaLabel}
               className="h-10 w-10 sm:h-10 sm:w-10"
             >
-              {isTranscribing ? (
+              {isTranscribing || isUploadingAttachments ? (
                 <Loader2 className="h-4 w-4 animate-spin" />
               ) : canQueueDraft ? (
                 <ArrowUpIcon className="h-4 w-4" />
