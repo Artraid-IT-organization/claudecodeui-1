@@ -2,6 +2,7 @@ import fsSync from 'node:fs';
 import readline from 'node:readline';
 
 import { sessionsDb } from '@/modules/database/index.js';
+import { classifyCodexError } from '@/modules/providers/list/codex/codex-errors.js';
 import { parseFilesInputTag, toImageAttachments } from '@/shared/image-attachments.js';
 import type { IProviderSessions } from '@/shared/interfaces.js';
 import type { AnyRecord, FetchHistoryOptions, FetchHistoryResult, NormalizedMessage } from '@/shared/types.js';
@@ -37,6 +38,109 @@ function isVisibleCodexUserMessage(payload: AnyRecord | null | undefined): boole
 
   return typeof payload.message === 'string' && payload.message.trim().length > 0;
 }
+
+/**
+ * Маркеры служебных вставок, которые Codex кладёт в rollout как
+ * `response_item{message, role:'user'}` рядом с настоящим промптом.
+ * С SDK 0.172 события `user_message` больше нет — промпт существует
+ * только в такой записи, и отличить его от инъекций можно только по
+ * началу текста (проверено на живых rollout 0.146/0.172).
+ */
+const CODEX_INJECTED_USER_PREFIXES = [
+  '<environment_context',
+  '# AGENTS.md instructions',
+  '<user_instructions',
+  '<INSTRUCTIONS',
+  '<skills_instructions',
+  '>>> ',
+  'The active permission profile',
+  'Assess the exact planned action',
+  'Host notice:',
+  'The following is the Codex agent history',
+  'Reviewed Codex session id:',
+  '<no retained transcript',
+  'The Codex agent has requested',
+] as const;
+
+function isCodexInjectedUserText(text: string): boolean {
+  const trimmed = text.trimStart();
+  return CODEX_INJECTED_USER_PREFIXES.some((prefix) => trimmed.startsWith(prefix));
+}
+
+/**
+ * Извлекает видимый человеку текст из `response_item{message, role:'user'}`.
+ * Служебные части (env_context, инструкции, служебные маркеры транскрипта)
+ * вырезаются; если после фильтрации ничего не осталось — это не сообщение.
+ * Возвращает null для полностью служебной записи.
+ */
+function extractCodexVisibleUserText(content: unknown): string | null {
+  if (!Array.isArray(content)) {
+    const text = typeof content === 'string' ? content : '';
+    return text.trim() && !isCodexInjectedUserText(text) ? text : null;
+  }
+
+  const parts: string[] = [];
+  for (const item of content) {
+    if (!item || typeof item !== 'object') {
+      continue;
+    }
+    const record = item as AnyRecord;
+    if (record.type !== 'input_text' || typeof record.text !== 'string') {
+      continue;
+    }
+    if (isCodexInjectedUserText(record.text)) {
+      continue;
+    }
+    parts.push(record.text);
+  }
+
+  const text = parts.join('\n').trim();
+  return text ? parts.join('\n') : null;
+}
+
+/**
+ * Изображения из `response_item{message, role:'user'}` нового формата:
+ * части `input_image`/`local_image` с путями на диск.
+ */
+function extractCodexResponseItemUserImages(
+  content: unknown,
+): Array<{ path?: string; data?: string }> | undefined {
+  if (!Array.isArray(content)) {
+    return undefined;
+  }
+  const attachments: Array<{ path?: string; data?: string }> = [];
+  for (const item of content) {
+    if (!item || typeof item !== 'object') {
+      continue;
+    }
+    const record = item as AnyRecord;
+    if (record.type !== 'input_image' && record.type !== 'local_image') {
+      continue;
+    }
+    const candidate = typeof record.path === 'string'
+      ? record.path
+      : typeof record.image_url === 'string'
+        ? record.image_url
+        : '';
+    if (!candidate.trim()) {
+      continue;
+    }
+    if (candidate.startsWith('data:')) {
+      attachments.push({ data: candidate });
+    } else {
+      attachments.push(...toImageAttachments([candidate]));
+    }
+  }
+  return attachments.length > 0 ? attachments : undefined;
+}
+
+/**
+ * Окно дедупликации старого и нового представления промпта: в rollout SDK
+ * до ~0.16x промпт записан И как `event_msg/user_message`, И как
+ * `response_item{message,user}` с почти одинаковой меткой. Совпадение
+ * текста в пределах минуты — копия, а не повторная отправка.
+ */
+const CODEX_USER_MESSAGE_DEDUPE_MS = 60_000;
 
 /**
  * Reads the image attachments Codex records on `user_message` events.
@@ -260,6 +364,9 @@ async function getCodexSessionMessages(
     const completedExecCalls = new Set<string>();
     const subagentsByCallId = new Map<string, CodexSubagentRecord>();
     const subagentsByPath = new Map<string, CodexSubagentRecord>();
+    // Уже отданные тексты пользовательских сообщений: response_item-копия
+    // промпта в старом формате дублирует event_msg/user_message.
+    const recentUserTexts = new Map<string, number>();
     const fileStream = fsSync.createReadStream(sessionFilePath);
     const rl = readline.createInterface({
       input: fileStream,
@@ -301,6 +408,44 @@ async function getCodexSessionMessages(
             },
             images: extractCodexUserImages(entry.payload as AnyRecord),
           });
+          const emittedAt = Date.parse(entry.timestamp);
+          recentUserTexts.set(
+            String(entry.payload.message).trim(),
+            Number.isFinite(emittedAt) ? emittedAt : Number.POSITIVE_INFINITY,
+          );
+        }
+
+        // SDK ≥0.172: промпт человека больше не пишется событием
+        // user_message — он существует только как response_item.
+        if (
+          entry.type === 'response_item'
+          && entry.payload?.type === 'message'
+          && entry.payload.role === 'user'
+        ) {
+          const text = extractCodexVisibleUserText(entry.payload.content);
+          if (text) {
+            const emittedAt = Date.parse(entry.timestamp);
+            const seenAt = recentUserTexts.get(text.trim());
+            const isDualWriteCopy = seenAt !== undefined
+              && (seenAt === Number.POSITIVE_INFINITY
+                || !Number.isFinite(emittedAt)
+                || Math.abs(emittedAt - seenAt) <= CODEX_USER_MESSAGE_DEDUPE_MS);
+            if (!isDualWriteCopy) {
+              messages.push({
+                type: 'user',
+                timestamp: entry.timestamp,
+                message: {
+                  role: 'user',
+                  content: text,
+                },
+                images: extractCodexResponseItemUserImages(entry.payload.content),
+              });
+              recentUserTexts.set(
+                text.trim(),
+                Number.isFinite(emittedAt) ? emittedAt : Number.POSITIVE_INFINITY,
+              );
+            }
+          }
         }
 
         if (
@@ -884,15 +1029,19 @@ export class CodexSessionsProvider implements IProviderSessions {
             toolInput: { items: raw.items },
             toolId: baseId,
           })];
-        case 'error':
+        case 'error': {
+          const classified = classifyCodexError(raw.message?.content || 'Unknown error');
           return [createNormalizedMessage({
             id: baseId,
             sessionId,
             timestamp: ts,
             provider: PROVIDER,
             kind: 'error',
-            content: raw.message?.content || 'Unknown error',
+            content: classified.message,
+            errorCode: classified.code,
+            errorDetail: classified.raw !== classified.message ? classified.raw : undefined,
           })];
+        }
         default:
           return [createNormalizedMessage({
             id: baseId,
@@ -917,13 +1066,16 @@ export class CodexSessionsProvider implements IProviderSessions {
       })];
     }
     if (raw.type === 'turn_failed') {
+      const classified = classifyCodexError(raw.error?.message || 'Turn failed');
       return [createNormalizedMessage({
         id: baseId,
         sessionId,
         timestamp: ts,
         provider: PROVIDER,
         kind: 'error',
-        content: raw.error?.message || 'Turn failed',
+        content: classified.message,
+        errorCode: classified.code,
+        errorDetail: classified.raw !== classified.message ? classified.raw : undefined,
       })];
     }
 
