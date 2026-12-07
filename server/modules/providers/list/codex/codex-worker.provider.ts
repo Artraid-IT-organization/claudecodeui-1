@@ -1,6 +1,6 @@
 import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
-import { appendFile, mkdir, open, writeFile } from 'node:fs/promises';
+import { appendFile, mkdir, mkdtemp, open, writeFile } from 'node:fs/promises';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -20,10 +20,15 @@ import {
   registerSurvivableProcess,
 } from '@/modules/providers/list/claude/survivor-runs.js';
 import { verifyAgentRoom, wrapInAgentRoom } from '@/shared/agent-rooms.js';
+import { runCodexAppServerTurn } from './codex-app-server-turn.js';
 
 export type CodexWorkerJob = {
   appSessionId: string;
   appRunId?: string;
+  clientMessageId?: string;
+  allowEscalatingApprovals?: boolean;
+  planMode?: boolean;
+  controlPath?: string;
   providerSessionId: string | null;
   sessionSummary?: string;
   workingDirectory: string;
@@ -39,6 +44,7 @@ export type CodexWorkerHandle = {
   pid: number;
   eventPath: string;
   startedAt: number;
+  controlPath?: string;
 };
 
 export type CodexWorkerControlEvent = {
@@ -171,13 +177,16 @@ function workerLaunchArgs(): { command: string; args: string[] } {
  * its event file, so closing/restarting the site cannot close SDK pipes or
  * abort the model turn.
  */
-export async function launchCodexWorker(job: Omit<CodexWorkerJob, 'eventPath'>): Promise<CodexWorkerHandle> {
+export async function launchCodexWorker(job: Omit<CodexWorkerJob, 'eventPath' | 'controlPath'>): Promise<CodexWorkerHandle> {
   const dir = liveRunsDir();
   await mkdir(dir, { recursive: true });
   const suffix = `${safeSessionPart(job.appSessionId)}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
   const eventPath = path.join(dir, `codex-${suffix}.events.jsonl`);
   await writeFile(eventPath, '', { encoding: 'utf8', mode: 0o600 });
 
+  const controlPath = process.env.CLOUDUI_CODEX_TRANSPORT === 'app-server'
+    ? path.join(await mkdtemp(path.join(os.tmpdir(), 'cloudui-codex-')), 'turn.sock')
+    : undefined;
   const launch = workerLaunchArgs();
   // Своя комната (agent-rooms): воркер Codex не делит потолок памяти с сайтом.
   const room = wrapInAgentRoom(launch.command, launch.args, process.env, job.appSessionId);
@@ -201,6 +210,7 @@ export async function launchCodexWorker(job: Omit<CodexWorkerJob, 'eventPath'>):
     providerSessionId: job.providerSessionId,
     configDir: process.env.CODEX_HOME || path.join(os.homedir(), '.codex'),
     eventPath,
+    controlPath,
     startedAt,
   });
   if (!child.stdin) {
@@ -213,7 +223,7 @@ export async function launchCodexWorker(job: Omit<CodexWorkerJob, 'eventPath'>):
     const onError = (error: Error) => reject(error);
     child.once('error', onError);
     stdin.once('error', onError);
-    stdin.end(JSON.stringify({ ...job, eventPath }), () => {
+    stdin.end(JSON.stringify({ ...job, eventPath, controlPath }), () => {
       child.off('error', onError);
       stdin.off('error', onError);
       resolve();
@@ -225,7 +235,7 @@ export async function launchCodexWorker(job: Omit<CodexWorkerJob, 'eventPath'>):
   });
   child.unref();
 
-  return { pid: child.pid, eventPath, startedAt };
+  return { pid: child.pid, eventPath, startedAt, controlPath };
 }
 
 function isProcessAlive(pid: number): boolean {
@@ -305,7 +315,7 @@ export function releaseCodexWorker(handle: CodexWorkerHandle): void {
   forgetSurvivableProcess(handle.pid);
 }
 
-async function appendEvent(eventPath: string, event: ThreadEvent | CodexWorkerControlEvent): Promise<void> {
+async function appendEvent(eventPath: string, event: ThreadEvent | CodexWorkerControlEvent | { type: string }): Promise<void> {
   await appendFile(eventPath, `${JSON.stringify(event)}\n`, 'utf8');
 }
 
@@ -335,30 +345,44 @@ async function runWorker(): Promise<void> {
   process.once('SIGINT', abort);
 
   try {
-    const codex = new Codex({
-      config: { model_reasoning_summary: 'detailed' },
-      env: buildCodexCliEnvironment(job.appSessionId, process.env, notificationClaimPath),
-    });
-    const threadOptions = {
-      workingDirectory: job.workingDirectory,
-      skipGitRepoCheck: true,
-      sandboxMode: job.sandboxMode,
-      approvalPolicy: job.approvalPolicy,
-      model: job.model,
-      modelReasoningEffort: job.effort,
-    };
-    const thread = job.providerSessionId
-      ? codex.resumeThread(job.providerSessionId, threadOptions)
-      : codex.startThread(threadOptions);
-    const streamedTurn = await thread.runStreamed(job.turnInput, { signal: abortController.signal });
-    for await (const event of streamedTurn.events) {
-      if (event.type === 'thread.started') {
-        providerSessionId = event.thread_id || providerSessionId;
+    const environment = buildCodexCliEnvironment(job.appSessionId, process.env, notificationClaimPath);
+    if (job.controlPath) {
+      await runCodexAppServerTurn(job, environment, abortController.signal, async (event) => {
+        if (event.type === 'thread.started' && typeof event.thread_id === 'string') {
+          providerSessionId = event.thread_id;
+        }
+        const item = event.item as { type?: string; text?: string } | undefined;
+        if (event.type === 'item.completed' && item?.type === 'agent_message') {
+          finalAnswer = item.text || finalAnswer;
+        }
+        await appendEvent(job.eventPath, event);
+      });
+    } else {
+      const codex = new Codex({
+        config: { model_reasoning_summary: 'detailed' },
+        env: environment,
+      });
+      const threadOptions = {
+        workingDirectory: job.workingDirectory,
+        skipGitRepoCheck: true,
+        sandboxMode: job.sandboxMode,
+        approvalPolicy: job.approvalPolicy,
+        model: job.model,
+        modelReasoningEffort: job.effort,
+      };
+      const thread = job.providerSessionId
+        ? codex.resumeThread(job.providerSessionId, threadOptions)
+        : codex.startThread(threadOptions);
+      const streamedTurn = await thread.runStreamed(job.turnInput, { signal: abortController.signal });
+      for await (const event of streamedTurn.events) {
+        if (event.type === 'thread.started') {
+          providerSessionId = event.thread_id || providerSessionId;
+        }
+        if (event.type === 'item.completed' && event.item?.type === 'agent_message') {
+          finalAnswer = event.item.text || finalAnswer;
+        }
+        await appendEvent(job.eventPath, event);
       }
-      if (event.type === 'item.completed' && event.item?.type === 'agent_message') {
-        finalAnswer = event.item.text || finalAnswer;
-      }
-      await appendEvent(job.eventPath, event);
     }
     await appendEvent(job.eventPath, { type: 'worker.completed', exitCode: 0, aborted });
     if (!aborted) {

@@ -348,11 +348,8 @@ test('createEntry performs filesystem mutation only through the injected adapter
   const targetPath = path.join(projectRoot, 'notes.txt');
   const writtenFiles: Array<{ filePath: string; content: string }> = [];
   const fileSystem = createFakeFileSystem({
-    access: async (candidatePath) => {
-      if (candidatePath === targetPath) {
-        throw Object.assign(new Error('missing'), { code: 'ENOENT' });
-      }
-    },
+    access: async () => undefined,
+    lstat: async () => { throw Object.assign(new Error('missing'), { code: 'ENOENT' }); },
     writeTextFile: async (filePath, content) => {
       writtenFiles.push({ filePath, content });
     },

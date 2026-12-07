@@ -113,3 +113,17 @@ Reads, downloads and editor saves use the file-tree resolver. Full paths are
 resolved exactly, and a bare name must resolve to a unique candidate.
 Editor saves send the revision of the successfully loaded file. A conflicting
 revision returns HTTP 409 and leaves the working buffer available to the user.
+
+The repository browser check starts a loopback application with a fresh
+database and synthetic Codex and Devin accounts. Run it with
+`python scripts/provider-parity/browser.py` after installing Playwright and
+building the release. It checks one attached user message after reload,
+a non-ASCII file when listing fails, an editor read failure, and an agent
+finishing after the web process is replaced. It writes screenshots and an
+isolated server log. No real subscription is used.
+
+The optional `CLOUDUI_CODEX_TRANSPORT=app-server` transport runs in the same
+detached worker as the SDK mode. It adds active-turn input and native question
+and approval prompts. It uses the pinned CLI and the native turn ID. Treat it
+as a separate rollout from the default SDK transport and enable it only after
+passing its integration checks and reviewing the workspace execution policy.

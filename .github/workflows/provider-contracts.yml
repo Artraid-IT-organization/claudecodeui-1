@@ -24,3 +24,34 @@ jobs:
       - run: npm run typecheck
       - run: npm run test:contracts
       - run: npm run test:client
+
+  browser:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      matrix:
+        transport: [sdk, app-server]
+    env:
+      HUSKY: '0'
+      NODE_OPTIONS: --max-old-space-size=6144
+      CLOUDUI_PARITY_EVIDENCE: provider-parity-evidence
+      CLOUDUI_CODEX_TRANSPORT: ${{ matrix.transport }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.22.2'
+          cache: npm
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: npm ci
+      - run: python -m pip install playwright==1.58.0
+      - run: python -m playwright install --with-deps chromium
+      - run: npm run build
+      - run: python scripts/provider-parity/browser.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: provider-browser-evidence-${{ matrix.transport }}
+          path: provider-parity-evidence

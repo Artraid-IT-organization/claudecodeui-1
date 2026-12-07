@@ -661,15 +661,15 @@ async function startServer() {
                 // разрешений снова дошли до человека.
                 onAdopted: (record) => {
                     const survivor = record as import('@/shared/types.js').ProviderSurvivorRecord | undefined;
-                    if (survivor?.provider !== 'devin') {
+                    if (survivor?.provider !== 'devin' && survivor?.provider !== 'codex') {
                         return;
                     }
                     try {
-                        providerRegistry.resolveProvider('devin').runtime.reattachSurvivor?.(survivor, (message) => {
-                            broadcastRealtimeEvent(JSON.stringify(message), 'devin');
+                        providerRegistry.resolveProvider(survivor.provider).runtime.reattachSurvivor?.(survivor, (message) => {
+                            broadcastRealtimeEvent(JSON.stringify(message), survivor.provider);
                         });
                     } catch (error) {
-                        console.warn('[survivor-runs] devin reattach failed:', error instanceof Error ? error.message : String(error));
+                        console.warn('[survivor-runs] provider reattach failed:', error instanceof Error ? error.message : String(error));
                     }
                 },
             });

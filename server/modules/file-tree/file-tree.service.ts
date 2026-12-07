@@ -250,6 +250,30 @@ export function createFileTreeService(dependencies: FileTreeServiceDependencies)
     return match;
   }
 
+  // Mutations operate relative to the nearest existing directory. Resolving
+  // that directory also covers new entries whose files have no realpath yet.
+  async function resolveProjectDirectory(projectRoot: string, directory: string): Promise<string> {
+    const root = path.resolve(projectRoot);
+    const canonicalRoot = await fileSystem.realpath(root);
+    let existing = directory;
+    while (existing !== root) {
+      try {
+        const canonical = await fileSystem.realpath(existing);
+        if (canonical !== canonicalRoot) resolvePathInsideProject(canonicalRoot, canonical);
+        return path.join(canonical, path.relative(existing, directory));
+      } catch (error) {
+        if (readErrorCode(error) !== 'ENOENT') throw error;
+        existing = path.dirname(existing);
+      }
+    }
+    return path.join(canonicalRoot, path.relative(root, directory));
+  }
+
+  async function resolveMutationPath(projectRoot: string, candidate: string): Promise<string> {
+    const parent = await resolveProjectDirectory(projectRoot, path.dirname(candidate));
+    return path.join(parent, path.basename(candidate));
+  }
+
   // One resolver for chat preview, editor reads and downloads. A complete
   // path either refers to that file or fails. Only a bare name can be searched.
   async function resolveExistingFile(projectRoot: string, reference: string, resolveByName = false) {
@@ -592,29 +616,30 @@ export function createFileTreeService(dependencies: FileTreeServiceDependencies)
         ? path.join(input.parentPath, input.name)
         : input.name;
       const resolvedPath = resolveProjectFilePath(projectRoot, targetPath);
+      const writePath = await resolveMutationPath(projectRoot, resolvedPath);
 
       try {
-        await fileSystem.access(resolvedPath);
+        await fileSystem.lstat(writePath);
         throw createFileTreeError(
           `${input.type === 'file' ? 'File' : 'Directory'} already exists`,
           409,
           'FILE_TREE_ENTRY_EXISTS',
         );
       } catch (error) {
-        if (error instanceof AppError) throw error;
+        if (readErrorCode(error) !== 'ENOENT') throw error;
       }
 
       try {
         if (input.type === 'directory') {
-          await fileSystem.makeDirectory(resolvedPath, false);
+          await fileSystem.makeDirectory(writePath, false);
         } else {
-          const parentDirectory = path.dirname(resolvedPath);
+          const parentDirectory = path.dirname(writePath);
           try {
             await fileSystem.access(parentDirectory);
           } catch {
             await fileSystem.makeDirectory(parentDirectory, true);
           }
-          await fileSystem.writeTextFile(resolvedPath, '');
+          await fileSystem.writeTextFile(writePath, '');
         }
       } catch (error) {
         mapFileSystemError(error, {
@@ -636,28 +661,30 @@ export function createFileTreeService(dependencies: FileTreeServiceDependencies)
       validateFilename(input.newName);
       const projectRoot = await resolveProjectRoot(input.projectId);
       const resolvedOldPath = resolveProjectFilePath(projectRoot, input.oldPath);
+      const oldEntry = await resolveMutationPath(projectRoot, resolvedOldPath);
 
       try {
-        await fileSystem.access(resolvedOldPath);
+        await fileSystem.lstat(oldEntry);
       } catch {
         throw createFileTreeError('File or directory not found', 404, 'FILE_TREE_ENTRY_NOT_FOUND');
       }
 
       const resolvedNewPath = path.join(path.dirname(resolvedOldPath), input.newName);
       resolveProjectFilePath(projectRoot, resolvedNewPath);
+      const newEntry = path.join(path.dirname(oldEntry), input.newName);
       try {
-        await fileSystem.access(resolvedNewPath);
+        await fileSystem.lstat(newEntry);
         throw createFileTreeError(
           'A file or directory with this name already exists',
           409,
           'FILE_TREE_ENTRY_EXISTS',
         );
       } catch (error) {
-        if (error instanceof AppError) throw error;
+        if (readErrorCode(error) !== 'ENOENT') throw error;
       }
 
       try {
-        await fileSystem.rename(resolvedOldPath, resolvedNewPath);
+        await fileSystem.rename(oldEntry, newEntry);
       } catch (error) {
         mapFileSystemError(error, {
           EACCES: { message: 'Permission denied', statusCode: 403 },
@@ -678,9 +705,10 @@ export function createFileTreeService(dependencies: FileTreeServiceDependencies)
     async deleteEntry(input) {
       const projectRoot = await resolveProjectRoot(input.projectId);
       const resolvedPath = resolveProjectFilePath(projectRoot, input.targetPath);
+      const entry = await resolveMutationPath(projectRoot, resolvedPath);
       let stats;
       try {
-        stats = await fileSystem.stat(resolvedPath);
+        stats = await fileSystem.lstat(entry);
       } catch {
         throw createFileTreeError('File or directory not found', 404, 'FILE_TREE_ENTRY_NOT_FOUND');
       }
@@ -691,9 +719,9 @@ export function createFileTreeService(dependencies: FileTreeServiceDependencies)
 
       try {
         if (stats.isDirectory()) {
-          await fileSystem.removeDirectory(resolvedPath);
+          await fileSystem.removeDirectory(entry);
         } else {
-          await fileSystem.unlink(resolvedPath);
+          await fileSystem.unlink(entry);
         }
       } catch (error) {
         mapFileSystemError(error, {
@@ -725,10 +753,11 @@ export function createFileTreeService(dependencies: FileTreeServiceDependencies)
           ? path.resolve(projectRoot)
           : resolveProjectFilePath(projectRoot, input.targetPath);
 
+        const targetDirectory = await resolveProjectDirectory(projectRoot, resolvedTargetDirectory);
         try {
-          await fileSystem.access(resolvedTargetDirectory);
+          await fileSystem.access(targetDirectory);
         } catch {
-          await fileSystem.makeDirectory(resolvedTargetDirectory, true);
+          await fileSystem.makeDirectory(targetDirectory, true);
         }
 
         const uploadedFiles: Array<{ name: string; path: string; size: number; mimeType: string }> = [];
@@ -747,14 +776,22 @@ export function createFileTreeService(dependencies: FileTreeServiceDependencies)
             throw error;
           }
 
-          const parentDirectory = path.dirname(destinationPath);
+          const destination = await resolveMutationPath(projectRoot, destinationPath);
+          const parentDirectory = path.dirname(destination);
           try {
             await fileSystem.access(parentDirectory);
           } catch {
             await fileSystem.makeDirectory(parentDirectory, true);
           }
 
-          await fileSystem.copyFile(file.temporaryPath, destinationPath);
+          const existing = await fileSystem.lstat(destination).catch((error: unknown) => {
+            if (readErrorCode(error) !== 'ENOENT') throw error;
+            return null;
+          });
+          const target = existing?.isSymbolicLink()
+            ? (await resolveExistingFile(projectRoot, destinationPath)).resolved
+            : destination;
+          await fileSystem.copyFile(file.temporaryPath, target);
           await fileSystem.unlink(file.temporaryPath);
           uploadedFiles.push({
             name: fileName,

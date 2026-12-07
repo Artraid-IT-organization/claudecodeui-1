@@ -13,5 +13,7 @@ env -i PATH="$PATH" HOME="$test_home" HUSKY=0 \
   server/modules/providers/tests/devin-connections.test.ts \
   server/modules/providers/tests/survivor-runs.test.ts \
   server/modules/providers/list/codex/tests/codex-worker.provider.test.ts \
+  server/modules/providers/list/codex/tests/codex-app-server-turn.test.ts \
   server/modules/websocket/tests/chat-runs.test.ts \
+  server/modules/websocket/tests/chat-run-registry.test.ts \
   src/utils/fileReference.test.ts

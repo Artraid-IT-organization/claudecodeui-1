@@ -1,5 +1,4 @@
-import { useEffect, useRef } from 'react';
-import type { ReactCodeMirrorRef } from '@uiw/react-codemirror';
+import { useCallback, useEffect, useRef } from 'react';
 import { EditorView } from '@codemirror/view';
 import type { FileLocation } from '../../../../utils/fileReference';
 import CodeMirror from '@uiw/react-codemirror';
@@ -30,10 +29,9 @@ export default function CodeEditorSurface({
   extensions,
   location,
 }: CodeEditorSurfaceProps) {
-  const editorRef = useRef<ReactCodeMirrorRef>(null);
-  useEffect(() => {
-    const view = editorRef.current?.view;
-    if (!view || !location) return;
+  const editorRef = useRef<EditorView | null>(null);
+  const positionEditor = useCallback((view: EditorView) => {
+    if (!location) return;
     const findHeading = (fragment: string): number | undefined => {
       const headings = new Map<string, number>();
       for (let line = 1; line <= view.state.doc.lines; line += 1) {
@@ -54,7 +52,16 @@ export default function CodeEditorSurface({
       selection: { anchor },
       effects: EditorView.scrollIntoView(anchor, { y: 'center' }),
     });
-  }, [location, markdownPreview]);
+  }, [location]);
+  useEffect(() => {
+    if (editorRef.current && !markdownPreview) positionEditor(editorRef.current);
+  }, [positionEditor, markdownPreview]);
+
+  const onCreateEditor = useCallback((view: EditorView) => {
+    editorRef.current = view;
+    positionEditor(view);
+  }, [positionEditor]);
+
   if (markdownPreview && isMarkdownFile) {
     return (
       <div className="h-full overflow-y-auto bg-white dark:bg-gray-900">
@@ -67,7 +74,7 @@ export default function CodeEditorSurface({
 
   return (
     <CodeMirror
-      ref={editorRef}
+      onCreateEditor={onCreateEditor}
       value={content}
       onChange={onChange}
       extensions={extensions}

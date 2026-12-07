@@ -50,6 +50,7 @@ type ChatRun = {
   startedAt: number;
   completedAt: number | null;
   promptAnchored: boolean;
+  dispatchStarted: boolean;
   pendingMessage: PendingUserMessage | null;
   /** Момент последнего живого события хода — по нему сторож отличает «долго думает» от «умер молча». */
   lastActivityAt: number;
@@ -435,6 +436,7 @@ export const chatRunRegistry = {
       startedAt: Date.now(),
       completedAt: null,
       promptAnchored: false,
+      dispatchStarted: false,
       pendingMessage: input.pendingMessage ?? null,
       lastActivityAt: Date.now(),
       lastErrorText: null,
@@ -522,6 +524,14 @@ export const chatRunRegistry = {
     return [...live, ...survivors] as typeof live;
   },
 
+  /** Marks the ambiguity boundary before the dispatcher hands input to a provider. */
+  markDispatchStarted(run: ChatRun): boolean {
+    if (runs.get(run.appSessionId) !== run || run.status !== 'running') return false;
+    chatRunsDb.markDispatchStarted(run.runId);
+    run.dispatchStarted = true;
+    return true;
+  },
+
   /**
    * Заякорить ход: prompt ушёл выживающему процессу, перезапуск сайта ход
    * больше не рвёт. Вызывают рантаймы провайдеров в точке передачи prompt;
@@ -584,7 +594,7 @@ export const chatRunRegistry = {
   requeueUnanchoredRuns(): number {
     let requeued = 0;
     for (const run of runs.values()) {
-      if (run.status !== 'running' || run.promptAnchored || !run.pendingMessage) {
+      if (run.status !== 'running' || run.dispatchStarted || run.promptAnchored || !run.pendingMessage) {
         continue;
       }
       const pending = run.pendingMessage;
@@ -741,7 +751,7 @@ export const chatRunRegistry = {
    * milliseconds of the previous turn ending) — the session-keyed
    * `completeRun` would terminate that newer run.
    */
-  completeRunIfCurrent(run: ChatRun, opts: { exitCode: number; aborted?: boolean }): void {
+  completeRunIfCurrent(run: ChatRun, opts: { exitCode: number; aborted?: boolean; terminalStatus?: 'unknown' }): void {
     if (runs.get(run.appSessionId) !== run || run.status !== 'running') {
       return;
     }
@@ -782,7 +792,7 @@ export const chatRunRegistry = {
     } catch {
       // сокет мёртв — журнал и run_terminal всё равно скажут правду
     }
-    run.writer.sendComplete({ exitCode: 1 });
+    run.writer.sendComplete({ exitCode: 1, terminalStatus: run.dispatchStarted ? 'unknown' : undefined });
   },
 
   /**
@@ -846,7 +856,7 @@ function sweepRunsOnce(): void {
       console.warn(`[run-watchdog] чат ${run.appSessionId}: процесс агента мёртв, а ход не отчитался — закрываю с причиной`);
       chatRunRegistry.failRunSilentlyDead(
         run,
-        'Процесс агента завершился молча, не отдав результат. Отправьте сообщение ещё раз.',
+        'Процесс агента завершился без подтверждённого исхода. Проверьте историю и результаты перед повтором.',
       );
       continue;
     }

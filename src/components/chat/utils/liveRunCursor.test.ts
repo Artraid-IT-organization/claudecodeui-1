@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { knownRunStartedAt, noteRun } from './liveRunCursor';
+import { isObsoleteRunEvent, knownRunStartedAt, noteRun } from './liveRunCursor';
 
 // Повторяет проверку из useChatRealtimeHandlers: событие принимается, только
 // если его номер больше запомненного для чата.
@@ -34,4 +34,13 @@ test('событие без метки работы не сбрасывает с
   const lastSeq = new Map<string, number>();
   assert.equal(accept('chat-3', { seq: 10, runStartedAt: 444 }, lastSeq), true);
   assert.equal(accept('chat-3', { seq: 3 }, lastSeq), false);
+});
+
+test('an old terminal frame cannot reset the cursor for a newer turn', () => {
+  const ids = new Map<string, number>();
+  assert.equal(noteRun('late-terminal', 2000, ids), true);
+  ids.set('late-terminal', 7);
+  assert.equal(isObsoleteRunEvent('late-terminal', 1000), true);
+  assert.equal(noteRun('late-terminal', 1000, ids), false);
+  assert.equal(ids.get('late-terminal'), 7);
 });

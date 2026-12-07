@@ -36,7 +36,7 @@ import { codexTerminalEvidence } from '../codex/codex-turn-evidence.js';
 import { isRunTerminalStatus } from '../../../../../shared/run-status.js';
 
 let shuttingDown = false;
-/** appSessionId → { pid, provider, providerSessionId, configDir, eventPath, startedAt, transcriptPath, transcriptMtime } */
+/** appSessionId → { pid, provider, providerSessionId, configDir, eventPath, startedAt, transcriptPath } */
 const survivors = new Map();
 let pollTimer = null;
 
@@ -80,6 +80,7 @@ export function registerSurvivableProcess(pid, context = {}) {
     providerSessionId: context.providerSessionId || null,
     configDir: context.configDir || null,
     eventPath: context.eventPath || null,
+    controlPath: context.controlPath || null,
     startedAt: context.startedAt || Date.now(),
   };
   writeRecord(pid, record);
@@ -331,11 +332,13 @@ function readCodexProviderSession(eventPath) {
   return null;
 }
 
-function mtimeOf(file) {
+function fileProgressStamp(file) {
+  if (!file) return '';
   try {
-    return fs.statSync(file).mtimeMs;
+    const stat = fs.statSync(file);
+    return `${stat.ino}:${stat.size}:${stat.mtimeMs}`;
   } catch {
-    return 0;
+    return '';
   }
 }
 
@@ -347,9 +350,10 @@ function mtimeOf(file) {
  * запасной вариант — WAL откладывает чекпоинт, но файл хоть иногда шевелится.
  */
 function survivorProgressStamp(survivor) {
-  if (survivor.provider !== 'devin') {
-    return survivor.transcriptPath ? mtimeOf(survivor.transcriptPath) : 0;
+  if (survivor.provider === 'codex') {
+    return `${fileProgressStamp(survivor.eventPath)}|${fileProgressStamp(survivor.transcriptPath)}`;
   }
+  if (survivor.provider !== 'devin') return fileProgressStamp(survivor.transcriptPath);
 
   try {
     // Лист-модуль без импортов приложения: sqlite поднимаем напрямую. Каталог —
@@ -367,7 +371,7 @@ function survivorProgressStamp(survivor) {
     }
   } catch {
     const dataHome = survivor.devinDataHome || process.env.XDG_DATA_HOME || path.join(os.homedir(), '.local', 'share');
-    return mtimeOf(path.join(dataHome, 'devin', 'cli', 'sessions.db'));
+    return fileProgressStamp(path.join(dataHome, 'devin', 'cli', 'sessions.db'));
   }
 }
 
@@ -610,7 +614,6 @@ export function adoptSurvivors({ onTranscriptChange = (_id, _provider) => {}, on
       ...record,
       provider: record.provider || 'claude',
       transcriptPath,
-      transcriptMtime: transcriptPath ? mtimeOf(transcriptPath) : 0,
       progressStamp: survivorProgressStamp({ ...record, transcriptPath }),
       phase: null,
     };

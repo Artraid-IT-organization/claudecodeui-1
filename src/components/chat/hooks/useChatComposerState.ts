@@ -2294,6 +2294,7 @@ export function useChatComposerState({
       validIds.forEach((requestId) => {
         sendMessage({
           type: 'chat.permission-response',
+          sessionId: sessionKey,
           requestId,
           allow: Boolean(decision?.allow),
           updatedInput: decision?.updatedInput,
@@ -2306,7 +2307,7 @@ export function useChatComposerState({
         previous.filter((request) => !validIds.includes(request.requestId)),
       );
     },
-    [sendMessage, setPendingPermissionRequests],
+    [sendMessage, setPendingPermissionRequests, sessionKey],
   );
 
   const [isInputFocused, setIsInputFocused] = useState(false);

@@ -16,16 +16,47 @@ import {
 
 const PROVIDER = 'codex';
 
-type CodexHistoryResult =
-  | AnyRecord[]
-  | {
-      messages?: AnyRecord[];
-      total?: number;
-      hasMore?: boolean;
-      offset?: number;
-      limit?: number | null;
-      tokenUsage?: unknown;
-    };
+type CodexHistoryResult = {
+  messages: AnyRecord[];
+  tokenUsage?: AnyRecord | null;
+};
+
+const transcriptReads = new Map<string, { signature: string; bytes: number; read: Promise<CodexHistoryResult> }>();
+const MAX_CACHED_TRANSCRIPT_BYTES = 8 * 1024 * 1024;
+const MAX_CACHED_SINGLE_TRANSCRIPT_BYTES = 2 * 1024 * 1024;
+const MAX_CACHED_TRANSCRIPTS = 32;
+
+async function loadCodexTranscript(sessionId: string): Promise<CodexHistoryResult> {
+  const transcript = sessionsDb.getSessionById(sessionId)?.jsonl_path;
+  if (!transcript) return { messages: [] };
+
+  const file = await fsSync.promises.stat(transcript);
+  const signature = JSON.stringify([transcript, file.ino, file.size, file.mtimeMs, file.ctimeMs]);
+  const cached = transcriptReads.get(sessionId);
+  transcriptReads.delete(sessionId);
+  if (cached?.signature === signature) {
+    transcriptReads.set(sessionId, cached);
+    return cached.read;
+  }
+
+  const read = getCodexSessionMessages(sessionId, transcript);
+  const entry = { signature, bytes: file.size, read };
+  transcriptReads.set(sessionId, entry);
+  const remove = () => {
+    if (transcriptReads.get(sessionId) === entry) transcriptReads.delete(sessionId);
+  };
+  void read.then(() => {
+    if (file.size > MAX_CACHED_SINGLE_TRANSCRIPT_BYTES) remove();
+  }, remove);
+  let bytes = Array.from(transcriptReads.values()).reduce((sum, value) => sum + value.bytes, 0);
+  for (const [key, value] of transcriptReads) {
+    if (transcriptReads.size <= MAX_CACHED_TRANSCRIPTS && bytes <= MAX_CACHED_TRANSCRIPT_BYTES) break;
+    if (key === sessionId) break;
+    transcriptReads.delete(key);
+    bytes -= value.bytes;
+  }
+  return read;
+}
 
 function isVisibleCodexUserMessage(payload: AnyRecord | null | undefined): boolean {
   if (!payload || payload.type !== 'user_message') {
@@ -36,7 +67,11 @@ function isVisibleCodexUserMessage(payload: AnyRecord | null | undefined): boole
     return false;
   }
 
-  return typeof payload.message === 'string' && payload.message.trim().length > 0;
+  return typeof payload.message === 'string' && (
+    payload.message.trim().length > 0
+    || (Array.isArray(payload.images) && payload.images.length > 0)
+    || (Array.isArray(payload.local_images) && payload.local_images.length > 0)
+  );
 }
 
 /**
@@ -90,7 +125,7 @@ function extractCodexVisibleUserText(content: unknown): string | null {
     if (
       /^<image name=\[Image #\d+\] path=[^\n]+>$/u.test(record.text.trim())
       && (image?.type === 'input_image' || image?.type === 'local_image')
-      && closing?.type === 'input_text' && closing.text?.trim() === '</image>'
+      && closing?.type === 'input_text' && typeof closing.text === 'string' && closing.text.trim() === '</image>'
     ) {
       index += 2;
       continue;
@@ -345,19 +380,8 @@ function readNonEmptyString(value: unknown): string | undefined {
   return typeof value === 'string' && value.length > 0 ? value : undefined;
 }
 
-async function getCodexSessionMessages(
-  sessionId: string,
-  limit: number | null = null,
-  offset = 0,
-): Promise<CodexHistoryResult> {
+async function getCodexSessionMessages(sessionId: string, sessionFilePath: string): Promise<CodexHistoryResult> {
   try {
-    const sessionFilePath = sessionsDb.getSessionById(sessionId)?.jsonl_path;
-
-    if (!sessionFilePath) {
-      console.warn(`Codex session file not found for session ${sessionId}`);
-      return { messages: [], total: 0, hasMore: false };
-    }
-
     const messages: AnyRecord[] = [];
     let tokenUsage: AnyRecord | null = null;
     const ignoredToolCallIds = new Set<string>();
@@ -370,7 +394,7 @@ async function getCodexSessionMessages(
     const subagentsByPath = new Map<string, CodexSubagentRecord>();
     // Уже отданные тексты пользовательских сообщений: response_item-копия
     // промпта в старом формате дублирует event_msg/user_message.
-    const recentUserTexts = new Map<string, { kind: 'event' | 'response'; at: number; turnId: string | null }>();
+    const recentUserTexts = new Map<string, { kind: 'event' | 'response'; at: number; turnId: string | null; index: number }>();
     let turnId: string | null = null;
     let firstUserInTurn = true;
     let turnStartedAt: string | null = null;
@@ -435,6 +459,7 @@ async function getCodexSessionMessages(
             && (!Number.isFinite(at) || !Number.isFinite(reported.at)
               || Math.abs(at - reported.at) <= CODEX_USER_MESSAGE_DEDUPE_MS);
           if (dualWrite) {
+            if (images?.length && !messages[reported.index].images?.length) messages[reported.index].images = images;
             recentUserTexts.delete(key);
           } else {
             messages.push({
@@ -446,7 +471,7 @@ async function getCodexSessionMessages(
               images,
             });
             firstUserInTurn = false;
-            recentUserTexts.set(key, { kind, at, turnId });
+            recentUserTexts.set(key, { kind, at, turnId, index: messages.length - 1 });
           }
         }
 
@@ -754,28 +779,9 @@ async function getCodexSessionMessages(
     messages.sort(
       (a, b) => new Date(a.timestamp || 0).getTime() - new Date(b.timestamp || 0).getTime(),
     );
-    const total = messages.length;
-
-    if (limit !== null) {
-      const startIndex = Math.max(0, total - offset - limit);
-      const endIndex = total - offset;
-      const paginatedMessages = messages.slice(startIndex, endIndex);
-      const hasMore = startIndex > 0;
-
-      return {
-        messages: paginatedMessages,
-        total,
-        hasMore,
-        offset,
-        limit,
-        tokenUsage,
-      };
-    }
-
     return { messages, tokenUsage };
   } catch (error) {
-    console.error(`Error reading Codex session messages for ${sessionId}:`, error);
-    return { messages: [], total: 0, hasMore: false };
+    throw new Error('Unable to read the Codex transcript', { cause: error });
   }
 }
 
@@ -794,7 +800,13 @@ function mergeStoredUserMessages(sessionId: string, normalized: NormalizedMessag
     .filter(({ at }) => Number.isFinite(at))
     .sort((left, right) => left.at - right.at);
   const matches = new Map<NormalizedMessage, typeof stored>();
+  const exactTurns = new Map(nativeTurns.map(({ message }) => [message.id, message]));
   for (const row of stored) {
+    if (row.nativeTurnId) {
+      const exact = exactTurns.get(`codex-turn-${row.nativeTurnId}`);
+      if (exact) matches.set(exact, [...(matches.get(exact) ?? []), row]);
+      continue;
+    }
     if (!row.runStartedAt || row.dispatchStarted === false) continue;
     const since = Date.parse(row.runStartedAt);
     const until = row.runFinishedAt ? Date.parse(row.runFinishedAt) : Infinity;
@@ -1213,15 +1225,14 @@ export class CodexSessionsProvider implements IProviderSessions {
     try {
       // Load full history first so `total` reflects frontend-normalized messages,
       // not raw JSONL records.
-      result = await getCodexSessionMessages(sessionId, null, 0);
+      result = await loadCodexTranscript(sessionId);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       console.warn(`[CodexProvider] Failed to load session ${sessionId}:`, message);
       return { messages: [], total: 0, hasMore: false, offset: 0, limit: null };
     }
 
-    const rawMessages = Array.isArray(result) ? result : (result.messages || []);
-    const tokenUsage = Array.isArray(result) ? undefined : result.tokenUsage;
+    const { messages: rawMessages, tokenUsage } = result;
 
     const normalized: NormalizedMessage[] = [];
     for (const raw of rawMessages) {

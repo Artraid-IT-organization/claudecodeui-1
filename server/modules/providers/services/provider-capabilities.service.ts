@@ -152,9 +152,12 @@ function withResolvedDefault(capabilities: ProviderCapabilities): ProviderCapabi
     ? capabilities.permissionModes.filter((mode) => mode !== 'bypassPermissions')
     : capabilities.permissionModes;
   const requestedDefault = resolveDefaultPermissionMode(capabilities);
+  const nativeCodex = capabilities.provider === 'codex' && process.env.CLOUDUI_CODEX_TRANSPORT === 'app-server';
   return {
     ...capabilities,
-    permissionModes,
+    permissionModes: nativeCodex ? [...permissionModes, 'plan'] : permissionModes,
+    supportsSteer: nativeCodex || capabilities.supportsSteer,
+    supportsPermissionRequests: (nativeCodex && !scoped) || capabilities.supportsPermissionRequests,
     defaultPermissionMode: permissionModes.includes(requestedDefault) ? requestedDefault : capabilities.defaultPermissionMode,
   };
 }
@@ -165,6 +168,7 @@ function withResolvedDefault(capabilities: ProviderCapabilities): ProviderCapabi
 export const providerCapabilitiesService = {
   resolvePermissionMode(provider: LLMProvider, requested: unknown, workspaceRoot: string | null): string {
     const { permissionModes, defaultPermissionMode } = PROVIDER_CAPABILITIES[provider];
+    if (requested === 'plan' && provider === 'codex' && process.env.CLOUDUI_CODEX_TRANSPORT === 'app-server') return 'plan';
     if (typeof requested !== 'string' || !permissionModes.includes(requested)) return defaultPermissionMode;
     if (workspaceRoot && requested === 'bypassPermissions') return defaultPermissionMode;
     return requested;

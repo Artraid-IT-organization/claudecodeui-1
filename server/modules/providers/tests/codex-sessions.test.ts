@@ -464,3 +464,32 @@ test('a Codex rollout image triple is projected as one accepted user message', a
     await rm(tempRoot, { recursive: true, force: true });
   }
 });
+
+test('Codex history keeps stable pages across concurrent requests and invalidates on append', async (t) => {
+  const tempRoot = await mkdtemp(path.join(os.tmpdir(), 'codex-history-page-'));
+  try {
+    await withIsolatedDatabase(async () => {
+      const transcriptPath = path.join(tempRoot, 'rollout-page.jsonl');
+      const sessionId = sessionsDb.createSession('native-page', 'codex', tempRoot, 'test', undefined, undefined, transcriptPath);
+      const entry = (index: number) => JSON.stringify({
+        timestamp: new Date(Date.UTC(2026, 11, 7) + index * 1000).toISOString(),
+        type: 'response_item',
+        payload: { role: 'assistant', type: 'message', content: [{ type: 'output_text', text: `Answer ${index}` }] },
+      });
+      await writeFile(transcriptPath, Array.from({ length: 2000 }, (_, index) => entry(index)).join('\n') + '\n');
+      const provider = new CodexSessionsProvider();
+      const started = performance.now();
+      const pages = await Promise.all(Array.from({ length: 20 }, () => provider.fetchHistory(sessionId, { limit: 20 })));
+      t.diagnostic(`20 concurrent pages from 2000 entries: ${Math.round(performance.now() - started)} ms on the test host`);
+      assert.equal(pages[0].total, 2000);
+      assert.equal(pages[0].messages.length, 20);
+      assert.ok(pages.every((page) => page.messages.every((message, index) => message.id === pages[0].messages[index].id)));
+      await writeFile(transcriptPath, entry(2000) + '\n', { flag: 'a' });
+      const newTail = await provider.fetchHistory(sessionId, { limit: 20 });
+      assert.equal(newTail.total, 2001);
+      assert.equal(newTail.messages.at(-1)?.content, 'Answer 2000');
+    });
+  } finally {
+    await rm(tempRoot, { recursive: true, force: true });
+  }
+});

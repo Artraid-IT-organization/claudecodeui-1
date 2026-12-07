@@ -10,6 +10,7 @@ export function codexTerminalEvidence(value: unknown): Exclude<RunTerminalStatus
     if (event.aborted === true) return 'aborted';
     return typeof event.exitCode === 'number' && event.exitCode !== 0 ? 'failed' : null;
   }
+  if (event.type === 'turn.aborted') return 'aborted';
   if (event.type === 'turn.failed' || event.type === 'worker.error') return 'failed';
   if (
     event.type === 'turn.completed'

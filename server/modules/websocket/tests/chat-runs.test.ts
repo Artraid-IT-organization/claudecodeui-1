@@ -193,6 +193,7 @@ test('сторож: ход «running» с мёртвым процессом за
     // Имитация «умер молча»: процесс по записи live-runs погиб, а поток
     // промиса не отчитался. Старт сдвигаем за грейс сторожа.
     run.startedAt = Date.now() - 120_000;
+    assert.equal(chatRunRegistry.markDispatchStarted(run), true);
     run.promptAnchored = true;
     run.lastActivityAt = Date.now() - 60_000;
 
@@ -215,8 +216,8 @@ test('сторож: ход «running» с мёртвым процессом за
 
     assert.equal(run.status, 'completed');
     const finished = chatRunsDb.latestFinishedForSession('jr-7');
-    assert.equal(finished?.status, 'failed');
-    assert.ok(finished?.error?.includes('молча'));
+    assert.equal(finished?.status, 'unknown');
+    assert.ok(finished?.error?.includes('без подтверждённого исхода'));
     // Вкладке ушли видимая ошибка и complete.
     assert.ok(conn.frames.some((frame) => frame.kind === 'error'));
     assert.ok(conn.frames.some((frame) => frame.kind === 'complete'));

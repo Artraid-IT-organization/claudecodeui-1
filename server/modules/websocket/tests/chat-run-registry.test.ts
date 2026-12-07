@@ -499,3 +499,20 @@ test('гашение возвращает недоставленное сооб�
     assert.equal(chatMessageQueueDb.list('app-requeue-1').length, 1);
   });
 });
+
+test('shutdown leaves a dispatched but unacknowledged prompt for reconciliation', async () => {
+  await withIsolatedDatabase(async () => {
+    const run = chatRunRegistry.startRun({
+      appSessionId: 'dispatched-at-shutdown',
+      provider: 'codex',
+      providerSessionId: null,
+      connection: new FakeConnection(),
+      userId: '1',
+      pendingMessage: { id: 'possibly-sent', userId: '1', content: 'Prompt', options: {} },
+    });
+    assert.ok(run);
+    assert.equal(chatRunRegistry.markDispatchStarted(run), true);
+    assert.equal(chatRunRegistry.requeueUnanchoredRuns(), 0);
+    assert.equal(run.pendingMessage?.id, 'possibly-sent');
+  });
+});

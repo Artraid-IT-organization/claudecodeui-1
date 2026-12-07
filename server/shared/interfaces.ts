@@ -58,6 +58,7 @@ export interface IProviderRuntime {
 
 export type ProviderSteerPayload = {
   content: string;
+  clientMessageId?: string;
   images: unknown[];
   files: unknown[];
   cwd?: string;

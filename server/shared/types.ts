@@ -338,6 +338,8 @@ export type ProviderSurvivorRecord = {
   providerSessionId?: string | null;
   configDir?: string | null;
   socketPath?: string | null;
+  controlPath?: string | null;
+  eventPath?: string | null;
   runId?: string | null;
   supervisorPid?: number | null;
   startedAt?: number;

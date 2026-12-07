@@ -33,6 +33,7 @@ export type StoredChatMessage = {
   runStartedAt?: string | null;
   runFinishedAt?: string | null;
   dispatchStarted?: boolean;
+  nativeTurnId?: string;
   images?: ChatAttachmentDescriptor[];
   files?: ChatAttachmentDescriptor[];
   provider: string | null;
@@ -92,6 +93,7 @@ function toStored(row: ChatMessageRow): StoredChatMessage {
   const attachments = row.payload_json ? JSON.parse(row.payload_json) as {
     images?: ChatAttachmentDescriptor[];
     files?: ChatAttachmentDescriptor[];
+    nativeTurnId?: string;
   } : null;
   return {
     messageKey: row.message_key,
@@ -100,6 +102,7 @@ function toStored(row: ChatMessageRow): StoredChatMessage {
     runStartedAt: row.run_started_at,
     runFinishedAt: row.run_finished_at,
     dispatchStarted: row.dispatch_started == null ? undefined : Boolean(row.dispatch_started),
+    nativeTurnId: attachments?.nativeTurnId,
     images: attachments?.images,
     files: attachments?.files,
     provider: row.provider,
@@ -185,6 +188,16 @@ export const chatMessagesDb = {
     getConnection()
       .prepare(`UPDATE chat_messages SET run_id = ? WHERE message_key = ? AND run_id IS NULL`)
       .run(runId, `u:${clientMessageId}`);
+  },
+
+  /** Correlates Codex App Server's accepted native turn with the exact original UI input. */
+  bindCodexNativeTurn(sessionId: string, clientMessageId: string, turnId: string): void {
+    ensureTable();
+    getConnection().prepare(
+      `UPDATE chat_messages SET payload_json = json_set(COALESCE(payload_json, '{}'), '$.nativeTurnId', ?)
+       WHERE session_id = ? AND message_key = ? AND provider = 'codex' AND kind = 'user'
+         AND json_extract(payload_json, '$.nativeTurnId') IS NULL`,
+    ).run(turnId, sessionId, `u:${clientMessageId}`);
   },
 
   /** Принятые платформой промпты чата — страховка истории против транскрипта. */
