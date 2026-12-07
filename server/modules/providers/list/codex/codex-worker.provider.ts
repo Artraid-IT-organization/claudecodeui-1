@@ -23,6 +23,7 @@ import { verifyAgentRoom, wrapInAgentRoom } from '@/shared/agent-rooms.js';
 
 export type CodexWorkerJob = {
   appSessionId: string;
+  appRunId?: string;
   providerSessionId: string | null;
   sessionSummary?: string;
   workingDirectory: string;
@@ -196,6 +197,7 @@ export async function launchCodexWorker(job: Omit<CodexWorkerJob, 'eventPath'>):
   registerSurvivableProcess(child.pid, {
     provider: 'codex',
     appSessionId: job.appSessionId,
+    appRunId: job.appRunId,
     providerSessionId: job.providerSessionId,
     configDir: process.env.CODEX_HOME || path.join(os.homedir(), '.codex'),
     eventPath,

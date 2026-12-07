@@ -81,6 +81,7 @@ type ProviderCapabilities = {
   supportsImages: boolean;
   supportsFiles: boolean;
   supportsAbort: boolean;
+  supportsSteer?: boolean;
   supportsPermissionRequests: boolean;
   supportsTokenUsage: boolean;
   supportsEffort?: boolean;
@@ -1077,6 +1078,7 @@ export function useChatProviderState({ selectedSession, selectedProject: _select
     selectProviderEffort,
     selectComposerModel,
     resolvePermissionModeForProvider,
+    supportsSteer: providerCapabilities?.[provider]?.supportsSteer ?? provider === 'claude',
     isPinnedProject,
     brainProvider,
     pendingBrainProvider,

@@ -246,6 +246,7 @@ function decorateAndRecordEvent(run: ChatRun, message: NormalizedMessage): Norma
     ...message,
     sessionId: run.appSessionId,
     seq: run.lastSeq,
+    appRunId: run.runId,
     runStartedAt: run.startedAt,
   };
 
@@ -308,8 +309,9 @@ function persistRunOutcome(run: ChatRun, completeEvent: NormalizedMessage): void
       : completeEvent.success === false || (typeof completeEvent.exitCode === 'number' && completeEvent.exitCode !== 0)
         ? 'failed'
         : 'completed';
+  const terminalStatus = completeEvent.terminalStatus === 'unknown' && status !== 'aborted' ? 'unknown' : status;
   try {
-    chatRunsDb.finish(run.runId, { status, error: run.lastErrorText });
+    chatRunsDb.finish(run.runId, { status: terminalStatus, error: run.lastErrorText });
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     console.error('[ChatRunRegistry] исход хода не записался в журнал', { appSessionId: run.appSessionId, error: message });
@@ -319,7 +321,9 @@ function persistRunOutcome(run: ChatRun, completeEvent: NormalizedMessage): void
       kind: 'run_terminal',
       sessionId: run.appSessionId,
       provider: run.provider,
-      status,
+      status: terminalStatus,
+      appRunId: run.runId,
+      runStartedAt: run.startedAt,
       error: run.lastErrorText,
       finishedAt: new Date().toISOString(),
       timestamp: new Date().toISOString(),
@@ -924,22 +928,13 @@ export function reconcilePersistedRuns(): number {
       continue;
     }
 
-    const errorText = 'Прошлый ход оборвался вместе с сервером — результата не было.';
+    const safeToRetry = !row.promptAnchored && row.pending?.dispatchStarted === false;
+    const status = safeToRetry ? 'interrupted' : 'unknown';
+    const errorText = safeToRetry
+      ? 'Сервер остановился до передачи сообщения агенту. Оно осталось в очереди.'
+      : 'Нет подтверждённого исхода. Проверьте историю и результаты перед повтором.';
     try {
-      chatRunsDb.finish(row.runId, { status: 'interrupted', error: errorText });
-      closed += 1;
-      console.warn(`[run-reconcile] ход ${row.runId} чата ${row.sessionId} остался «running» без живого процесса — закрыл как оборванный`);
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      console.error('[run-reconcile] не удалось закрыть строку хода', { runId: row.runId, error: message });
-      continue;
-    }
-
-    // Не доехавшее до агента сообщение возвращаем в очередь: смерть сервера
-    // посреди сборки не должна съедать слова человека. append идемпотентен
-    // по id — если штатное гашение уже вернуло её, копии не будет.
-    if (!row.promptAnchored && row.pending) {
-      try {
+      if (!row.promptAnchored && row.pending) {
         chatMessageQueueDb.append({
           id: row.pending.id,
           sessionId: row.sessionId,
@@ -947,14 +942,15 @@ export function reconcilePersistedRuns(): number {
           content: row.pending.content,
           options: row.pending.options ?? {},
         });
-        console.warn(`[run-reconcile] сообщение ${row.pending.id} вернул в очередь чата ${row.sessionId}`);
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        console.error('[run-reconcile] не удалось вернуть сообщение в очередь', { runId: row.runId, error: message });
+        if (safeToRetry) chatMessageQueueDb.releaseClaim(row.pending.id);
+        else chatMessageQueueDb.markFailed(row.pending.id, errorText);
       }
-      try {
-        chatRunsDb.clearPending(row.runId);
-      } catch { /* уже ушло */ }
+      chatRunsDb.finish(row.runId, { status, error: errorText });
+      closed += 1;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      console.error('[run-reconcile] не удалось закрыть строку хода', { runId: row.runId, error: message });
+      continue;
     }
 
     // Открытые вкладки узнают сразу, не дожидаясь подписки.
@@ -963,7 +959,7 @@ export function reconcilePersistedRuns(): number {
         kind: 'run_terminal',
         sessionId: row.sessionId,
         provider: row.provider,
-        status: 'interrupted',
+        status,
         error: errorText,
         finishedAt: new Date().toISOString(),
         timestamp: new Date().toISOString(),

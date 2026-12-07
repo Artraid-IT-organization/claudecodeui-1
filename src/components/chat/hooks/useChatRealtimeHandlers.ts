@@ -1,4 +1,5 @@
 import { useEffect, useRef } from 'react';
+import { isRunTerminalStatus } from '../../../../shared/run-status';
 import type { ActivityPhase } from '../../../hooks/useSessionProtection';
 import type { Dispatch, MutableRefObject, SetStateAction } from 'react';
 
@@ -9,7 +10,7 @@ import type { MarkSessionIdle, MarkSessionProcessing } from '../../../hooks/useS
 import type { PendingPermissionRequest } from '../types/types';
 import type { ProjectSession, LLMProvider } from '../../../types/app';
 import type { SessionStore, NormalizedMessage } from '../../../stores/useSessionStore';
-import { noteRun } from '../utils/liveRunCursor';
+import { isObsoleteRunEvent, noteRun } from '../utils/liveRunCursor';
 import { isSubagentToolName } from '../tools/configs/toolConfigs';
 import { toolInputDescription } from '../utils/workStretch';
 import { reportCatchupProbe } from '../utils/catchupProbe';
@@ -146,6 +147,7 @@ export function useChatRealtimeHandlers({
       // already-seen `seq` up front makes every sequenced kind (not just
       // deltas) idempotent under duplicate delivery, matching the server's
       // own "unique monotonic seq" contract.
+      if (sid && isObsoleteRunEvent(sid, msg.runStartedAt)) return;
       if (sid && typeof msg.seq === 'number') {
         // Новая работа — счёт номеров заново, иначе её события выбросятся
         // как «уже виденные» (см. liveRunCursor).
@@ -185,9 +187,9 @@ export function useChatRealtimeHandlers({
           // страница была мертва (iOS выгружает её в фоне), показываем
           // плашкой «чем всё закончилось», а не мёртвой тишиной ленты.
           const lastRun = msg.lastRun as { status?: string; error?: string | null; finishedAt?: string | null } | null | undefined;
-          sessionStore.setRunOutcome(sid, lastRun && lastRun.status && lastRun.status !== 'completed'
+          sessionStore.setRunOutcome(sid, lastRun && isRunTerminalStatus(lastRun.status) && lastRun.status !== 'completed'
             ? {
-              status: lastRun.status as 'failed' | 'aborted' | 'interrupted',
+              status: lastRun.status,
               error: typeof lastRun.error === 'string' ? lastRun.error : null,
               finishedAt: typeof lastRun.finishedAt === 'string' ? lastRun.finishedAt : null,
             }
@@ -310,6 +312,7 @@ export function useChatRealtimeHandlers({
         }
 
         case 'chat_run_started': {
+          if (sid) noteRun(sid, msg.runStartedAt, lastSeqRef.current);
           // Ход, заведённый сервером из очереди: нажатия человека не было, и
           // узнать о начале работы странице больше неоткуда.
           if (!sid) return;
@@ -330,9 +333,9 @@ export function useChatRealtimeHandlers({
           // нормальный конец — снимаем.
           if (!sid) return;
           const status = typeof msg.status === 'string' ? msg.status : '';
-          sessionStore.setRunOutcome(sid, status && status !== 'completed'
+          sessionStore.setRunOutcome(sid, isRunTerminalStatus(status) && status !== 'completed'
             ? {
-              status: status as 'failed' | 'aborted' | 'interrupted',
+              status,
               error: typeof msg.error === 'string' ? msg.error : null,
               finishedAt: typeof msg.finishedAt === 'string' ? msg.finishedAt : null,
             }

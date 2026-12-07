@@ -28,11 +28,14 @@ export function RunOutcomeBanner({ outcome }: RunOutcomeBannerProps) {
     ? finishedAt.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })
     : null;
 
-  const title = outcome.status === 'aborted'
-    ? t('runOutcome.aborted', { defaultValue: 'Ход остановлен' })
-    : outcome.status === 'interrupted'
-      ? t('runOutcome.interrupted', { defaultValue: 'Ход прерван перезапуском сервера' })
-      : t('runOutcome.failed', { defaultValue: 'Ход завершился с ошибкой' });
+  const titles = {
+    aborted: t('runOutcome.aborted', { defaultValue: 'Ход остановлен' }),
+    interrupted: t('runOutcome.interrupted', { defaultValue: 'Ход прерван' }),
+    failed: t('runOutcome.failed', { defaultValue: 'Ход завершился с ошибкой' }),
+    unknown: t('runOutcome.unknown', { defaultValue: 'Исход хода неизвестен' }),
+  };
+  if (outcome.status === 'completed') return null;
+  const title = titles[outcome.status];
 
   const Icon = outcome.status === 'aborted'
     ? CircleStop

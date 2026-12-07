@@ -22,12 +22,19 @@
  * мы НЕ синтезируем задним числом то, чего не было принято через платформу.
  */
 import { getConnection } from '@/modules/database/connection.js';
+import { chatRunsDb } from './chat-runs.js';
 import type { NormalizedMessage } from '@/shared/types.js';
+import type { ChatAttachmentDescriptor } from '@/shared/image-attachments.js';
 
 export type StoredChatMessage = {
   messageKey: string;
   sessionId: string;
   runId: string | null;
+  runStartedAt?: string | null;
+  runFinishedAt?: string | null;
+  dispatchStarted?: boolean;
+  images?: ChatAttachmentDescriptor[];
+  files?: ChatAttachmentDescriptor[];
   provider: string | null;
   userId: string | null;
   kind: string;
@@ -41,6 +48,9 @@ type ChatMessageRow = {
   message_key: string;
   session_id: string;
   run_id: string | null;
+  run_started_at?: string | null;
+  run_finished_at?: string | null;
+  dispatch_started?: number | null;
   provider: string | null;
   user_id: string | null;
   kind: string;
@@ -79,10 +89,19 @@ function ensureTable(): void {
 }
 
 function toStored(row: ChatMessageRow): StoredChatMessage {
+  const attachments = row.payload_json ? JSON.parse(row.payload_json) as {
+    images?: ChatAttachmentDescriptor[];
+    files?: ChatAttachmentDescriptor[];
+  } : null;
   return {
     messageKey: row.message_key,
     sessionId: row.session_id,
     runId: row.run_id,
+    runStartedAt: row.run_started_at,
+    runFinishedAt: row.run_finished_at,
+    dispatchStarted: row.dispatch_started == null ? undefined : Boolean(row.dispatch_started),
+    images: attachments?.images,
+    files: attachments?.files,
     provider: row.provider,
     userId: row.user_id,
     kind: row.kind,
@@ -105,13 +124,15 @@ export const chatMessagesDb = {
     provider?: string | null;
     userId?: string | null;
     content: string;
+    images?: ChatAttachmentDescriptor[];
+    files?: ChatAttachmentDescriptor[];
   }): void {
     ensureTable();
     getConnection()
       .prepare(
         `INSERT OR IGNORE INTO chat_messages
-         (message_key, session_id, run_id, provider, user_id, kind, content, timestamp)
-         VALUES (?, ?, ?, ?, ?, 'user', ?, ?)`,
+         (message_key, session_id, run_id, provider, user_id, kind, content, timestamp, payload_json)
+         VALUES (?, ?, ?, ?, ?, 'user', ?, ?, ?)`,
       )
       .run(
         `u:${input.clientMessageId}`,
@@ -121,6 +142,7 @@ export const chatMessagesDb = {
         input.userId ?? null,
         input.content,
         new Date().toISOString(),
+        JSON.stringify({ images: input.images, files: input.files }),
       );
   },
 
@@ -168,8 +190,14 @@ export const chatMessagesDb = {
   /** Принятые платформой промпты чата — страховка истории против транскрипта. */
   listUserMessages(sessionId: string): StoredChatMessage[] {
     ensureTable();
+    // The run repository owns its lazy initialization for installations
+    // opening native-only or pre-upgrade history before sending a chat.
+    chatRunsDb.runningForSession(sessionId);
     const rows = getConnection()
-      .prepare(`SELECT * FROM chat_messages WHERE session_id = ? AND kind = 'user' ORDER BY timestamp`)
+      .prepare(`SELECT msg.*, run.started_at AS run_started_at, run.finished_at AS run_finished_at,
+                 json_extract(run.pending_json, '$.dispatchStarted') AS dispatch_started
+                FROM chat_messages msg LEFT JOIN chat_runs run ON run.run_id = msg.run_id
+                WHERE msg.session_id = ? AND msg.kind = 'user' ORDER BY msg.timestamp`)
       .all(sessionId) as ChatMessageRow[];
     return rows.map(toStored);
   },

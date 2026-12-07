@@ -1,3 +1,4 @@
+import type { FileLocation } from '../../../utils/fileReference';
 import React, { lazy, Suspense, useCallback, useEffect } from 'react';
 
 import ChatInterface from '../../chat/view/ChatInterface';
@@ -6,7 +7,6 @@ import { useTaskMaster } from '../../../contexts/TaskMasterContext';
 import { usePaletteOpsRegister } from '../../../contexts/PaletteOpsContext';
 import { useTasksSettings } from '../../../contexts/TasksSettingsContext';
 import { useUiPreferences } from '../../../hooks/useUiPreferences';
-import { useFileOpenResolver } from '../../../hooks/useFileOpenResolver';
 import { api, getStoredAuthToken } from '../../../utils/api';
 import { useEditorSidebar } from '../../code-editor/hooks/useEditorSidebar';
 import type { Project } from '../../../types/app';
@@ -111,19 +111,13 @@ function MainContent({
     isMobile,
   });
 
-  // Resolves bare/partial file references (e.g. links inside chat messages) to
-  // real project files before opening them in the in-app editor.
-  const resolvedFileOpen = useFileOpenResolver(selectedProject, handleFileOpen);
-
   // Deliverables linked in chat (.docx/.zip/…) download through the same
   // upstream-proven path the file tree uses: authenticated fetch → blob →
   // object URL → `a[download]` click. The browser registers it as a normal
   // download with the correct file name; the editor never opens.
   const handleWorkspaceFileDownload = useCallback(
     async (filePath: string) => {
-      if (!selectedProject) {
-        return;
-      }
+      if (!selectedProject) throw new Error('No project selected');
       const fileName = filePath.split(/[\\/]/).pop() || 'download';
       // iOS и standalone-PWA: blob-клик не имеет загрузок — WebView уходит на
       // blob: и показывает белый экран. Там качаем настоящим URL: window.open
@@ -170,7 +164,6 @@ function MainContent({
     },
     [selectedProject],
   );
-  const resolvedFileDownload = useFileOpenResolver(selectedProject, handleWorkspaceFileDownload);
 
   useEffect(() => {
     // Identify projects by DB `projectId`; the TaskMaster context uses the
@@ -201,12 +194,10 @@ function MainContent({
       handleFileOpen(filePath);
     },
     // Opens the editor side panel in place, keeping the current tab (e.g. chat).
-    openFileInEditor: (filePath: string) => {
-      resolvedFileOpen(filePath);
+    openFileInEditor: (filePath: string, location?: FileLocation) => {
+      handleFileOpen(filePath, null, location);
     },
-    downloadFile: (filePath: string) => {
-      resolvedFileDownload(filePath);
-    },
+    downloadFile: handleWorkspaceFileDownload,
   });
 
   if (isLoading) {

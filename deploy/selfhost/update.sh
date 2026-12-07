@@ -152,6 +152,12 @@ if [ ! -f "$REL/.verified" ]; then
     [ "$built" -eq 1 ] \
         || fail "версия $SHORT не собралась, работает прежняя. Лог: $REL/.build.log"
 
+    say "Критические контракты версии $SHORT"
+    if [ -f scripts/provider-parity/contracts.sh ]; then
+        npm run test:contracts > .provider-contracts.log 2>&1 \
+            || fail "критические контракты версии $SHORT не прошли. Лог: $REL/.provider-contracts.log"
+    fi
+
     if [ "${CCUI_RUN_TESTS:-1}" = "1" ]; then
         say "Тесты сервера версии $SHORT (несколько минут)"
         # Окружение сервера (OPEN_REGISTRATION, DATABASE_PATH боевой, каталоги

@@ -26,7 +26,7 @@ import {
     startSessionActivitySync,
     stopSessionActivitySync,
 } from '@/modules/providers/index.js';
-import { userDb, initializeDatabase, sessionsDb, chatRunsDb, devinConnectionsDb  } from '@/modules/database/index.js';
+import { userDb, initializeDatabase, sessionsDb, chatRunsDb, chatMessageQueueDb, devinConnectionsDb  } from '@/modules/database/index.js';
 import { chatRunRegistry, createWebSocketServer, dispatchChatQueues, reconcilePersistedRuns, startRunWatchdog } from '@/modules/websocket/index.js';
 
 import { getConnectableHost } from '../shared/networkHosts.js';
@@ -578,6 +578,7 @@ async function startServer() {
 
             // Чаты, пережившие перезапуск сайта: показывать их работу и
             // сообщить вкладкам, когда агент закончит.
+            let survivorScanComplete = false;
             adoptSurvivors({
                 onTranscriptChange: (appSessionId) => {
                     void broadcastSessionUpserted(appSessionId).catch(() => {});
@@ -596,56 +597,53 @@ async function startServer() {
                     });
                     broadcastRealtimeEvent(event, provider || 'claude');
                 },
-                onGone: (appSessionId, provider, endedCleanly) => {
-                    // Ход вёл процесс прошлого сервера — его строка в
-                    // chat_runs наша. «Нет процесса» ≠ «дожил»: убитый
-                    // обрывом пайпа/памяти агент — это обрыв, а не ответ.
-                    // endedCleanly: claude/codex судим по хвосту переписки,
-                    // devin финала снаружи не видно — считаем доехавшим.
-                    const endedStatus = endedCleanly === false ? 'interrupted' : 'completed';
-                    const endedError = endedCleanly === false
-                        ? 'Процесс агента оборвался до конца хода — результата не было.'
+                onGone: (appSessionId, provider, status, survivor) => {
+                    const error = status === 'unknown'
+                        ? 'Процесс больше недоступен. Проверьте историю и результаты перед повтором.'
                         : null;
-                    try {
-                        chatRunsDb.finishRunningForSession(appSessionId, { status: endedStatus, error: endedError });
-                    } catch { /* журнала может и не быть — старые ходы без строки */ }
-                    if (endedCleanly === false) {
-                        try {
-                            broadcastRealtimeEvent(JSON.stringify({
-                                kind: 'run_terminal',
-                                sessionId: appSessionId,
-                                provider,
-                                status: 'interrupted',
-                                error: endedError,
-                                finishedAt: new Date().toISOString(),
-                                timestamp: new Date().toISOString(),
-                            }), provider || 'claude');
-                        } catch { /* вкладок нет — подписка покажет из журнала */ }
+                    const finishedAt = new Date().toISOString();
+                    // A reattached provider can already have persisted a
+                    // terminal event via its normal runtime. Do not overwrite it.
+                    const running = chatRunsDb.runningForSession(appSessionId);
+                    const matches = survivor.appRunId
+                        ? running?.runId === survivor.appRunId
+                        : running?.provider === provider && Date.parse(running.startedAt) <= (survivor.startedAt ?? 0);
+                    if (running && matches) {
+                        if (!running.promptAnchored && running.pending) {
+                            if (status === 'completed') chatMessageQueueDb.markDelivered(running.pending.id);
+                            else chatMessageQueueDb.markFailed(running.pending.id, error ?? 'Проверьте исход перед повтором.');
+                        }
+                        chatRunsDb.finish(running.runId, { status, error });
+                        broadcastRealtimeEvent(JSON.stringify({
+                            kind: 'run_terminal',
+                            sessionId: appSessionId,
+                            provider,
+                            status,
+                            appRunId: running.runId,
+                            runStartedAt: Date.parse(running.startedAt),
+                            error,
+                            finishedAt,
+                            timestamp: finishedAt,
+                        }), provider || 'claude');
+                        const idle = JSON.stringify({
+                            kind: 'complete',
+                            sessionId: appSessionId,
+                            actualSessionId: appSessionId,
+                            provider,
+                            exitCode: status === 'completed' || status === 'aborted' ? 0 : 1,
+                            success: status === 'completed',
+                            aborted: status === 'aborted',
+                            appRunId: running.runId,
+                            runStartedAt: Date.parse(running.startedAt),
+                            timestamp: finishedAt,
+                        });
+                        broadcastRealtimeEvent(idle, provider || 'claude');
+                        // The UI refreshes history only after clearing processing.
+                        setTimeout(() => {
+                            void broadcastSessionUpserted(appSessionId).catch(() => {});
+                        }, 1500).unref();
                     }
-                    // Порядок важен: страница не перечитывает переписку, пока
-                    // считает чат работающим. Сначала «чат свободен», потом
-                    // «перечитай» — иначе последний ответ агента не появлялся
-                    // в открытой вкладке (живой тест 13.09.26).
-                    setTimeout(() => {
-                        void broadcastSessionUpserted(appSessionId).catch(() => {});
-                    }, 1500);
-                    // Именно «работа завершена», а не «чат свободен»: вкладка
-                    // отбрасывает «свободен», если после своей подписки успела
-                    // отметить чат работающим (защита от устаревших ответов), и
-                    // надпись «работает» висела бы до повторного открытия чата.
-                    const idle = JSON.stringify({
-                        kind: 'complete',
-                        sessionId: appSessionId,
-                        actualSessionId: appSessionId,
-                        provider,
-                        exitCode: endedCleanly === false ? 1 : 0,
-                        success: endedCleanly !== false,
-                        timestamp: new Date().toISOString(),
-                    });
-                    broadcastRealtimeEvent(idle, provider || 'claude');
-                    // Агент, переживший перезапуск сайта, закончил — значит и
-                    // очередь этого чата может идти дальше.
-                    dispatchChatQueues();
+                    if (survivorScanComplete) dispatchChatQueues();
                 },
                 // Codex can discover its native thread id after the old web
                 // process has already exited. Persist the mapping when the
@@ -675,6 +673,7 @@ async function startServer() {
                     }
                 },
             });
+            survivorScanComplete = true;
             // Survivor map is now authoritative: queued messages cannot race
             // a still-running process from the previous server generation.
 

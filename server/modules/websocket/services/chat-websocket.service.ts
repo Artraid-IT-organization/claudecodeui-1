@@ -4,6 +4,7 @@ import type { WebSocket } from 'ws';
 
 import { chatMessageQueueDb, chatMessagesDb, chatRunsDb, devinConnectionsDb, sessionsDb, type StoredQueuedChatMessage } from '@/modules/database/index.js';
 import {
+  providerCapabilitiesService,
   getSurvivorPhase,
   getSurvivorProvider,
   isSurvivorRunning,
@@ -290,8 +291,10 @@ function recordAcceptedUserMessage(input: {
   provider: string;
   userId: string | number | null;
   content: string;
+  options?: AnyRecord;
 }): void {
   try {
+    const attachments = input.options ? verifiedClientAttachments(input.options, input.userId) : [];
     chatMessagesDb.recordUserMessage({
       clientMessageId: input.clientMessageId,
       sessionId: input.sessionId,
@@ -299,6 +302,8 @@ function recordAcceptedUserMessage(input: {
       provider: input.provider,
       userId: input.userId === null ? null : String(input.userId),
       content: input.content,
+      images: attachments.filter(isImageAttachmentDescriptor),
+      files: attachments.filter((attachment) => !isImageAttachmentDescriptor(attachment)),
     });
   } catch (error) {
     console.error('[Chat] копия сообщения в chat_messages не записалась:', error instanceof Error ? error.message : error);
@@ -478,7 +483,7 @@ async function handleChatSend(
       sessionsDb.clearPendingFirstMessage(sessionId);
       if (clientMessageId) {
         rememberAcceptedSend(sessionId, clientMessageId);
-        recordAcceptedUserMessage({ clientMessageId, sessionId, provider, userId, content: command });
+        recordAcceptedUserMessage({ clientMessageId, sessionId, provider, userId, content: command, options: clientOptions });
         sendJson(ws, { kind: 'chat_send_ack', sessionId, clientMessageId, timestamp: new Date().toISOString() });
       }
       return;
@@ -507,7 +512,7 @@ async function handleChatSend(
     console.log(`[Очередь чата] сообщение ${queueId} ждёт своего хода (чат ${sessionId})`);
     // Копия в собственной истории платформы: сообщение принято — оно в
     // chat_messages даже если ран ещё не начался (и даже если не начнётся).
-    recordAcceptedUserMessage({ clientMessageId: queueId, sessionId, provider, userId, content: command });
+    recordAcceptedUserMessage({ clientMessageId: queueId, sessionId, provider, userId, content: command, options: clientOptions });
 
     if (clientMessageId) {
       // Расписка нужна и здесь: без неё телефон считает сообщение недошедшим и
@@ -572,6 +577,7 @@ async function handleChatSend(
       provider,
       userId,
       content: command,
+      options: clientOptions,
     });
     sendJson(ws, {
       kind: 'chat_send_ack',
@@ -728,6 +734,8 @@ async function runProviderTurn(input: {
     // Attachments are re-validated server-side: only direct children of the
     // global upload store may reach provider runtimes or their file tools.
     attachments: uniqueAttachments,
+    appRunId: run.runId,
+    permissionMode: providerCapabilitiesService.resolvePermissionMode(provider, clientOptions.permissionMode, runtimeContext.workspaceRoot),
     images: uniqueAttachments.filter(isImageAttachmentDescriptor),
     files: uniqueAttachments.filter((descriptor) => !isImageAttachmentDescriptor(descriptor)),
     sessionId,
@@ -757,6 +765,8 @@ async function runProviderTurn(input: {
   };
 
   try {
+    // The queue may only retry an interrupted hand-off if dispatch had not begun.
+    chatRunsDb.markDispatchStarted(run.runId);
     // Прошлый ход этого чата закончился, но его процесс удержан ради фоновой
     // работы (фоновый агент/команда): сообщение уходит в ТОТ ЖЕ процесс новым
     // ходом. Новый `claude --resume` рядом с живым потерял бы результат фона.
@@ -767,7 +777,7 @@ async function runProviderTurn(input: {
         files: runtimeOptions.files,
         cwd: runtimeOptions.cwd,
         model: typeof clientOptions.model === 'string' ? clientOptions.model : undefined,
-        permissionMode: typeof clientOptions.permissionMode === 'string' ? clientOptions.permissionMode : undefined,
+        permissionMode: runtimeOptions.permissionMode,
         effort: typeof clientOptions.effort === 'string' ? clientOptions.effort : undefined,
         appendSystemPrompt: presetSystemPrompt || undefined,
         writer: run.writer,
@@ -1001,6 +1011,8 @@ async function runQueuedChatMessage(
     kind: 'chat_run_started',
     sessionId,
     provider,
+    appRunId: run.runId,
+    runStartedAt: run.startedAt,
     timestamp: new Date().toISOString(),
   });
 

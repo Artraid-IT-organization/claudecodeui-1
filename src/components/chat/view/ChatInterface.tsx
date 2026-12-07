@@ -165,6 +165,7 @@ function ChatInterface({
     pendingBrainProvider,
     setPendingBrainProvider,
     resolvePermissionModeForProvider,
+    supportsSteer,
   } = useChatProviderState({
     selectedSession,
     selectedProject,
@@ -342,6 +343,7 @@ function ChatInterface({
     tokenBudget,
     sendMessage,
     sendByCtrlEnter,
+    supportsSteer,
     newSessionTrigger,
     onStartNewChat,
     onSessionProcessing,
@@ -924,8 +926,7 @@ function ChatInterface({
           queuedDrafts={queuedDrafts}
           onEditQueuedDraft={editQueuedDraft}
           onDeleteQueuedDraft={deleteQueuedDraft}
-          // Вставить сообщение в идущий ход умеет только Claude.
-          onSendNowQueuedDraft={provider === 'claude' ? sendNowQueuedDraft : undefined}
+          onSendNowQueuedDraft={supportsSteer ? sendNowQueuedDraft : undefined}
           onMoveQueuedDraft={moveQueuedDraft}
           onClearQueuedDrafts={clearQueuedDrafts}
           attachedFiles={attachedFiles}

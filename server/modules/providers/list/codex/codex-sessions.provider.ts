@@ -80,18 +80,22 @@ function extractCodexVisibleUserText(content: unknown): string | null {
   }
 
   const parts: string[] = [];
-  for (const item of content) {
-    if (!item || typeof item !== 'object') {
+  for (let index = 0; index < content.length; index += 1) {
+    const record = readObjectRecord(content[index]);
+    if (record?.type !== 'input_text' || typeof record.text !== 'string') continue;
+    // The CLI emits these triples for local images. Only remove a wrapper
+    // with a real adjacent image block and its matching closing part.
+    const image = readObjectRecord(content[index + 1]);
+    const closing = readObjectRecord(content[index + 2]);
+    if (
+      /^<image name=\[Image #\d+\] path=[^\n]+>$/u.test(record.text.trim())
+      && (image?.type === 'input_image' || image?.type === 'local_image')
+      && closing?.type === 'input_text' && closing.text?.trim() === '</image>'
+    ) {
+      index += 2;
       continue;
     }
-    const record = item as AnyRecord;
-    if (record.type !== 'input_text' || typeof record.text !== 'string') {
-      continue;
-    }
-    if (isCodexInjectedUserText(record.text)) {
-      continue;
-    }
-    parts.push(record.text);
+    if (!isCodexInjectedUserText(record.text)) parts.push(record.text);
   }
 
   const text = parts.join('\n').trim();
@@ -369,6 +373,9 @@ async function getCodexSessionMessages(
     const recentUserTexts = new Map<string, { kind: 'event' | 'response'; at: number; turnId: string | null }>();
     let turnId: string | null = null;
     let firstUserInTurn = true;
+    let turnStartedAt: string | null = null;
+    let lineNumber = 0;
+    let taggedMessageCount = 0;
     const fileStream = fsSync.createReadStream(sessionFilePath);
     const rl = readline.createInterface({
       input: fileStream,
@@ -376,6 +383,7 @@ async function getCodexSessionMessages(
     });
 
     for await (const line of rl) {
+      lineNumber += 1;
       if (!line.trim()) {
         continue;
       }
@@ -402,10 +410,12 @@ async function getCodexSessionMessages(
 
         if (entry.type === 'event_msg' && entry.payload?.type === 'task_started') {
           turnId = readNonEmptyString(entry.payload.turn_id) ?? null;
+          turnStartedAt = entry.timestamp;
           firstUserInTurn = true;
         } else if (entry.type === 'turn_context' && typeof entry.payload?.turn_id === 'string'
           && entry.payload.turn_id !== turnId) {
           turnId = entry.payload.turn_id;
+          turnStartedAt = entry.timestamp;
           firstUserInTurn = true;
         }
 
@@ -414,8 +424,10 @@ async function getCodexSessionMessages(
           && entry.payload?.type === 'message' && entry.payload.role === 'user';
         const userText = userEvent ? String(entry.payload.message)
           : responseUser ? extractCodexVisibleUserText(entry.payload.content) : null;
-        if (userText) {
-          const key = userText.trim();
+        const images = userEvent ? extractCodexUserImages(entry.payload as AnyRecord)
+          : responseUser ? extractCodexResponseItemUserImages(entry.payload.content) : undefined;
+        if (userText || images?.length) {
+          const key = userText?.trim() ?? '';
           const reported = recentUserTexts.get(key);
           const at = Date.parse(entry.timestamp);
           const kind = userEvent ? 'event' : 'response';
@@ -429,9 +441,9 @@ async function getCodexSessionMessages(
               type: 'user',
               uuid: firstUserInTurn && turnId ? `codex-turn-${turnId}` : undefined,
               timestamp: entry.timestamp,
-              message: { role: 'user', content: userText },
-              images: userEvent ? extractCodexUserImages(entry.payload as AnyRecord)
-                : extractCodexResponseItemUserImages(entry.payload.content),
+              message: { role: 'user', content: userText ?? '' },
+              nativeTurnStartedAt: firstUserInTurn && turnId ? turnStartedAt : undefined,
+              images,
             });
             firstUserInTurn = false;
             recentUserTexts.set(key, { kind, at, turnId });
@@ -440,6 +452,7 @@ async function getCodexSessionMessages(
 
         if (entry.type === 'event_msg' && (entry.payload?.type === 'task_complete' || entry.payload?.type === 'turn_aborted')) {
           turnId = null;
+          turnStartedAt = null;
           firstUserInTurn = true;
         }
 
@@ -730,6 +743,11 @@ async function getCodexSessionMessages(
         }
       } catch {
         // Skip malformed lines.
+      } finally {
+        for (let index = taggedMessageCount; index < messages.length; index += 1) {
+          messages[index].uuid ??= `codex-rollout:${sessionId}:${lineNumber}:${index - taggedMessageCount}`;
+        }
+        taggedMessageCount = messages.length;
       }
     }
 
@@ -762,30 +780,62 @@ async function getCodexSessionMessages(
 }
 
 /**
- * Подмешивает в историю промпты из chat_messages, которых транскрипт
- * провайдера не содержит (SDK 0.172 до фикса парсера; ран, упавший до записи
- * rollout). Дефицит считается ПО ТЕКСТУ: у каждого текста добавляем
- * (принято платформой − уже есть в транскрипте), поэтому легитимные
- * одинаковые сообщения сохраняются, а технического дубля нет — источник
- * копии журнал принятых, а не схожесть строк.
+ * Correlates new Codex messages with the only native turn that began during
+ * their dispatched run. Legacy rows without an unambiguous run window retain
+ * text-based recovery, so upgrades cannot erase native-only history.
  */
 function mergeStoredUserMessages(sessionId: string, normalized: NormalizedMessage[]): void {
   const stored = chatMessagesDb.listUserMessages(sessionId);
-  if (stored.length === 0) {
-    return;
+  if (stored.length === 0) return;
+
+  const nativeTurns = normalized
+    .filter((message) => message.role === 'user' && typeof message.nativeTurnStartedAt === 'string')
+    .map((message) => ({ message, at: Date.parse(String(message.nativeTurnStartedAt)) }))
+    .filter(({ at }) => Number.isFinite(at))
+    .sort((left, right) => left.at - right.at);
+  const matches = new Map<NormalizedMessage, typeof stored>();
+  for (const row of stored) {
+    if (!row.runStartedAt || row.dispatchStarted === false) continue;
+    const since = Date.parse(row.runStartedAt);
+    const until = row.runFinishedAt ? Date.parse(row.runFinishedAt) : Infinity;
+    let start = 0;
+    let end = nativeTurns.length;
+    while (start < end) {
+      const middle = Math.floor((start + end) / 2);
+      if (nativeTurns[middle].at < since) start = middle + 1;
+      else end = middle;
+    }
+    const first = nativeTurns[start];
+    const second = nativeTurns[start + 1];
+    if (!first || first.at > until || (second && second.at <= until)) {
+      continue;
+    }
+    matches.set(first.message, [...(matches.get(first.message) ?? []), row]);
+  }
+
+  const matched = new Set<string>();
+  for (const [candidate, rows] of matches) {
+    if (rows.length !== 1) continue;
+    const [row] = rows;
+    candidate.clientMessageId = row.messageKey.slice(2);
+    candidate.content = row.content ?? candidate.content;
+    candidate.images = row.images?.length ? row.images : candidate.images;
+    candidate.files = row.files?.length ? row.files : candidate.files;
+    matched.add(row.messageKey);
   }
 
   const transcriptCounts = new Map<string, number>();
   for (const msg of normalized) {
-    if (msg.role === 'user' && typeof msg.content === 'string') {
+    if (msg.role === 'user' && !msg.clientMessageId && typeof msg.content === 'string') {
       transcriptCounts.set(msg.content, (transcriptCounts.get(msg.content) ?? 0) + 1);
     }
   }
 
   const storedByText = new Map<string, typeof stored>();
   for (const row of stored) {
+    if (matched.has(row.messageKey)) continue;
     const text = row.content ?? '';
-    if (!text.trim()) {
+    if (!text.trim() && !row.images?.length && !row.files?.length) {
       continue;
     }
     const list = storedByText.get(text) ?? [];
@@ -807,6 +857,9 @@ function mergeStoredUserMessages(sessionId: string, normalized: NormalizedMessag
         kind: 'text',
         role: 'user',
         content: text,
+        clientMessageId: row.messageKey.slice(2),
+        images: row.images,
+        files: row.files,
       }));
     }
   }
@@ -892,6 +945,7 @@ export class CodexSessionsProvider implements IProviderSessions {
         content: parsedFiles.text,
         images: rawImages,
         files,
+        nativeTurnStartedAt: raw.nativeTurnStartedAt,
       })];
     }
 

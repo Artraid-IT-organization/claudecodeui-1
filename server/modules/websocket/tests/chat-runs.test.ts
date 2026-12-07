@@ -222,3 +222,22 @@ test('сторож: ход «running» с мёртвым процессом за
     assert.ok(conn.frames.some((frame) => frame.kind === 'complete'));
   });
 });
+
+test('restart reconciliation preserves an ambiguous send and never dispatches it again', async () => {
+  await withIsolatedDatabase(() => {
+    const sessionId = 'restart-ambiguous';
+    sessionsDb.createAppSession(sessionId, 'codex', '/workspace/demo');
+    chatRunsDb.begin({
+      runId: 'run-ambiguous',
+      sessionId,
+      provider: 'codex',
+      pending: { id: 'pending-ambiguous', userId: '1', content: 'do work', options: {} },
+    });
+    chatRunsDb.markDispatchStarted('run-ambiguous');
+    assert.equal(reconcilePersistedRuns(), 1);
+    assert.equal(reconcilePersistedRuns(), 0);
+    assert.equal(chatRunsDb.latestFinishedForSession(sessionId)?.status, 'unknown');
+    assert.equal(chatMessageQueueDb.peekFirst(sessionId), null);
+    assert.equal(chatMessageQueueDb.list(sessionId)[0]?.state, 'failed');
+  });
+});

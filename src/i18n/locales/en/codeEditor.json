@@ -1,4 +1,8 @@
 {
+  "fileLoad": {
+    "error": "Could not open this file.",
+    "retry": "Retry"
+  },
   "toolbar": {
     "changes": "changes",
     "previousChange": "Previous change",

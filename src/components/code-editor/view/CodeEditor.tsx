@@ -60,6 +60,8 @@ export default function CodeEditor({
     content,
     setContent,
     loading,
+    loadError,
+    retryLoad,
     saving,
     saveSuccess,
     saveError,
@@ -242,6 +244,28 @@ export default function CodeEditor({
       isFullscreen ? ' md:w-full md:h-full md:rounded-none' : ' md:w-full md:max-w-6xl md:h-[80vh] md:max-h-[80vh]'
     }`;
 
+  if (loadError) {
+    return (
+      <div className={outerContainerClassName}>
+        <div className={innerContainerClassName}>
+          <div className="flex min-w-0 items-center justify-between border-b border-border px-4 py-3">
+            <h3 className="truncate text-sm font-medium">{file.name}</h3>
+            <button type="button" className="rounded px-2 py-1 text-sm hover:bg-muted" onClick={onClose}>
+              {t('actions.close', 'Close')}
+            </button>
+          </div>
+          <div className="m-4 rounded-lg border border-border p-4" role="alert">
+            <p className="text-sm font-medium">{t('fileLoad.error', 'Could not open this file.')}</p>
+            <p className="mt-1 text-xs text-muted-foreground">{loadError}</p>
+            <button type="button" className="mt-3 rounded-md bg-muted px-3 py-1.5 text-sm hover:bg-accent" onClick={retryLoad}>
+              {t('fileLoad.retry', 'Retry')}
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <>
       <style>{getEditorStyles(isDarkMode)}</style>
@@ -290,6 +314,7 @@ export default function CodeEditor({
           <div className="flex-1 overflow-hidden">
             <CodeEditorSurface
               content={content}
+              location={file.location}
               onChange={setContent}
               markdownPreview={markdownPreview}
               isMarkdownFile={isMarkdownFile}

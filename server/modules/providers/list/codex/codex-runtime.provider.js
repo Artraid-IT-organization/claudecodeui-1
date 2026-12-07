@@ -33,6 +33,8 @@ import {
   readCodexContextTokenUsage,
 } from '@/shared/utils.js';
 
+import { codexTerminalEvidence } from './codex-turn-evidence.js';
+
 const activeCodexSessions = new Map();
 
 function extractCodexTokenBudget(event) {
@@ -297,6 +299,7 @@ export async function queryCodex(command, options = {}, ws, context) {
       : promptWithFiles;
     workerHandle = await launchCodexWorker({
       appSessionId: sessionId,
+      appRunId: options.appRunId,
       providerSessionId,
       sessionSummary,
       workingDirectory,
@@ -325,7 +328,9 @@ export async function queryCodex(command, options = {}, ws, context) {
       }
     };
 
+    let terminalEvidence = null;
     for await (const event of followCodexWorkerEvents(workerHandle)) {
+      terminalEvidence = codexTerminalEvidence(event) ?? terminalEvidence;
       if (event.type === 'worker.error') {
         // Структурированная причина из turn.failed/error важнее generic-текста
         // «Codex Exec exited with code 1» — не перезаписываем её, а воркерный
@@ -442,18 +447,18 @@ export async function queryCodex(command, options = {}, ws, context) {
     // Send the terminal completion event — skipped for aborted runs, whose
     // terminal `complete` (aborted: true) was already sent by abort-session.
     const runSession = sessionKey() ? activeCodexSessions.get(sessionKey()) : null;
-    if (!workerFinished && runSession?.status !== 'aborted') {
-      terminalFailure ||= new Error('Codex worker stopped without a completion event.');
-    }
     const runAborted = runSession?.status === 'aborted';
+    const outcomeUnknown = !terminalEvidence && !terminalFailure;
     if (!runAborted) {
       sendMessage(ws, createCompleteMessage({
         provider: 'codex',
         sessionId: capturedSessionId || sessionId || null,
         actualSessionId: capturedSessionId || sessionId || null,
-        exitCode: terminalFailure ? 1 : 0,
+        exitCode: terminalFailure || outcomeUnknown || terminalEvidence !== 'completed' ? 1 : 0,
+        aborted: terminalEvidence === 'aborted',
+        ...(outcomeUnknown ? { terminalStatus: 'unknown' } : {}),
       }));
-      if (!terminalFailure) {
+      if (terminalEvidence === 'completed' && !terminalFailure) {
         notifyRunStopped({
           userId: ws?.userId || null,
           provider: 'codex',
@@ -461,7 +466,7 @@ export async function queryCodex(command, options = {}, ws, context) {
           sessionName: sessionSummary,
           stopReason: 'completed'
         });
-      } else if (!failureNotified) {
+      } else if (terminalFailure && !failureNotified) {
         notifyRunFailed({
           userId: ws?.userId || null,
           provider: 'codex',
