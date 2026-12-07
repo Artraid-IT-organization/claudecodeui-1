@@ -1,3 +1,5 @@
+import { readAccountUsage, resetCodexUsage } from '@/modules/providers/index.js';
+import type { UsageAccountKey } from '../../../shared/account-usage.js';
 import express from 'express';
 
 import type { createUserService } from './user.service.js';
@@ -120,6 +122,34 @@ export function createUserRouter(service: ReturnType<typeof createUserService>):
     }
     console.log(`[voice-probe] user=${readUserId(req)} ${JSON.stringify(fields)}`);
     res.json({ ok: true });
+  });
+
+  router.get('/account-usage/:account', async (req, res, next) => {
+    const key = req.params.account;
+    if (key !== 'codex' && !/^devin:(0|[1-9]\d{0,9})$/.test(key)) {
+      res.status(400).json({ success: false });
+      return;
+    }
+    try {
+      res.set('Cache-Control', 'private, no-store');
+      res.json(await readAccountUsage(readUserId(req), key as UsageAccountKey, req.query.refresh === '1'));
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  router.post('/account-usage/codex/reset', async (req, res, next) => {
+    const confirmation = req.body?.confirmation;
+    if (typeof confirmation !== 'string' || !/^[a-f0-9]{64}$/.test(confirmation)) {
+      res.status(400).json({ success: false });
+      return;
+    }
+    try {
+      res.set('Cache-Control', 'private, no-store');
+      res.json(await resetCodexUsage(readUserId(req), confirmation));
+    } catch (error) {
+      next(error);
+    }
   });
 
   router.get('/usage-limits', async (req, res, next) => {

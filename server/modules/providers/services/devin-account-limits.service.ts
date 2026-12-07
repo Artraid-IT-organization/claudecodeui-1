@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { readFile } from 'node:fs/promises';
+import { readFile, stat } from 'node:fs/promises';
 
 import TOML from '@iarna/toml';
 
@@ -8,7 +8,7 @@ import { getDevinDataDir } from '@/shared/utils.js';
 /**
  * Devin subscription account and its quota windows, read from the same
  * Codeium-family endpoint the `devin` CLI uses for `/usage`:
- * `POST <api_server_url>/exa.api_server_pb.ApiServerService/GetUserStatus`
+ * `POST <api_server_url>/exa.seat_management_pb.SeatManagementService/GetUserStatus`
  * with the machine credential (`<XDG_DATA_HOME>/devin/credentials.toml`,
  * installed by `devin auth login` or by the Connection Layer admin page).
  *
@@ -38,6 +38,9 @@ export type DevinAccountLimits = {
   planName: string | null;
   fetchedAtMs: number | null;
   limits: DevinUsageWindow[];
+  overageBalanceUsd?: number;
+  stale?: boolean;
+  error?: 'credentials' | 'auth' | 'provider';
 };
 
 /** A fresh read at most this often: the panel polls every two minutes. */
@@ -48,8 +51,8 @@ const EMPTY: DevinAccountLimits = {
   available: false, email: null, planName: null, fetchedAtMs: null, limits: [],
 };
 
-const cacheByDataDir = new Map<string, { checkedAtMs: number; value: DevinAccountLimits }>();
-const lastGoodByDataDir = new Map<string, DevinAccountLimits>();
+const cacheByDataDir = new Map<string, { key: string; checkedAtMs: number; value: DevinAccountLimits }>();
+const inFlight = new Map<string, Promise<DevinAccountLimits>>();
 
 type DevinCredentials = { apiKey: string; apiServerUrl: string };
 
@@ -90,7 +93,7 @@ function toWindow(
   const resetAtSec = readUnixSeconds(resetAtUnix);
   const resetsAtMs = resetAtSec !== null ? resetAtSec * 1000 : Number.NaN;
   // planStatus отдаёт ОСТАТОК квоты — в показ переводим как «израсходовано».
-  const usedPercent = Math.max(0, Math.min(100, Math.round(100 - remainingPercent)));
+  const usedPercent = Math.max(0, Math.min(100, 100 - remainingPercent));
   return {
     kind,
     percent: usedPercent,
@@ -118,6 +121,7 @@ export function parseDevinAccountUsage(body: unknown, nowMs: number): DevinAccou
       weeklyQuotaRemainingPercent?: unknown;
       dailyQuotaResetAtUnix?: unknown;
       weeklyQuotaResetAtUnix?: unknown;
+      overageBalanceMicros?: unknown;
     } | null;
     teamConfig?: { hideDailyQuota?: unknown; hideWeeklyQuota?: unknown } | null;
   };
@@ -144,12 +148,15 @@ export function parseDevinAccountUsage(body: unknown, nowMs: number): DevinAccou
   ].filter((window): window is DevinUsageWindow => window !== null);
 
   const planName = plan.planInfo?.planName;
+  const micros = typeof plan.overageBalanceMicros === 'string' && /^-?\d+$/.test(plan.overageBalanceMicros)
+    ? Number(plan.overageBalanceMicros) : plan.overageBalanceMicros;
   return {
     available: true,
     email: typeof status.email === 'string' && status.email ? status.email : null,
     planName: typeof planName === 'string' && planName ? planName : null,
-    fetchedAtMs: limits.length > 0 ? nowMs : null,
+    fetchedAtMs: nowMs,
     limits,
+    ...(typeof micros === 'number' && Number.isSafeInteger(micros) ? { overageBalanceUsd: micros / 1_000_000 } : {}),
   };
 }
 
@@ -161,29 +168,45 @@ export function parseDevinAccountUsage(body: unknown, nowMs: number): DevinAccou
  *
  * Consumer: user module (GET /api/user/devin-account) - the "Расход" panel.
  */
-export async function readDevinAccountLimits(xdgDataHome?: string | null): Promise<DevinAccountLimits> {
+export async function readDevinAccountLimits(xdgDataHome?: string | null, refresh = false): Promise<DevinAccountLimits> {
   const dataDir = getDevinDataDir(xdgDataHome);
+  const credentialPath = path.join(dataDir, 'credentials.toml');
+  const metadata = await stat(credentialPath).catch(() => null);
+  if (!metadata) {
+    cacheByDataDir.delete(dataDir);
+    return { ...EMPTY, error: 'credentials' };
+  }
+  const key = `${credentialPath}:${metadata.ino}:${metadata.mtimeMs}:${metadata.size}`;
   const cached = cacheByDataDir.get(dataDir);
-  if (cached && Date.now() - cached.checkedAtMs < CACHE_TTL_MS) {
-    return cached.value;
-  }
+  const previous = cached?.key === key ? cached : null;
+  if (previous && Date.now() - previous.checkedAtMs < (refresh ? 5_000 : CACHE_TTL_MS)) return previous.value;
+  const existing = inFlight.get(key);
+  if (existing) return existing;
 
+  const request = queryDevinUsage(dataDir)
+    .then((fresh) => {
+      const value = fresh.error === 'provider' && previous?.value.fetchedAtMs
+        ? { ...previous.value, stale: true, error: fresh.error } : fresh;
+      cacheByDataDir.set(dataDir, { key, checkedAtMs: Date.now(), value });
+      return value;
+    })
+    .finally(() => inFlight.delete(key));
+  inFlight.set(key, request);
+  return request;
+}
+
+async function queryDevinUsage(dataDir: string): Promise<DevinAccountLimits> {
   const credentials = await readCredentials(dataDir);
-  if (!credentials) {
-    const empty = { ...EMPTY };
-    cacheByDataDir.set(dataDir, { checkedAtMs: Date.now(), value: empty });
-    return empty;
-  }
-
-  let value: DevinAccountLimits = lastGoodByDataDir.get(dataDir) ?? { ...EMPTY };
+  if (!credentials) return { ...EMPTY, error: 'credentials' };
   try {
     const response = await fetch(
-      `${credentials.apiServerUrl.replace(/\/+$/, '')}/exa.api_server_pb.ApiServerService/GetUserStatus`,
+      `${credentials.apiServerUrl.replace(/\/+$/, '')}/exa.seat_management_pb.SeatManagementService/GetUserStatus`,
       {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${credentials.apiKey}`,
           'Content-Type': 'application/json',
+          'Connect-Protocol-Version': '1',
         },
         body: JSON.stringify({
           metadata: {
@@ -194,22 +217,17 @@ export async function readDevinAccountLimits(xdgDataHome?: string | null): Promi
             extensionVersion: '1',
           },
         }),
+        redirect: 'error',
         signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
       },
     );
+    if (response.status === 401 || response.status === 403) return { ...EMPTY, error: 'auth' };
     if (response.ok) {
       const parsed = parseDevinAccountUsage(await response.json(), Date.now());
-      if (parsed.available) {
-        value = parsed;
-      }
+      if (parsed.available) return parsed;
     }
   } catch {
-    // Сеть или таймаут: отдаём последнее удачное значение.
+    // The caller can show a timestamped last observation after a provider failure.
   }
-
-  cacheByDataDir.set(dataDir, { checkedAtMs: Date.now(), value });
-  if (value.available) {
-    lastGoodByDataDir.set(dataDir, value);
-  }
-  return value;
+  return { ...EMPTY, error: 'provider' };
 }

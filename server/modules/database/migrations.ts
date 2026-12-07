@@ -611,6 +611,7 @@ const addServerScopeColumns = (db: Database): void => {
       'server_scope',
       "TEXT NOT NULL DEFAULT 'main'"
     );
+    addColumnToTableIfNotExists(db, 'projects', projectColumnNames, 'created_by_user_id', 'INTEGER');
   }
 
   if (tableExists(db, 'sessions')) {
@@ -670,6 +671,7 @@ const addSessionAttributionColumns = (db: Database): void => {
   const columnNames = getTableInfo(db, 'sessions').map((column) => column.name);
   addColumnToTableIfNotExists(db, 'sessions', columnNames, 'initiated_by_user_id', 'INTEGER');
   addColumnToTableIfNotExists(db, 'sessions', columnNames, 'devin_connection_id', 'INTEGER');
+  addColumnToTableIfNotExists(db, 'sessions', columnNames, 'devin_usage_connection_id', 'INTEGER');
 };
 
 /**

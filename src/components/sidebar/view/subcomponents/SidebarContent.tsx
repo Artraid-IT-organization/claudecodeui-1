@@ -18,7 +18,6 @@ import SidebarProjectSessions from './SidebarProjectSessions';
 import SidebarProjectsSection from './SidebarProjectsSection';
 import SidebarPromptsPinned from './SidebarPromptsPinned';
 import SidebarRecentConversations from './SidebarRecentConversations';
-import SidebarUsageLimits from './SidebarUsageLimits';
 import { useSecondServerLabel, useServerScope } from '../../hooks/useServerScope';
 
 function HighlightedSnippet({ snippet, highlights }: { snippet: string; highlights: { start: number; end: number }[] }) {
@@ -372,7 +371,6 @@ export default function SidebarContent({
           для Claude (5 часов и неделя) и в две тонкие строки: «лимиты Claude
           пропали, они есть и пятичасовые, и недельные». */}
 
-      <SidebarUsageLimits />
 
 
       {/* Кнопка «Новый чат» прячется, пока открыта панель «Промптов»: там
@@ -713,6 +711,8 @@ export default function SidebarContent({
 
       {!isRenamingOnMobile && (
         <SidebarFooter
+          sessionId={selectedSession?.id ?? null}
+          sessionProvider={selectedSession?.__provider ?? selectedSession?.provider ?? null}
           accountLabel={accountLabel}
           switchAccountUrl={switchAccountUrl}
           accountEmail={accountEmail}

@@ -1,10 +1,8 @@
 import { useCallback, useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
-import { useCodexAccount, useSelectedChatProvider } from '../../../../hooks/useCodexAccount';
 import { api } from '../../../../utils/api';
 
-import CodexUsageDialog from './CodexUsageDialog';
 import { UsageLimitsView, type UsageLimitsPayload } from './UsageLimitsView';
 
 /**
@@ -18,28 +16,10 @@ const EMPTY_RETRY_INTERVAL_MS = 30 * 1000;
 // Егору не нужен («лимиты fable не нужно показывать, а вот 7 дней и 5 часов
 // нужны»); сервер отдаёт все окна — отбор дело показа, а не источника.
 const VISIBLE_KINDS = ['session', 'weekly_all'];
-/**
- * Лимиты подписки Claude: окно на пять часов и недельное — как `/usage`.
- *
- * Числа даёт сервер (`GET /api/user/usage-limits`: официальный запрос по входу
- * именно этого пользователя, запасной путь — кэш CLI). Окно, которое уже
- * сбросилось, не показывается вовсе: лучше ничего, чем неверное число.
- *
- * Панель «Расход»: окна выбранного помощника — 5 ч и неделя.
- * Claude — `GET /api/user/usage-limits` (официальный запрос по входу).
- * Codex — `useCodexAccount` (`account/rateLimits/read` через app-server):
- * кроме процентов там `ordinaryUsageAllowed` и `credits`, то есть видно и
- * «подписка исчерпана», а не только проценты окон (инцидент Дениса 04.12.26:
- * работа стояла именно из-за credits, хотя окно было 97%, а не 100%).
- */
+/** Existing Claude Usage inside the account panel. */
 export default function SidebarUsageLimits() {
   const { t } = useTranslation('sidebar');
   const [payload, setPayload] = useState<UsageLimitsPayload | null>(null);
-  const provider = useSelectedChatProvider();
-  const isClaudeSelected = provider === 'claude';
-  const isCodexSelected = provider === 'codex';
-  const codexAccount = useCodexAccount();
-
   const load = useCallback(async () => {
     try {
       const response = await api.user.usageLimits();
@@ -85,20 +65,7 @@ export default function SidebarUsageLimits() {
     return () => document.removeEventListener('visibilitychange', onVisible);
   }, [load]);
 
-  // Codex: тонкая кнопка → модалка по центру с окнами 5 ч / неделя,
-  // кредитами и флагом «работать нельзя» (`account/rateLimits/read` через
-  // app-server). Процент окна сам по себе доступность не показывает
-  // (инцидент Дениса 04.12.26: работа стояла при 97%).
-  if (isCodexSelected) {
-    if (!codexAccount?.available) {
-      return null;
-    }
-    return <CodexUsageDialog account={codexAccount} />;
-  }
-
-  if (!isClaudeSelected || !hasRows) {
-    return null;
-  }
-
-  return <UsageLimitsView rows={rows} fetchedAtMs={payload?.fetchedAtMs ?? null} t={t} />;
+  return hasRows
+    ? <UsageLimitsView rows={rows} fetchedAtMs={payload?.fetchedAtMs ?? null} t={t} />
+    : <p className="px-4 py-3 text-xs text-muted-foreground">Данные о расходе Claude пока недоступны.</p>;
 }

@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { ArrowDownIcon } from 'lucide-react';
+import { ArrowDownIcon, GitBranch } from 'lucide-react';
 
 import type { SessionActivity } from '../../../hooks/useSessionProtection';
 import { useTasksSettings } from '../../../contexts/TasksSettingsContext';
@@ -15,12 +15,13 @@ import { useChatComposerState } from '../hooks/useChatComposerState';
 import { useSessionStore } from '../../../stores/useSessionStore';
 import { authenticatedFetch } from '../../../utils/api';
 import { registerVoiceDispatcher } from '../../../lib/voiceDelivery';
-import { draftScopeFor } from '../utils/chatStorage';
+import { draftScopeFor, writeDraftInput } from '../utils/chatStorage';
 
 import ChatMessagesPane from './subcomponents/ChatMessagesPane';
 import ChatRequestBar from './subcomponents/ChatRequestBar';
 import ChatComposer from './subcomponents/ChatComposer';
 import CommandResultModal from './subcomponents/CommandResultModal';
+import CodexHistoryDialog from './subcomponents/CodexHistoryDialog';
 import RewindConfirmDialog from './subcomponents/RewindConfirmDialog';
 import { RunOutcomeBanner } from './subcomponents/RunOutcomeBanner';
 import { knownRunStartedAt } from '../utils/liveRunCursor';
@@ -104,7 +105,8 @@ function ChatInterface({
           type: 'chat.send',
           sessionId: rescueSessionId,
           content: text,
-          options: {},
+          ...(typeof body?.data?.clientMessageId === 'string' ? { clientMessageId: body.data.clientMessageId } : {}),
+          options: Array.isArray(body?.data?.attachments) ? { attachments: body.data.attachments } : {},
         });
       } catch {
         // Сеть/таймаут — копия лежит на сервере, спасение повторится при
@@ -670,6 +672,69 @@ function ChatInterface({
     }
   }, [rewindSessionId, rewindTarget, sessionStore, resetStreamingState, retryHistoryLoad, setInput, textareaRef]);
 
+  const [codexHistory, setCodexHistory] = useState<{ sessionId: string; message: ChatMessage; edit: boolean; requestId: string } | null>(null);
+  const [codexHistoryBusy, setCodexHistoryBusy] = useState(false);
+  const [codexHistoryError, setCodexHistoryError] = useState<string | null>(null);
+  const confirmedEdit = useRef<{ requestId: string; text: string | null } | null>(null);
+  const historyBusy = useRef(false);
+  const visibleSessionRef = useRef(rewindSessionId);
+  visibleSessionRef.current = rewindSessionId;
+  const [branchParent, setBranchParent] = useState<{ branchId: string; parentId: string } | null>(null);
+
+  useEffect(() => {
+    if (provider !== 'codex' || !rewindSessionId) return;
+    const controller = new AbortController();
+    void authenticatedFetch(`/api/providers/sessions/${encodeURIComponent(rewindSessionId)}/history-branch`, { signal: controller.signal })
+      .then((response) => response.ok ? response.json() : null)
+      .then((payload) => {
+        if (!controller.signal.aborted && payload?.data?.parentSessionId) {
+          setBranchParent({ branchId: rewindSessionId, parentId: payload.data.parentSessionId });
+        }
+      }).catch(() => {});
+    return () => controller.abort();
+  }, [provider, rewindSessionId]);
+
+  function openCodexHistory(message: ChatMessage, edit: boolean) {
+    if (!rewindSessionId || !message.sourceId?.startsWith('codex-turn-')) return;
+    setCodexHistoryError(null);
+    setCodexHistory({ sessionId: rewindSessionId, message, edit, requestId: crypto.randomUUID() });
+    confirmedEdit.current = null;
+  }
+
+  async function confirmCodexHistory(editedText: string | null) {
+    if (!codexHistory || historyBusy.current || !selectedProject) return;
+    const { sessionId, message } = codexHistory;
+    const last = confirmedEdit.current;
+    const requestId = last && last.text !== editedText ? crypto.randomUUID() : last?.requestId ?? codexHistory.requestId;
+    confirmedEdit.current = { requestId, text: editedText };
+    historyBusy.current = true;
+    setCodexHistoryBusy(true);
+    setCodexHistoryError(null);
+    try {
+      const response = await authenticatedFetch(`/api/providers/sessions/${encodeURIComponent(sessionId)}/history-branch`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ requestId, messageId: message.sourceId, editedText }),
+      });
+      const payload = await response.json().catch(() => null);
+      if (!response.ok || !payload?.success) {
+        setCodexHistoryError(payload?.error?.message ?? 'Не удалось создать ветку. Попробуйте снова.');
+        return;
+      }
+      const { sessionId: branchId, title, draft } = payload.data;
+      if (editedText === null) writeDraftInput(draftScopeFor(selectedProject.projectId, branchId), draft ?? (typeof message.content === 'string' ? message.content : ''));
+      handleSessionEstablished(branchId, {
+        provider: 'codex', project: selectedProject, summary: title,
+        activate: visibleSessionRef.current === sessionId,
+      });
+      setCodexHistory(null);
+    } catch {
+      setCodexHistoryError('Связь прервалась. Повторите подтверждение, чтобы открыть ту же ветку.');
+    } finally {
+      historyBusy.current = false;
+      setCodexHistoryBusy(false);
+    }
+  }
+
   const handleSelectComposerModel = useCallback(async (model: string) => {
     try {
       await selectComposerModel(model, currentSessionId || selectedSession?.id || null);
@@ -733,6 +798,13 @@ function ChatInterface({
           scrollContainerRef={scrollContainerRef}
           messagesRevision={chatMessages.length}
         />
+        {provider === 'codex' && branchParent && branchParent.branchId === rewindSessionId && (
+          <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border/70 px-4 py-1.5 text-xs text-muted-foreground">
+            <span className="inline-flex items-center gap-1.5"><GitBranch size={13} /> Ветка диалога</span>
+            <button type="button" onClick={() => onNavigateToSession?.(branchParent.parentId)}
+              className="rounded-md px-2 py-1 font-medium text-violet-700 hover:bg-accent dark:text-violet-300">Исходный чат</button>
+          </div>
+        )}
         <ChatMessagesPane
           scrollContainerRef={scrollContainerRef}
           onWheel={handleUserScrollGesture}
@@ -786,8 +858,16 @@ function ChatInterface({
           showRawParameters={showRawParameters}
           showThinking={showThinking}
           onRewindToMessage={(provider === 'claude' || provider === 'devin') && rewindSessionId ? handleRewindToMessage : undefined}
+          onCodexHistory={provider === 'codex' && rewindSessionId ? openCodexHistory : undefined}
           selectedProject={selectedProject}
         />
+
+        {codexHistory?.sessionId === rewindSessionId && codexHistory && (
+          <CodexHistoryDialog key={codexHistory.requestId} edit={codexHistory.edit}
+            original={typeof codexHistory.message.content === 'string' ? codexHistory.message.content : ''}
+            busy={codexHistoryBusy} error={codexHistoryError} sourceRunning={isProcessing}
+            onCancel={() => setCodexHistory(null)} onConfirm={(text) => void confirmCodexHistory(text)} />
+        )}
 
         {rewindTarget && (
           <RewindConfirmDialog

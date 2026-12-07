@@ -366,7 +366,9 @@ async function getCodexSessionMessages(
     const subagentsByPath = new Map<string, CodexSubagentRecord>();
     // Уже отданные тексты пользовательских сообщений: response_item-копия
     // промпта в старом формате дублирует event_msg/user_message.
-    const recentUserTexts = new Map<string, number>();
+    const recentUserTexts = new Map<string, { kind: 'event' | 'response'; at: number; turnId: string | null }>();
+    let turnId: string | null = null;
+    let firstUserInTurn = true;
     const fileStream = fsSync.createReadStream(sessionFilePath);
     const rl = readline.createInterface({
       input: fileStream,
@@ -398,54 +400,47 @@ async function getCodexSessionMessages(
           }
         }
 
-        if (entry.type === 'event_msg' && isVisibleCodexUserMessage(entry.payload as AnyRecord)) {
-          messages.push({
-            type: 'user',
-            timestamp: entry.timestamp,
-            message: {
-              role: 'user',
-              content: entry.payload.message,
-            },
-            images: extractCodexUserImages(entry.payload as AnyRecord),
-          });
-          const emittedAt = Date.parse(entry.timestamp);
-          recentUserTexts.set(
-            String(entry.payload.message).trim(),
-            Number.isFinite(emittedAt) ? emittedAt : Number.POSITIVE_INFINITY,
-          );
+        if (entry.type === 'event_msg' && entry.payload?.type === 'task_started') {
+          turnId = readNonEmptyString(entry.payload.turn_id) ?? null;
+          firstUserInTurn = true;
+        } else if (entry.type === 'turn_context' && typeof entry.payload?.turn_id === 'string'
+          && entry.payload.turn_id !== turnId) {
+          turnId = entry.payload.turn_id;
+          firstUserInTurn = true;
         }
 
-        // SDK ≥0.172: промпт человека больше не пишется событием
-        // user_message — он существует только как response_item.
-        if (
-          entry.type === 'response_item'
-          && entry.payload?.type === 'message'
-          && entry.payload.role === 'user'
-        ) {
-          const text = extractCodexVisibleUserText(entry.payload.content);
-          if (text) {
-            const emittedAt = Date.parse(entry.timestamp);
-            const seenAt = recentUserTexts.get(text.trim());
-            const isDualWriteCopy = seenAt !== undefined
-              && (seenAt === Number.POSITIVE_INFINITY
-                || !Number.isFinite(emittedAt)
-                || Math.abs(emittedAt - seenAt) <= CODEX_USER_MESSAGE_DEDUPE_MS);
-            if (!isDualWriteCopy) {
-              messages.push({
-                type: 'user',
-                timestamp: entry.timestamp,
-                message: {
-                  role: 'user',
-                  content: text,
-                },
-                images: extractCodexResponseItemUserImages(entry.payload.content),
-              });
-              recentUserTexts.set(
-                text.trim(),
-                Number.isFinite(emittedAt) ? emittedAt : Number.POSITIVE_INFINITY,
-              );
-            }
+        const userEvent = entry.type === 'event_msg' && isVisibleCodexUserMessage(entry.payload as AnyRecord);
+        const responseUser = entry.type === 'response_item'
+          && entry.payload?.type === 'message' && entry.payload.role === 'user';
+        const userText = userEvent ? String(entry.payload.message)
+          : responseUser ? extractCodexVisibleUserText(entry.payload.content) : null;
+        if (userText) {
+          const key = userText.trim();
+          const reported = recentUserTexts.get(key);
+          const at = Date.parse(entry.timestamp);
+          const kind = userEvent ? 'event' : 'response';
+          const dualWrite = reported && reported.kind !== kind && reported.turnId === turnId
+            && (!Number.isFinite(at) || !Number.isFinite(reported.at)
+              || Math.abs(at - reported.at) <= CODEX_USER_MESSAGE_DEDUPE_MS);
+          if (dualWrite) {
+            recentUserTexts.delete(key);
+          } else {
+            messages.push({
+              type: 'user',
+              uuid: firstUserInTurn && turnId ? `codex-turn-${turnId}` : undefined,
+              timestamp: entry.timestamp,
+              message: { role: 'user', content: userText },
+              images: userEvent ? extractCodexUserImages(entry.payload as AnyRecord)
+                : extractCodexResponseItemUserImages(entry.payload.content),
+            });
+            firstUserInTurn = false;
+            recentUserTexts.set(key, { kind, at, turnId });
           }
+        }
+
+        if (entry.type === 'event_msg' && (entry.payload?.type === 'task_complete' || entry.payload?.type === 'turn_aborted')) {
+          turnId = null;
+          firstUserInTurn = true;
         }
 
         if (
@@ -1179,6 +1174,20 @@ export class CodexSessionsProvider implements IProviderSessions {
       normalized.push(...this.normalizeHistoryEntry(raw, sessionId));
     }
 
+    // A paginated Codex fork stores its inherited context outside the new
+    // rollout. The app keeps the visible prefix at the verified cut.
+    const snapshot = sessionsDb.getCodexInheritedMessages(sessionId);
+    const inherited = snapshot ? JSON.parse(snapshot) as NormalizedMessage[] : [];
+    const inheritedIds = new Set(inherited.filter(({ id }) => id.startsWith('codex-turn-')).map(({ id }) => id));
+    let overlap = -1;
+    normalized.forEach(({ id }, index) => { if (inheritedIds.has(id)) overlap = index; });
+    if (overlap >= 0) {
+      // Legacy forks can copy the ancestor turns into their own rollout.
+      // Skip the inherited continuation through its first new user turn.
+      const next = normalized.findIndex(({ id }, index) => index > overlap && id.startsWith('codex-turn-'));
+      normalized.splice(0, next === -1 ? normalized.length : next);
+    }
+
     // Страховка истории: промпты, принятые платформой (chat_messages), которых
     // в транскрипте провайдера нет (SDK 0.172 их не пишет до фикса парсера;
     // ран, умерший до записи rollout). Добавляем только ДЕФИЦИТ по тексту —
@@ -1190,13 +1199,15 @@ export class CodexSessionsProvider implements IProviderSessions {
       console.warn(`[CodexProvider] подмешивание сохранённых промптов не сработало (${sessionId}):`, mergeError);
     }
 
+    const withPrefix = inherited.map((message) => ({ ...message, sessionId })).concat(normalized);
+
     const toolResultMap = new Map<string, NormalizedMessage>();
-    for (const msg of normalized) {
+    for (const msg of withPrefix) {
       if (msg.kind === 'tool_result' && msg.toolId) {
         toolResultMap.set(msg.toolId, msg);
       }
     }
-    for (const msg of normalized) {
+    for (const msg of withPrefix) {
       if (msg.kind === 'tool_use' && msg.toolId && toolResultMap.has(msg.toolId)) {
         const toolResult = toolResultMap.get(msg.toolId);
         if (toolResult) {
@@ -1206,14 +1217,14 @@ export class CodexSessionsProvider implements IProviderSessions {
     }
 
     let total = 0;
-    for (const msg of normalized) {
+    for (const msg of withPrefix) {
       if (msg.kind !== 'tool_result') {
         total += 1;
       }
     }
     const normalizedOffset = Math.max(0, offset);
     const normalizedLimit = limit === null ? null : Math.max(0, limit);
-    const { page, hasMore } = sliceTailPage(normalized, normalizedLimit, normalizedOffset);
+    const { page, hasMore } = sliceTailPage(withPrefix, normalizedLimit, normalizedOffset);
 
     return {
       messages: page,

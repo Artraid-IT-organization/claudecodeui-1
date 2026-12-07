@@ -1,279 +1,307 @@
-import { Check, ChevronsUpDown, Users } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+import { Activity, Check, ChevronsUpDown, Users, X } from 'lucide-react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 
-import { switchChatProvider, useCodexAccount, useSelectedChatProvider } from '../../../../hooks/useCodexAccount';
-import {
-  selectDevinConnection,
-  useDevinConnections,
-  useSelectedDevinConnectionId,
-  type DevinConnectionOption,
-} from '../../../../hooks/useDevinConnectionPicker';
-import { useOwnerAccountSettings } from '../../../settings/hooks/useOwnerAccountSettings';
-import { scrollMovesAnchor } from '../../../../shared/scrollMovesAnchor';
-import { reportProviderProbe } from '../../../../hooks/providerProbe';
+import type { AccountUsage, UsageAccountKey } from '../../../../../shared/account-usage';
+import { switchChatProvider, useSelectedChatProvider } from '../../../../hooks/useCodexAccount';
+import { selectDevinConnection, useDevinConnections, useSelectedDevinConnectionId } from '../../../../hooks/useDevinConnectionPicker';
+import { authenticatedFetch } from '../../../../utils/api';
+import AccountUsagePanel, { usageStateColor } from './AccountUsagePanel';
+import SidebarUsageLimits from './SidebarUsageLimits';
 
-/** Короткая отметка канала Devin в меню: норма — «Devin», иначе — что мешает ходу. */
-function devinConnectionStatus(connection: DevinConnectionOption): string {
-  if (connection.health === 'auth_failed') return 'нужна авторизация';
-  const cooldownEnd = connection.cooldownUntil ? Date.parse(`${connection.cooldownUntil.replace(' ', 'T')}Z`) : NaN;
-  if (cooldownEnd > Date.now()) {
-    const time = new Date(cooldownEnd).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
-    return `лимит до ${time}`;
-  }
-  if (connection.paidQuotaExhausted) return 'платная квота исчерпана';
-  return 'Devin';
-}
-
-type SidebarAccountSwitcherProps = {
-  /** Operator-chosen instance label (ACCOUNT_LABEL), e.g. "Shared". */
+type Props = {
   accountLabel: string;
-  /** Email of the account this instance is currently running as, if known. */
   accountEmail: string | null;
-  /** Compact styling for the mobile footer row. */
-  variant: 'desktop' | 'mobile';
-  /** No ACCOUNT_LABEL configured: render nothing unless an email is known. */
-  hideWithoutEmail?: boolean;
+  sessionId: string | null;
+  sessionProvider: string | null;
 };
 
-/**
- * The account badge at the bottom of the sidebar, upgraded into a switcher.
- *
- * The same switching is available in Settings -> API & Tokens, but on a phone
- * that tab sits in a horizontally scrolling strip whose later entries are cut
- * off past the right edge with nothing indicating they can be scrolled to - so
- * in practice the owner could not reach it there at all. This badge already
- * shows which account is active and is the place people look for it, so the
- * switch belongs here too. Falls back to a plain, non-interactive badge (the
- * previous behaviour) whenever there is nothing to switch between: a single
- * account, or a non-owner user, for whom the endpoint returns an empty list.
- */
-export default function SidebarAccountSwitcher({
-  accountLabel,
-  accountEmail,
-  variant,
-  hideWithoutEmail = false,
-}: SidebarAccountSwitcherProps) {
-  const { activeSlot, accounts, pendingSlot, errorMessage, activateSlot } = useOwnerAccountSettings();
-  const [isOpen, setIsOpen] = useState(false);
-  const [anchor, setAnchor] = useState<{ left: number; bottom: number; width: number } | null>(null);
-  const triggerRef = useRef<HTMLButtonElement>(null);
-  const menuRef = useRef<HTMLDivElement>(null);
+type Account = { key: UsageAccountKey; provider: 'Codex' | 'Devin'; title: string; limited?: boolean; blocked?: boolean };
+type Load = { data?: AccountUsage; pending?: boolean; error?: string; checkedAt?: number };
 
-  const available = accounts.filter((account) => account.available);
-  // Подписка Codex — третий аккаунт хозяина. Выбор её не переключает слот
-  // Claude, а направляет новые чаты к Codex (см. switchChatProvider).
-  const codex = useCodexAccount();
-  const codexReady = Boolean(codex?.available);
+const accountStateLabel = { ready: 'Доступен', limited: 'С ограничениями', blocked: 'Недоступен', unknown: 'Статус неизвестен' };
+
+const resetMessages: Record<string, string> = {
+  reset: 'Лимиты обновлены. Использован один бесплатный сброс.',
+  alreadyRedeemed: 'Этот сброс уже применён. Данные обновлены.',
+  nothingToReset: 'Codex не нашёл окна, подходящего для сброса. Обычно для сброса должно остаться меньше 80% хотя бы в одном из покрываемых окон.',
+  noCredit: 'У аккаунта закончились бесплатные сбросы.',
+  changed: 'Условия изменились. Проверьте обновлённые данные перед повторным подтверждением.',
+  unknown: 'Codex не подтвердил результат. Проверьте остаток сбросов перед повтором.',
+};
+
+export default function SidebarAccountSwitcher({ accountLabel, accountEmail, sessionId, sessionProvider }: Props) {
   const selectedProvider = useSelectedChatProvider();
-  const codexSelected = codexReady && selectedProvider === 'codex';
-  // Каналы Devin — все подключённые аккаунты (владелец); новый появился в реестре — появился и тут.
-  const { connections: devinConnections, reload: reloadDevinConnections } = useDevinConnections();
-  const selectedDevinId = useSelectedDevinConnectionId();
-  const devinSelected = selectedProvider === 'devin';
-  const selectedDevin = devinConnections.find((connection) => connection.id === selectedDevinId) ?? null;
-  // У не-владельца реестр каналов пуст (endpoint админки отдаёт 403), но
-  // корпоративный Devin работает и для него — считаем его обобщённым пунктом,
-  // иначе меню сворачивалось в немой бейдж и до Codex было не добраться.
-  const devinEntryCount = Math.max(devinConnections.length, 1);
-  const canSwitch = available.length + (codexReady ? 1 : 0) + devinEntryCount > 1;
-  // Один и тот же ящик бывает у двух каналов (личный и серверный путь к одной
-  // подписке). Без пометки имени канала два одинаковых email выглядят дублем.
-  const duplicatedDevinEmails = new Set(
-    devinConnections
-      .map((connection) => connection.accountEmail)
-      .filter((email, index, all): email is string => Boolean(email) && all.indexOf(email) !== index),
-  );
-  const devinDisplayName = (connection: DevinConnectionOption): string => {
-    if (connection.accountEmail && duplicatedDevinEmails.has(connection.accountEmail)) {
-      return `${connection.accountEmail} · ${connection.name}`;
+  const selectedDevin = useSelectedDevinConnectionId();
+  const { connections, reload } = useDevinConnections();
+  const [actual, setActual] = useState<{ sessionId: string; id: number } | null>(null);
+  const [panel, setPanel] = useState<UsageAccountKey | 'accounts' | 'claude' | null>(null);
+  const [fromList, setFromList] = useState(false);
+  const [confirming, setConfirming] = useState(false);
+  const [loads, setLoads] = useState<Partial<Record<UsageAccountKey, Load>>>({});
+  const loadRef = useRef(loads);
+  const root = useRef<HTMLDivElement>(null);
+  const portal = useRef<HTMLDivElement>(null);
+  const lastTrigger = useRef<HTMLButtonElement | null>(null);
+  const [position, setPosition] = useState({ left: 12, bottom: 12, width: 360, maxHeight: 560 });
+
+  const setLoad = useCallback((key: UsageAccountKey, value: Load) => {
+    loadRef.current = { ...loadRef.current, [key]: value };
+    setLoads(loadRef.current);
+  }, []);
+
+  const load = useCallback(async (key: UsageAccountKey, refresh = false) => {
+    const previous = loadRef.current[key];
+    if (previous?.pending || (!refresh && previous?.checkedAt && Date.now() - previous.checkedAt < 45_000)) return;
+    const pending = { ...previous, pending: true };
+    setLoad(key, pending);
+    try {
+      const response = await authenticatedFetch(`/api/user/account-usage/${encodeURIComponent(key)}${refresh ? '?refresh=1' : ''}`);
+      if (!response.ok) throw new Error();
+      const data = await response.json() as AccountUsage;
+      if (loadRef.current[key] === pending) setLoad(key, { data, checkedAt: Date.now() });
+    } catch {
+      if (loadRef.current[key] === pending) {
+        setLoad(key, { data: previous?.data, error: 'Не удалось обновить Usage. Попробуйте ещё раз.', checkedAt: Date.now() });
+      }
     }
-    return connection.accountEmail ?? connection.name;
-  };
+  }, [setLoad]);
 
   useEffect(() => {
-    if (!isOpen) return;
-    const close = () => setIsOpen(false);
-    // Outside-click is handled by a document listener rather than a full-screen
-    // catcher element on purpose. The catcher mounts during the very click that
-    // opens the menu, and on touch that same gesture then reached it and closed
-    // the menu again before anything could be seen - it looked like the badge
-    // simply did not work on a phone. This effect is registered after that
-    // click has finished, so it can only ever see the NEXT one.
-    const onPointerDown = (event: PointerEvent) => {
-      const target = event.target as Node | null;
-      if (menuRef.current?.contains(target ?? null)) return;
-      if (triggerRef.current?.contains(target ?? null)) return;
-      setIsOpen(false);
+    void load('codex');
+  }, [load]);
+
+  useEffect(() => {
+    if (sessionProvider !== 'devin' || !sessionId) return;
+    const controller = new AbortController();
+    let pending = false;
+    const sync = async () => {
+      if (pending || document.visibilityState === 'hidden') return;
+      pending = true;
+      try {
+        const response = await authenticatedFetch(`/api/providers/sessions/${encodeURIComponent(sessionId)}/usage-account`, { signal: controller.signal });
+        if (!response.ok || controller.signal.aborted) return;
+        const { data } = await response.json();
+        if (!controller.signal.aborted) setActual(data.connectionId ? { sessionId, id: data.connectionId } : null);
+      } catch {
+        // Keep the last observed account for this session during a transient failure.
+      } finally {
+        pending = false;
+      }
     };
-    // Закрываться только от прокрутки, которая двигает саму кнопку (страница,
-    // панель). Прокрутка ленты чата рядом кнопку не сдвигает, а закрывала меню
-    // за миг до щелчка — щелчок падал в папку под меню и открывал там «Новый
-    // сеанс» (Егор 14.10.26, Mac: «нажимаю аккаунт — перебрасывает в другой чат»).
-    const onScroll = (event: Event) => {
-      if (scrollMovesAnchor(event, triggerRef.current)) setIsOpen(false);
+    void sync();
+    const timer = window.setInterval(() => void sync(), 5_000);
+    return () => { controller.abort(); window.clearInterval(timer); };
+  }, [sessionProvider, sessionId]);
+
+  const codex = loads.codex?.data;
+  const accounts: Account[] = connections.map((connection) => {
+    const email = connection.accountEmail;
+    return {
+      key: `devin:${connection.id}`, provider: 'Devin',
+      title: email && connections.filter((item) => item.accountEmail === email).length > 1
+        ? `${email} · ${connection.name}` : email ?? connection.name,
+      blocked: connection.health === 'auth_failed',
+      limited: connection.paidQuotaExhausted,
     };
-    document.addEventListener('pointerdown', onPointerDown);
-    window.addEventListener('resize', close);
-    window.addEventListener('scroll', onScroll, true);
+  });
+  if (!accounts.length) accounts.push({ key: 'devin:0', provider: 'Devin', title: 'Корпоративный аккаунт' });
+  if (codex?.account || (codex && codex.availability !== 'blocked') || sessionProvider === 'codex' || selectedProvider === 'codex') {
+    accounts.unshift({ key: 'codex', provider: 'Codex', title: codex?.account ?? 'Общий аккаунт' });
+  }
+
+  const shownProvider = sessionProvider ?? selectedProvider;
+  const effectiveDevin = sessionProvider === 'devin' && actual?.sessionId === sessionId ? actual.id : null;
+  const configuredKey = `devin:${selectedDevin ?? 0}`;
+  const effectiveKey = `devin:${effectiveDevin ?? selectedDevin ?? 0}`;
+  const active = shownProvider === 'codex' ? accounts.find(({ key }) => key === 'codex')
+    : shownProvider === 'devin' ? accounts.find(({ key }) => key === effectiveKey) ??
+        (effectiveDevin ? { key: effectiveKey as UsageAccountKey, provider: 'Devin' as const, title: 'Последний использованный аккаунт' }
+          : { key: 'devin:0' as const, provider: 'Devin' as const, title: 'Автовыбор аккаунта' })
+      : undefined;
+  const activeKey = active?.key;
+
+  useEffect(() => {
+    if (activeKey) void load(activeKey);
+    if (!panel || panel === 'accounts' || panel === 'claude') return;
+    void load(panel);
+    const reloadVisible = () => { if (document.visibilityState === 'visible') void load(panel); };
+    const timer = window.setInterval(reloadVisible, 60_000);
+    document.addEventListener('visibilitychange', reloadVisible);
     return () => {
-      document.removeEventListener('pointerdown', onPointerDown);
-      window.removeEventListener('resize', close);
-      window.removeEventListener('scroll', onScroll, true);
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', reloadVisible);
     };
-  }, [isOpen]);
+  }, [activeKey, panel, load]);
 
-  // Вторая строка — уточнение первой, а не её повтор: у канала без почты
-  // раньше выходило «Devin / Devin» двумя строками (владелец 30.11.26).
-  const rawActiveEmail = devinSelected
-    ? (selectedDevin?.accountEmail ?? selectedDevin?.name ?? '')
-    : codexSelected
-      ? (codex?.email ?? 'Codex')
-      : (available.find((account) => account.slot === activeSlot)?.email ?? accountEmail);
-  const activeTitle = devinSelected ? 'Devin' : codexSelected ? 'Codex' : accountLabel;
-  const activeEmail = rawActiveEmail && rawActiveEmail !== activeTitle ? rawActiveEmail : null;
+  const close = useCallback((restoreFocus = false) => {
+    setPanel(null);
+    setConfirming(false);
+    if (restoreFocus) lastTrigger.current?.focus();
+  }, []);
 
-  const badgeInner = (
-    <>
-      <Users className="h-4 w-4 flex-shrink-0 text-violet-500 dark:text-violet-400" />
-      <div className="min-w-0 flex-1 text-left">
-        <span className="block truncate text-xs font-medium text-violet-700 dark:text-violet-300">
-          {activeTitle}
-        </span>
-        {activeEmail && (
-          <span
-            className="block truncate text-[10px] text-violet-500/80 dark:text-violet-400/70"
-            title={activeEmail}
-          >
-            {activeEmail}
-          </span>
-        )}
-      </div>
-      {canSwitch && (
-        <ChevronsUpDown className="h-3.5 w-3.5 flex-shrink-0 text-violet-500/70 dark:text-violet-400/70" />
-      )}
-    </>
-  );
+  useEffect(() => {
+    if (!panel) return;
+    const place = () => {
+      const rect = root.current?.getBoundingClientRect();
+      if (!rect) return;
+      const width = Math.min(Math.max(rect.width, 368), window.innerWidth - 24);
+      setPosition({
+        left: Math.max(12, Math.min(rect.left, window.innerWidth - width - 12)),
+        bottom: Math.max(12, window.innerHeight - rect.top + 8),
+        width,
+        maxHeight: Math.max(96, rect.top - 20),
+      });
+    };
+    place();
+    portal.current?.focus({ preventScroll: true });
+    const pointer = (event: PointerEvent) => {
+      const target = event.target as Node;
+      if (!root.current?.contains(target) && !portal.current?.contains(target)) close();
+    };
+    const key = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      event.stopPropagation();
+      if (confirming) setConfirming(false);
+      else close(true);
+    };
+    document.addEventListener('pointerdown', pointer);
+    document.addEventListener('keydown', key, true);
+    window.addEventListener('resize', place);
+    window.visualViewport?.addEventListener('resize', place);
+    return () => {
+      document.removeEventListener('pointerdown', pointer);
+      document.removeEventListener('keydown', key, true);
+      window.removeEventListener('resize', place);
+      window.visualViewport?.removeEventListener('resize', place);
+    };
+  }, [panel, close, confirming]);
 
-  const shell =
-    variant === 'mobile'
-      ? 'flex w-full items-center gap-3 rounded-xl border border-violet-300/60 bg-violet-50/80 px-3.5 py-2 dark:border-violet-700/40 dark:bg-violet-900/15'
-      : 'flex w-full items-center gap-2.5 rounded-lg border border-violet-300/60 bg-violet-50/80 px-2.5 py-2 dark:border-violet-700/40 dark:bg-violet-900/15';
-
-  if (hideWithoutEmail && !activeEmail && !codexReady && !devinSelected) {
-    return null;
-  }
-
-  if (!canSwitch) {
-    return <div className={shell} title="Чья подписка оплачивает ответы агента">{badgeInner}</div>;
-  }
-
-  const openMenu = () => {
-    const rect = triggerRef.current?.getBoundingClientRect();
-    if (rect) {
-      setAnchor({ left: rect.left, bottom: window.innerHeight - rect.top + 8, width: rect.width });
+  function open(next: NonNullable<typeof panel>, trigger?: HTMLButtonElement) {
+    if (trigger) lastTrigger.current = trigger;
+    setFromList(!trigger);
+    setConfirming(false);
+    if (next === panel) close();
+    else setPanel(next);
+    if (next === 'accounts') {
+      void reload();
+      void load('codex');
     }
-    void reloadDevinConnections();
-    setIsOpen((previous) => !previous);
-  };
+  }
+
+  function select(account: Account) {
+    if (account.key === 'codex') switchChatProvider('codex');
+    else selectDevinConnection(Number(account.key.slice(6)));
+    close(true);
+  }
+
+  const preview = accounts.find(({ key }) => key === panel) ?? (active?.key === panel ? active : undefined);
+  const activeUsage = activeKey ? loads[activeKey]?.data : undefined;
+  const activeState = activeUsage?.availability ?? (active?.blocked ? 'blocked' : active?.limited ? 'limited' : 'unknown');
+
+  async function reset(confirmation: string) {
+    try {
+      const response = await authenticatedFetch('/api/user/account-usage/codex/reset', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ confirmation }),
+      });
+      if (response.status === 409) return 'Сброс уже выполняется. Обновите Usage, чтобы проверить результат.';
+      if (!response.ok) return resetMessages.unknown;
+      const { outcome, usage } = await response.json() as { outcome: string; usage: AccountUsage };
+      setLoad('codex', { data: usage, checkedAt: Date.now() });
+      return resetMessages[outcome] ?? resetMessages.unknown;
+    } catch {
+      return resetMessages.unknown;
+    }
+  }
 
   return (
-    <>
-      <button
-        ref={triggerRef}
-        type="button"
-        onClick={openMenu}
-        aria-haspopup="menu"
-        aria-expanded={isOpen}
-        title="Чья подписка оплачивает ответы агента. Нажмите — выбрать другой аккаунт или канал (Devin, Codex)."
-        className={`${shell} transition-colors hover:bg-violet-100/80 active:scale-[0.99] dark:hover:bg-violet-900/25`}
-      >
-        {badgeInner}
+    <div ref={root} className="flex items-stretch gap-1 rounded-xl border border-border/80 bg-card p-1 shadow-sm">
+      <button type="button" onClick={(event) => open('accounts', event.currentTarget)} aria-label="Аккаунты"
+        aria-haspopup="dialog" aria-expanded={panel === 'accounts'}
+        className="flex min-w-0 flex-1 items-center gap-2 rounded-lg px-2 py-1.5 text-left hover:bg-accent">
+        <span className="grid h-7 w-7 shrink-0 place-items-center rounded-lg bg-violet-500/10 text-violet-700 dark:text-violet-300"><Users size={15} /></span>
+        <span className="min-w-0 flex-1">
+          <span className="block truncate text-xs font-semibold">{active?.provider ?? accountLabel}</span>
+          <span className="block truncate text-[11px] text-muted-foreground" title={active?.title ?? accountEmail ?? undefined}>
+            {active?.title ?? accountEmail ?? 'Выбрать аккаунт'}
+          </span>
+        </span>
+        <ChevronsUpDown size={13} className="shrink-0 text-muted-foreground" />
       </button>
-
-      {isOpen && anchor
-        ? createPortal(
+      <button type="button" onClick={(event) => open(activeKey ?? 'claude', event.currentTarget)}
+        aria-haspopup="dialog" aria-expanded={Boolean(panel && panel !== 'accounts')}
+        className="relative flex shrink-0 items-center gap-1.5 rounded-lg border border-border/60 px-2 text-[11px] font-semibold hover:bg-accent">
+        <Activity size={14} className="text-violet-700 dark:text-violet-300" /> Usage
+        {active && <span className={`h-1.5 w-1.5 rounded-full ${usageStateColor[activeState]}`} />}
+      </button>
+      {panel && createPortal(
+        <div ref={portal} role="dialog" aria-label={panel === 'accounts' ? 'Аккаунты AI-провайдеров' : 'Usage аккаунта'} tabIndex={-1}
+          className="fixed z-[9999] overflow-auto overscroll-contain rounded-xl border border-border bg-popover text-popover-foreground shadow-xl outline-none"
+          style={position}>
+          {panel === 'accounts' ? (
             <>
-              <div
-                ref={menuRef}
-                role="menu"
-                className="fixed z-[9999] overflow-hidden rounded-xl border border-border bg-popover shadow-xl"
-                style={{ left: anchor.left, bottom: anchor.bottom, width: Math.max(anchor.width, 240) }}
-              >
-                <div className="border-b border-border/60 px-3 py-2 text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
-                  Ваши аккаунты
-                </div>
-                {devinConnections.length === 0 && (
-                  <button
-                    type="button"
-                    role="menuitem"
-                    onClick={() => {
-                      reportProviderProbe('prov-menu', { to: 'devin', conn: 0, cur: selectedProvider });
-                      selectDevinConnection(0);
-                      setIsOpen(false);
-                    }}
-                    className="flex w-full items-center gap-2 px-3 py-2.5 text-left text-sm transition-colors hover:bg-accent/60"
-                  >
-                    <span className="flex h-4 w-4 flex-shrink-0 items-center justify-center">
-                      {devinSelected && selectedDevinId === null && <Check className="h-4 w-4 text-green-600 dark:text-green-400" />}
-                    </span>
-                    <span className="min-w-0 flex-1 truncate">Devin</span>
-                    <span className="flex-shrink-0 text-[10px] text-muted-foreground">корпоративный</span>
-                  </button>
-                )}
-                {devinConnections.map((connection) => {
-                  const isActive = devinSelected && connection.id === selectedDevinId;
-                  return (
-                    <button
-                      key={`devin-${connection.id}`}
-                      type="button"
-                      role="menuitem"
-                      onClick={() => {
-                        reportProviderProbe('prov-menu', { to: 'devin', conn: connection.id, cur: selectedProvider });
-                        selectDevinConnection(connection.id);
-                        setIsOpen(false);
-                      }}
-                      className="flex w-full items-center gap-2 px-3 py-2.5 text-left text-sm transition-colors hover:bg-accent/60"
-                    >
-                      <span className="flex h-4 w-4 flex-shrink-0 items-center justify-center">
-                        {isActive && <Check className="h-4 w-4 text-green-600 dark:text-green-400" />}
-                      </span>
-                      <span className="min-w-0 flex-1 truncate" title={connection.description || undefined}>
-                        {devinDisplayName(connection)}
-                      </span>
-                      <span className="flex-shrink-0 text-[10px] text-muted-foreground">{devinConnectionStatus(connection)}</span>
+              <header className="flex items-center justify-between border-b border-border/70 px-4 py-2.5">
+                <h2 className="text-sm font-semibold">Аккаунты</h2>
+                <button type="button" onClick={() => close(true)} aria-label="Закрыть аккаунты" className="rounded-md p-1.5 text-muted-foreground hover:bg-accent"><X size={16} /></button>
+              </header>
+              <ul className="space-y-0.5 p-2">
+                {accountEmail && (
+                  <li className="flex items-stretch gap-1 rounded-lg hover:bg-accent/60">
+                    <button type="button" onClick={() => { switchChatProvider('claude'); close(true); }} aria-pressed={selectedProvider === 'claude'}
+                      className="min-w-0 flex-1 rounded-lg px-4 py-2 text-left">
+                      <span className="block text-xs font-semibold">{accountLabel}</span>
+                      <span className="block truncate text-xs text-muted-foreground" title={accountEmail}>{accountEmail}</span>
                     </button>
+                    <button type="button" onClick={() => open('claude')} aria-label={`Usage ${accountLabel}`}
+                      className="my-1 mr-1 rounded-md px-2 text-xs font-medium text-violet-700 hover:bg-violet-500/10 dark:text-violet-300">Usage</button>
+                  </li>
+                )}
+                {accounts.map((account) => {
+                  const accountUsage = loads[account.key]?.data;
+                  const state = accountUsage?.availability ?? (account.blocked ? 'blocked' : account.limited ? 'limited' : 'unknown');
+                  const chosen = account.key === 'codex' ? selectedProvider === 'codex'
+                    : selectedProvider === 'devin' && account.key === configuredKey;
+                  const used = Boolean(effectiveDevin && account.key === effectiveKey);
+                  return (
+                    <li key={account.key} className="flex items-stretch gap-1 rounded-lg hover:bg-accent/60">
+                      <button type="button" onClick={() => select(account)} className="flex min-w-0 flex-1 items-center gap-2 rounded-lg px-2 py-2 text-left" aria-pressed={chosen}>
+                        <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${usageStateColor[state]}`} title={accountStateLabel[state]} />
+                        <span className="min-w-0 flex-1">
+                          <span className="block text-xs font-semibold">{account.provider}{used && <span className="ml-1.5 font-normal text-muted-foreground">· в этом чате</span>}</span>
+                          <span className="block truncate text-xs text-muted-foreground" title={account.title}>{account.title}</span>
+                          {(state === 'blocked' || state === 'limited') && <span className="block truncate text-[10px] text-muted-foreground">{accountStateLabel[state]}</span>}
+                        </span>
+                        {chosen && <Check size={15} className="shrink-0 text-emerald-600 dark:text-emerald-400" />}
+                      </button>
+                      <button type="button" onClick={() => open(account.key)} aria-label={`Usage ${account.provider} · ${account.title}`}
+                        className="my-1 mr-1 rounded-md px-2 text-xs font-medium text-violet-700 hover:bg-violet-500/10 dark:text-violet-300">Usage</button>
+                    </li>
                   );
                 })}
-                <div className="px-3 pb-2 pt-0.5 text-[10px] leading-snug text-muted-foreground">
-                  Подписка Devin платит за следующий ответ — и в новом, и в открытом чате. Кончился лимит — чат сам продолжится на другой.
-                </div>
-                {codexReady && (
-                  <button
-                    type="button"
-                    role="menuitem"
-                    disabled={codexSelected || pendingSlot !== null}
-                    onClick={() => {
-                      switchChatProvider('codex');
-                      setIsOpen(false);
-                    }}
-                    className="flex w-full items-center gap-2 px-3 py-2.5 text-left text-sm transition-colors hover:bg-accent/60 disabled:cursor-default"
-                  >
-                    <span className="flex h-4 w-4 flex-shrink-0 items-center justify-center">
-                      {codexSelected && <Check className="h-4 w-4 text-green-600 dark:text-green-400" />}
-                    </span>
-                    <span className="min-w-0 flex-1 truncate">{codex?.email ?? 'Codex'}</span>
-                    <span className="flex-shrink-0 text-[10px] text-muted-foreground">Codex</span>
-                  </button>
-                )}
-                {errorMessage && (
-                  <p className="border-t border-border/60 px-3 py-2 text-xs text-destructive">{errorMessage}</p>
-                )}
+              </ul>
+              <div className="flex flex-wrap items-center justify-between gap-1.5 border-t border-border/70 px-4 py-2.5 text-[11px] text-muted-foreground">
+                <span>Выбор аккаунта для следующих запросов</span>
+                {selectedDevin && <button type="button" onClick={() => { selectDevinConnection(0); close(true); }}
+                  className="font-medium text-violet-700 hover:underline dark:text-violet-300">Автовыбор Devin</button>}
               </div>
-            </>,
-            document.body,
-          )
-        : null}
-    </>
+            </>
+          ) : panel === 'claude' ? (
+            <>
+              <header className="flex items-center justify-between border-b border-border/70 px-4 py-2.5">
+                {fromList && <button type="button" className="text-xs text-muted-foreground hover:text-foreground" onClick={() => setPanel('accounts')}>Аккаунты</button>}
+                <h2 className="text-sm font-semibold">Usage · {accountLabel}</h2>
+                <button type="button" onClick={() => close(true)} aria-label="Закрыть Usage" className="rounded-md p-1.5 text-muted-foreground hover:bg-accent"><X size={16} /></button>
+              </header>
+              <SidebarUsageLimits />
+            </>
+          ) : preview ? (
+            <AccountUsagePanel key={panel} usage={loads[panel]?.data} account={preview.title} provider={preview.provider}
+              error={loads[panel]?.error ?? null} loading={loads[panel]?.pending ?? false}
+              onRefresh={() => void load(panel, true)} onClose={() => close(true)}
+              onBack={fromList ? () => { setConfirming(false); setPanel('accounts'); } : undefined}
+              confirming={confirming} onConfirming={setConfirming} onReset={reset} />
+          ) : null}
+        </div>, document.body)}
+    </div>
   );
 }
