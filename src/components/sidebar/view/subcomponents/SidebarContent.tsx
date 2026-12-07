@@ -134,9 +134,7 @@ type SidebarContentProps = {
   isRefreshing: boolean;
   onCreateProject: () => void;
   onCollapseSidebar: () => void;
-  accountLabel: string | null;
   switchAccountUrl: string | null;
-  accountEmail: string | null;
   onShowSettings: () => void;
   projectListProps: SidebarProjectListProps;
   t: TFunction;
@@ -183,9 +181,7 @@ export default function SidebarContent({
   isRefreshing,
   onCreateProject,
   onCollapseSidebar,
-  accountLabel,
   switchAccountUrl,
-  accountEmail,
   onShowSettings,
   projectListProps,
   t,
@@ -713,9 +709,7 @@ export default function SidebarContent({
         <SidebarFooter
           sessionId={selectedSession?.id ?? null}
           sessionProvider={selectedSession?.__provider ?? selectedSession?.provider ?? null}
-          accountLabel={accountLabel}
           switchAccountUrl={switchAccountUrl}
-          accountEmail={accountEmail}
           onShowSettings={onShowSettings}
           t={t}
         />

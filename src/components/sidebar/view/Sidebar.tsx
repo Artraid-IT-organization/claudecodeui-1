@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { useDeviceSettings } from '../../../hooks/useDeviceSettings';
@@ -64,42 +64,22 @@ function Sidebar({
     currentVersion,
     releaseInfo,
     installMode,
-    accountLabel,
     switchAccountUrl,
-    accountEmail: singleTenantAccountEmail,
     secondServerLabel: healthSecondServerLabel,
   } = useVersionCheck();
-  // Multi-tenant (OPEN_REGISTRATION) equivalent of the accountEmail above:
-  // useVersionCheck reads it from the unauthenticated /health endpoint,
-  // which is process-wide and has no per-user context - correct for a
-  // single-account instance (Account 1/2), but on a shared instance it
-  // would either be empty or (worse) leak one user's email to every
-  // visitor. This fetches the same "which real account is behind this
-  // login" info from an authenticated, per-user, owner-gated endpoint
-  // instead - see server/modules/user/user.routes.ts's /owner-account-info
-  // (returns null for every non-owner user).
   const { openRegistration } = useAuth();
-  const [ownerAccountEmail, setOwnerAccountEmail] = useState<string | null>(null);
+  // На общей площадке второй блок доступен только владельцу, на одиночной копии название приходит из /health.
   useEffect(() => {
-    if (!openRegistration) {
-      return;
-    }
-    authenticatedFetch('/api/user/owner-account-info')
+    if (!openRegistration) return;
+    let cancelled = false;
+    void authenticatedFetch('/api/user/owner-account-info')
       .then((response) => (response.ok ? response.json() : null))
-      .then((data: { email?: string | null; secondServerLabel?: string | null } | null) => {
-        if (data?.email) {
-          setOwnerAccountEmail(data.email);
-        }
-        setSecondServerLabel(typeof data?.secondServerLabel === 'string' ? data.secondServerLabel : null);
+      .then((data: { secondServerLabel?: string | null } | null) => {
+        if (!cancelled) setSecondServerLabel(data?.secondServerLabel ?? null);
       })
-      .catch(() => {
-        // Silently leave the badge without an email - purely cosmetic.
-      });
+      .catch(() => { /* Keep the last known server label if lookup fails. */ });
+    return () => { cancelled = true; };
   }, [openRegistration]);
-  const accountEmail = openRegistration ? ownerAccountEmail : singleTenantAccountEmail;
-  // Название второго блока верхней панели. На общей площадке его отдаёт
-  // опознанный запрос владельца (гостю — null, чтобы у него не появлялся
-  // чужой блок), на одиночной копии — /health.
   const secondServerLabel = useSecondServerLabel();
   // Только одиночная копия берёт название из /health. На общей площадке его
   // приносит опознанный запрос владельца ниже, и затирать значение здесь
@@ -407,9 +387,7 @@ function Sidebar({
             isRefreshing={isRefreshing}
             onCreateProject={() => setShowNewProject(true)}
             onCollapseSidebar={handleCollapseSidebar}
-            accountLabel={accountLabel}
             switchAccountUrl={switchAccountUrl}
-            accountEmail={accountEmail}
             onShowSettings={onShowSettings}
             projectListProps={projectListProps}
             t={t}

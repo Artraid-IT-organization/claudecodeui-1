@@ -155,8 +155,23 @@ def stop(process):
 
 
 def application_checks(page, provider, root, evidence, restart):
+    # A stored Claude email can remain after uninstall. It must never create
+    # an account row or a Usage action in the provider picker.
+    page.route(
+        "**/api/user/owner-account-info",
+        lambda route: route.fulfill(
+            json={"email": "retired-claude@fixture.invalid", "secondServerLabel": None}
+        ),
+    )
+    with page.expect_response("**/api/user/owner-account-info") as legacy_info:
+        page.reload()
+    assert legacy_info.value.json()["email"] == "retired-claude@fixture.invalid"
     page.get_by_role("button", name="Аккаунты", exact=True).click()
     accounts = page.get_by_role("dialog", name="Аккаунты AI-провайдеров")
+    expect(accounts.get_by_text("Claude", exact=True)).to_have_count(0)
+    expect(
+        accounts.get_by_text("retired-claude@fixture.invalid", exact=True)
+    ).to_have_count(0)
     accounts.locator("li").filter(has_text=provider).first.get_by_role(
         "button"
     ).first.click()
