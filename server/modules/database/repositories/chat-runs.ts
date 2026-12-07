@@ -19,9 +19,10 @@
  * точек «жив ли он до сих пор», а это память реестра.
  */
 import { getConnection } from '@/modules/database/connection.js';
+import type { RunTerminalStatus } from '../../../../shared/run-status.js';
 
 /** Исход хода: всё, кроме `running`, — терминальное состояние. */
-export type ChatRunStatus = 'running' | 'completed' | 'failed' | 'aborted' | 'interrupted';
+export type ChatRunStatus = 'running' | RunTerminalStatus;
 
 /** Сообщение, принятое от человека и ещё не доехавшее до агента. */
 export type StoredRunPendingMessage = {
@@ -29,6 +30,7 @@ export type StoredRunPendingMessage = {
   userId: string | null;
   content: string;
   options: Record<string, unknown>;
+  dispatchStarted?: boolean;
 };
 
 export type StoredChatRun = {
@@ -124,7 +126,7 @@ export const chatRunsDb = {
     ensureTable();
     getConnection()
       .prepare(
-        `INSERT OR REPLACE INTO chat_runs
+        `INSERT OR IGNORE INTO chat_runs
          (run_id, session_id, provider, status, error, prompt_anchored, pending_json, started_at)
          VALUES (?, ?, ?, 'running', NULL, 0, ?, ?)`,
       )
@@ -132,9 +134,18 @@ export const chatRunsDb = {
         run.runId,
         run.sessionId,
         run.provider,
-        run.pending ? JSON.stringify(run.pending) : null,
+        run.pending ? JSON.stringify({ ...run.pending, dispatchStarted: false }) : null,
         new Date().toISOString(),
       );
+  },
+
+  /** Write-ahead marker used by the WebSocket dispatcher before handing off the prompt. */
+  markDispatchStarted(runId: string): void {
+    ensureTable();
+    getConnection().prepare(
+      `UPDATE chat_runs SET pending_json = json_set(pending_json, '$.dispatchStarted', json('true'))
+       WHERE run_id = ? AND status = 'running' AND pending_json IS NOT NULL`,
+    ).run(runId);
   },
 
   /** prompt доехал до выживающего процесса: сообщение уже не наше, а у агента. */
@@ -159,7 +170,7 @@ export const chatRunsDb = {
     getConnection()
       .prepare(
         `UPDATE chat_runs SET status = ?, error = ?, finished_at = ?, pending_json = NULL
-         WHERE run_id = ?`,
+         WHERE run_id = ? AND status = 'running'`,
       )
       .run(outcome.status, outcome.error ?? null, new Date().toISOString(), runId);
   },
@@ -217,14 +228,15 @@ export const chatRunsDb = {
    * Закрыть незавершённую строку чата снаружи реестра — например, когда
    * ход вёл переживший перезапуск процесс и закончился уже без нас.
    */
-  finishRunningForSession(sessionId: string, outcome: { status: Exclude<ChatRunStatus, 'running'>; error?: string | null }): void {
+  finishRunningForSession(sessionId: string, outcome: { status: RunTerminalStatus; error?: string | null }): boolean {
     ensureTable();
-    getConnection()
+    const result = getConnection()
       .prepare(
         `UPDATE chat_runs SET status = ?, error = ?, finished_at = ?, pending_json = NULL
          WHERE session_id = ? AND status = 'running'`,
       )
       .run(outcome.status, outcome.error ?? null, new Date().toISOString(), sessionId);
+    return result.changes > 0;
   },
 
   /** Уборка истории: строки старше N дней. Хранятся ради «а что тогда было». */

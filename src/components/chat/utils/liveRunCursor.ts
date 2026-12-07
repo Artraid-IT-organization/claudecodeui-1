@@ -23,6 +23,12 @@ export function knownRunStartedAt(sessionId: string): number | undefined {
  * этого чата, чтобы её события не приняли за уже виденные. Возвращает true,
  * если счётчик сброшен.
  */
+export function isObsoleteRunEvent(sessionId: string, runStartedAt: unknown): boolean {
+  const current = knownRuns.get(sessionId);
+  return current !== undefined && typeof runStartedAt === 'number' && Number.isFinite(runStartedAt)
+    && runStartedAt < current;
+}
+
 export function noteRun(
   sessionId: string,
   runStartedAt: unknown,
@@ -31,7 +37,7 @@ export function noteRun(
   if (typeof runStartedAt !== 'number' || !Number.isFinite(runStartedAt)) {
     return false;
   }
-  if (knownRuns.get(sessionId) === runStartedAt) {
+  if (isObsoleteRunEvent(sessionId, runStartedAt) || knownRuns.get(sessionId) === runStartedAt) {
     return false;
   }
   knownRuns.set(sessionId, runStartedAt);

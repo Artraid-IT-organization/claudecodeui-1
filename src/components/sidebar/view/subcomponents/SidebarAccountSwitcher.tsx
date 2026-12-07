@@ -7,11 +7,8 @@ import { switchChatProvider, useSelectedChatProvider } from '../../../../hooks/u
 import { selectDevinConnection, useDevinConnections, useSelectedDevinConnectionId } from '../../../../hooks/useDevinConnectionPicker';
 import { authenticatedFetch } from '../../../../utils/api';
 import AccountUsagePanel, { usageStateColor } from './AccountUsagePanel';
-import SidebarUsageLimits from './SidebarUsageLimits';
 
 type Props = {
-  accountLabel: string;
-  accountEmail: string | null;
   sessionId: string | null;
   sessionProvider: string | null;
 };
@@ -30,12 +27,12 @@ const resetMessages: Record<string, string> = {
   unknown: 'Codex не подтвердил результат. Проверьте остаток сбросов перед повтором.',
 };
 
-export default function SidebarAccountSwitcher({ accountLabel, accountEmail, sessionId, sessionProvider }: Props) {
+export default function SidebarAccountSwitcher({ sessionId, sessionProvider }: Props) {
   const selectedProvider = useSelectedChatProvider();
   const selectedDevin = useSelectedDevinConnectionId();
   const { connections, reload } = useDevinConnections();
   const [actual, setActual] = useState<{ sessionId: string; id: number } | null>(null);
-  const [panel, setPanel] = useState<UsageAccountKey | 'accounts' | 'claude' | null>(null);
+  const [panel, setPanel] = useState<UsageAccountKey | 'accounts' | null>(null);
   const [fromList, setFromList] = useState(false);
   const [confirming, setConfirming] = useState(false);
   const [loads, setLoads] = useState<Partial<Record<UsageAccountKey, Load>>>({});
@@ -123,7 +120,7 @@ export default function SidebarAccountSwitcher({ accountLabel, accountEmail, ses
 
   useEffect(() => {
     if (activeKey) void load(activeKey);
-    if (!panel || panel === 'accounts' || panel === 'claude') return;
+    if (!panel || panel === 'accounts') return;
     void load(panel);
     const reloadVisible = () => { if (document.visibilityState === 'visible') void load(panel); };
     const timer = window.setInterval(reloadVisible, 60_000);
@@ -221,19 +218,21 @@ export default function SidebarAccountSwitcher({ accountLabel, accountEmail, ses
         className="flex min-w-0 flex-1 items-center gap-2 rounded-lg px-2 py-1.5 text-left hover:bg-accent">
         <span className="grid h-7 w-7 shrink-0 place-items-center rounded-lg bg-violet-500/10 text-violet-700 dark:text-violet-300"><Users size={15} /></span>
         <span className="min-w-0 flex-1">
-          <span className="block truncate text-xs font-semibold">{active?.provider ?? accountLabel}</span>
-          <span className="block truncate text-[11px] text-muted-foreground" title={active?.title ?? accountEmail ?? undefined}>
-            {active?.title ?? accountEmail ?? 'Выбрать аккаунт'}
+          <span className="block truncate text-xs font-semibold">{active?.provider ?? 'Аккаунты'}</span>
+          <span className="block truncate text-[11px] text-muted-foreground" title={active?.title}>
+            {active?.title ?? 'Выбрать аккаунт'}
           </span>
         </span>
         <ChevronsUpDown size={13} className="shrink-0 text-muted-foreground" />
       </button>
-      <button type="button" onClick={(event) => open(activeKey ?? 'claude', event.currentTarget)}
-        aria-haspopup="dialog" aria-expanded={Boolean(panel && panel !== 'accounts')}
-        className="relative flex shrink-0 items-center gap-1.5 rounded-lg border border-border/60 px-2 text-[11px] font-semibold hover:bg-accent">
-        <Activity size={14} className="text-violet-700 dark:text-violet-300" /> Usage
-        {active && <span className={`h-1.5 w-1.5 rounded-full ${usageStateColor[activeState]}`} />}
-      </button>
+      {activeKey && (
+        <button type="button" onClick={(event) => open(activeKey, event.currentTarget)}
+          aria-haspopup="dialog" aria-expanded={Boolean(panel && panel !== 'accounts')}
+          className="relative flex shrink-0 items-center gap-1.5 rounded-lg border border-border/60 px-2 text-[11px] font-semibold hover:bg-accent">
+          <Activity size={14} className="text-violet-700 dark:text-violet-300" /> Usage
+          <span className={`h-1.5 w-1.5 rounded-full ${usageStateColor[activeState]}`} />
+        </button>
+      )}
       {panel && createPortal(
         <div ref={portal} role="dialog" aria-label={panel === 'accounts' ? 'Аккаунты AI-провайдеров' : 'Usage аккаунта'} tabIndex={-1}
           className="fixed z-[9999] overflow-auto overscroll-contain rounded-xl border border-border bg-popover text-popover-foreground shadow-xl outline-none"
@@ -245,17 +244,6 @@ export default function SidebarAccountSwitcher({ accountLabel, accountEmail, ses
                 <button type="button" onClick={() => close(true)} aria-label="Закрыть аккаунты" className="rounded-md p-1.5 text-muted-foreground hover:bg-accent"><X size={16} /></button>
               </header>
               <ul className="space-y-0.5 p-2">
-                {accountEmail && (
-                  <li className="flex items-stretch gap-1 rounded-lg hover:bg-accent/60">
-                    <button type="button" onClick={() => { switchChatProvider('claude'); close(true); }} aria-pressed={selectedProvider === 'claude'}
-                      className="min-w-0 flex-1 rounded-lg px-4 py-2 text-left">
-                      <span className="block text-xs font-semibold">{accountLabel}</span>
-                      <span className="block truncate text-xs text-muted-foreground" title={accountEmail}>{accountEmail}</span>
-                    </button>
-                    <button type="button" onClick={() => open('claude')} aria-label={`Usage ${accountLabel}`}
-                      className="my-1 mr-1 rounded-md px-2 text-xs font-medium text-violet-700 hover:bg-violet-500/10 dark:text-violet-300">Usage</button>
-                  </li>
-                )}
                 {accounts.map((account) => {
                   const accountUsage = loads[account.key]?.data;
                   const state = accountUsage?.availability ?? (account.blocked ? 'blocked' : account.limited ? 'limited' : 'unknown');
@@ -284,15 +272,6 @@ export default function SidebarAccountSwitcher({ accountLabel, accountEmail, ses
                 {selectedDevin && <button type="button" onClick={() => { selectDevinConnection(0); close(true); }}
                   className="font-medium text-violet-700 hover:underline dark:text-violet-300">Автовыбор Devin</button>}
               </div>
-            </>
-          ) : panel === 'claude' ? (
-            <>
-              <header className="flex items-center justify-between border-b border-border/70 px-4 py-2.5">
-                {fromList && <button type="button" className="text-xs text-muted-foreground hover:text-foreground" onClick={() => setPanel('accounts')}>Аккаунты</button>}
-                <h2 className="text-sm font-semibold">Usage · {accountLabel}</h2>
-                <button type="button" onClick={() => close(true)} aria-label="Закрыть Usage" className="rounded-md p-1.5 text-muted-foreground hover:bg-accent"><X size={16} /></button>
-              </header>
-              <SidebarUsageLimits />
             </>
           ) : preview ? (
             <AccountUsagePanel key={panel} usage={loads[panel]?.data} account={preview.title} provider={preview.provider}

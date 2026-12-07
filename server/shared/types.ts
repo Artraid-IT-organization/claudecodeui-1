@@ -22,6 +22,12 @@ export type ApiSuccessShape<TData = unknown> = {
 export type AnyRecord = Record<string, any>;
 
 // ---------------------------
+//----------------- CHAT DELIVERY TYPES ------------
+
+/** HTTP write-ahead metadata preserving the original chat.send ID and options during recovery. */
+export type PendingFirstSend = { clientMessageId: string; options: Record<string, unknown> };
+
+// ---------------------------
 //----------------- WEBSOCKET TRANSPORT TYPES ------------
 /**
  * Minimal websocket client contract used by backend broadcaster services.
@@ -247,6 +253,8 @@ export type NormalizedMessage = {
    * отличить первое событие новой работы от давно виденного события старой.
    */
   runStartedAt?: number;
+  /** Explicit outcome when exit-code semantics cannot represent the execution state. */
+  terminalStatus?: import('../../shared/run-status.js').RunTerminalStatus;
   role?: 'user' | 'assistant';
   content?: string;
   /**
@@ -332,9 +340,12 @@ export type ProviderSurvivorRecord = {
   pid: number;
   provider?: string | null;
   appSessionId: string;
+  appRunId?: string | null;
   providerSessionId?: string | null;
   configDir?: string | null;
   socketPath?: string | null;
+  controlPath?: string | null;
+  eventPath?: string | null;
   runId?: string | null;
   supervisorPid?: number | null;
   startedAt?: number;
@@ -1131,16 +1142,21 @@ export type FileTreeServices = {
     suggestions: Array<{ path: string; name: string; type: 'directory' }>;
   }>;
   createWorkspaceFolder(folderPath: string): Promise<{ success: true; path: string }>;
-  readTextFile(projectId: string, filePath: string): Promise<{ content: string; path: string }>;
+  readTextFile(
+    projectId: string,
+    filePath: string,
+    options?: { resolveByName?: boolean },
+  ): Promise<{ content: string; path: string; revision: string }>;
   openFile(
     projectId: string,
     filePath: string,
     options?: { resolveByName?: boolean },
   ): Promise<{ contentType: string; stream: Readable }>;
-  saveTextFile(projectId: string, filePath: string, content: string): Promise<{
+  saveTextFile(projectId: string, filePath: string, content: string, revision?: string): Promise<{
     success: true;
     path: string;
     message: string;
+    revision: string;
   }>;
   listProjectFiles(
     projectId: string,

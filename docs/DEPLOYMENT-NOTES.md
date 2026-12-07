@@ -93,3 +93,37 @@ handling.
 - The installed Devin CLI reads `exa.seat_management_pb.SeatManagementService/GetUserStatus`. The prior `ApiServerService` route returned HTTP 500 for all four active connections. The seat service also rejects placeholder client versions, so the reader supplies the installed CLI version. The current route confirmed one Pro channel with daily and weekly quota and three Max channels with weekly quota. Channels can share the same provider account. Usage converts remaining quota to consumed quota, respects the provider's visibility flags, and displays the signed USD overage balance separately. These CLI credentials read percentages and reset times. Enterprise ACU totals require a separate enterprise analytics integration. [Devin self-serve plans](https://docs.devin.ai/admin/billing/self-serve.md) and [Devin CLI and Desktop quotas](https://docs.devin.ai/desktop/accounts/quota.md)
 - Codex history branches use `thread/turns/list` and `thread/fork` with the completed turn immediately before the selected message. A branch from the first turn starts with empty context. The app stores lineage and the visible prefix in `codex_dialogue_branches`, since Codex paginated forks can persist inherited context outside the new rollout. An edited prompt goes through the usual chat outbox with a stable delivery ID. Turning points without a native turn ID remain readable. Existing file changes, Git history, and external actions stay in place.
 - Verify the new build in a separate HOME, database, project, and run directories before changing the production release symlink. For generated turns use an isolated Responses fixture, and for reset integration use an isolated provider fixture. Production smoke checks use read operations only. The new database column and branch table are additive so a code rollback can retain history.
+
+## Agent recovery and file contracts
+
+Run `npm run test:contracts` before promotion. The self-host updater blocks a failed
+contract suite, even if a baseline release has failures in unrelated tests.
+The check uses temporary homes and verifies terminal replay, unknown outcomes,
+message identity, attachments, file paths and optimistic file revisions.
+
+After a restart, Codex uses its detached worker journal and Devin uses the
+supervisor's record of the ACP prompt result. A missing terminal record is shown
+as an unknown outcome. Startup can replay messages only if dispatch had not
+begun. When dispatch may have started, the queue keeps the item with a visible
+failure for review and a manual decision. The database columns and states are
+compatible with existing release data.
+
+The chat passes decoded file paths and navigation coordinates independently.
+Reads, downloads and editor saves use the file-tree resolver. Full paths are
+resolved exactly, and a bare name must resolve to a unique candidate.
+Editor saves send the revision of the successfully loaded file. A conflicting
+revision returns HTTP 409 and leaves the working buffer available to the user.
+
+The repository browser check starts a loopback application with a fresh
+database and synthetic Codex and Devin accounts. Run it with
+`python scripts/provider-parity/browser.py` after installing Playwright and
+building the release. It checks one attached user message after reload,
+a non-ASCII file when listing fails, an editor read failure, and an agent
+finishing after the web process is replaced. It writes screenshots and an
+isolated server log. No real subscription is used.
+
+The optional `CLOUDUI_CODEX_TRANSPORT=app-server` transport runs in the same
+detached worker as the SDK mode. It adds active-turn input and native question
+and approval prompts. It uses the pinned CLI and the native turn ID. Treat it
+as a separate rollout from the default SDK transport and enable it only after
+passing its integration checks and reviewing the workspace execution policy.

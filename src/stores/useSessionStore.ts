@@ -161,7 +161,7 @@ const classifyHistoryError = (error: unknown): HistoryErrorKind => {
 
 /** Чем кончился последний ход чата — плашка под лентой, когда тишина. */
 export type RunOutcome = {
-  status: 'failed' | 'aborted' | 'interrupted' | 'completed';
+  status: import('../../shared/run-status').RunTerminalStatus;
   error: string | null;
   finishedAt: string | null;
 };

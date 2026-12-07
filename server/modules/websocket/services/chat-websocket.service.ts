@@ -1,9 +1,11 @@
 import path from 'node:path';
+import { realpathSync, statSync } from 'node:fs';
 
 import type { WebSocket } from 'ws';
 
 import { chatMessageQueueDb, chatMessagesDb, chatRunsDb, devinConnectionsDb, sessionsDb, type StoredQueuedChatMessage } from '@/modules/database/index.js';
 import {
+  providerCapabilitiesService,
   getSurvivorPhase,
   getSurvivorProvider,
   isSurvivorRunning,
@@ -290,8 +292,10 @@ function recordAcceptedUserMessage(input: {
   provider: string;
   userId: string | number | null;
   content: string;
+  options?: AnyRecord;
 }): void {
   try {
+    const attachments = input.options ? verifiedClientAttachments(input.options, input.userId) : [];
     chatMessagesDb.recordUserMessage({
       clientMessageId: input.clientMessageId,
       sessionId: input.sessionId,
@@ -299,11 +303,16 @@ function recordAcceptedUserMessage(input: {
       provider: input.provider,
       userId: input.userId === null ? null : String(input.userId),
       content: input.content,
+      images: attachments.filter(isImageAttachmentDescriptor),
+      files: attachments.filter((attachment) => !isImageAttachmentDescriptor(attachment)),
     });
   } catch (error) {
     console.error('[Chat] копия сообщения в chat_messages не записалась:', error instanceof Error ? error.message : error);
   }
 }
+
+// Auth and active-turn steering can yield before the accepted receipt is written.
+const acceptingChatSends = new Set<string>();
 
 /**
  * Handles `chat.send`: resolves the session row (provider, project path, and
@@ -331,8 +340,13 @@ async function handleChatSend(
   // Копия уже принятого сообщения: расписка до телефона не дошла, и он
   // отправил его снова. Второй запуск не заводим — только расписываемся ещё
   // раз и подключаем эту связь к идущей работе.
-  if (clientMessageId && hasAcceptedSend(sessionId, clientMessageId)) {
+  if (clientMessageId && (
+    hasAcceptedSend(sessionId, clientMessageId)
+    || chatMessagesDb.hasAcceptedUserMessage(sessionId, clientMessageId)
+    || chatMessageQueueDb.hasForSession(sessionId, clientMessageId)
+  )) {
     console.log(`[Chat] повтор уже принятого сообщения ${clientMessageId} (чат ${sessionId}) — второй запуск не завожу`);
+    sessionsDb.clearPendingFirstMessage(sessionId, clientMessageId);
     if (chatRunRegistry.isProcessing(sessionId)) {
       chatRunRegistry.attachConnection(sessionId, ws);
     }
@@ -346,6 +360,24 @@ async function handleChatSend(
     return;
   }
 
+  const acceptanceKey = clientMessageId ? `${sessionId}:${clientMessageId}` : null;
+  if (acceptanceKey && acceptingChatSends.has(acceptanceKey)) return;
+  if (acceptanceKey) acceptingChatSends.add(acceptanceKey);
+  try {
+    await acceptChatSend(ws, userId, sessionId, clientMessageId, data, dependencies);
+  } finally {
+    if (acceptanceKey) acceptingChatSends.delete(acceptanceKey);
+  }
+}
+
+async function acceptChatSend(
+  ws: WebSocket,
+  userId: string | number | null,
+  sessionId: string,
+  clientMessageId: string | null,
+  data: AnyRecord,
+  dependencies: ChatWebSocketDependencies,
+): Promise<void> {
   const session = sessionsDb.getSessionById(sessionId);
   if (!session) {
     sendProtocolError(
@@ -414,6 +446,16 @@ async function handleChatSend(
     }
   }
 
+  if (data.recoverPendingFirstMessage === true) {
+    // A delayed HTTP response is not a new prompt. Recheck after awaiting
+    // provider selection, since a different delivery path may have won.
+    const pending = sessionsDb.getPendingFirstMessage(sessionId);
+    if (!pending || (pending.send && pending.send.clientMessageId !== clientMessageId)) {
+      sendJson(ws, { kind: 'chat_send_ack', sessionId, clientMessageId, duplicate: true, timestamp: new Date().toISOString() });
+      return;
+    }
+  }
+
   // Вход в Codex на сервере один — хозяина (~/.codex). Гость общего
   // экземпляра писал бы на его подписку.
   if (provider === 'codex' && !isCodexAllowedForWebUser(userId)) {
@@ -473,12 +515,27 @@ async function handleChatSend(
 
   if (!run && data.sendNow === true) {
     // Ctrl/Cmd+Enter во время ответа — «отправить сейчас», без очереди.
-    const steered = await steerIntoRunningTurn({ sessionId, userId, content: command, clientOptions, dependencies });
-    if (steered) {
-      sessionsDb.clearPendingFirstMessage(sessionId);
+    let steered: boolean;
+    try {
+      steered = await steerIntoRunningTurn({
+        sessionId, userId, content: command, clientOptions, dependencies, clientMessageId: clientMessageId ?? undefined,
+      });
+    } catch {
+      const id = clientMessageId ?? `q_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+      const reason = 'Агент не подтвердил приём. Проверьте ход перед повтором.';
+      failQueuedMessageNow({ id, sessionId, userId: userId === null ? null : String(userId), content: command, options: clientOptions, createdAt: new Date().toISOString() }, reason);
       if (clientMessageId) {
         rememberAcceptedSend(sessionId, clientMessageId);
-        recordAcceptedUserMessage({ clientMessageId, sessionId, provider, userId, content: command });
+        recordAcceptedUserMessage({ clientMessageId, sessionId, provider, userId, content: command, options: clientOptions });
+        sendJson(ws, { kind: 'chat_send_ack', sessionId, clientMessageId, timestamp: new Date().toISOString() });
+      }
+      return;
+    }
+    if (steered) {
+      sessionsDb.clearPendingFirstMessage(sessionId, clientMessageId);
+      if (clientMessageId) {
+        rememberAcceptedSend(sessionId, clientMessageId);
+        recordAcceptedUserMessage({ clientMessageId, sessionId, provider, userId, content: command, options: clientOptions });
         sendJson(ws, { kind: 'chat_send_ack', sessionId, clientMessageId, timestamp: new Date().toISOString() });
       }
       return;
@@ -503,11 +560,11 @@ async function handleChatSend(
       content: command,
       options: clientOptions,
     });
-    sessionsDb.clearPendingFirstMessage(sessionId);
+    sessionsDb.clearPendingFirstMessage(sessionId, clientMessageId);
     console.log(`[Очередь чата] сообщение ${queueId} ждёт своего хода (чат ${sessionId})`);
     // Копия в собственной истории платформы: сообщение принято — оно в
     // chat_messages даже если ран ещё не начался (и даже если не начнётся).
-    recordAcceptedUserMessage({ clientMessageId: queueId, sessionId, provider, userId, content: command });
+    recordAcceptedUserMessage({ clientMessageId: queueId, sessionId, provider, userId, content: command, options: clientOptions });
 
     if (clientMessageId) {
       // Расписка нужна и здесь: без неё телефон считает сообщение недошедшим и
@@ -556,7 +613,7 @@ async function handleChatSend(
     }
   }
 
-  sessionsDb.clearPendingFirstMessage(sessionId);
+  sessionsDb.clearPendingFirstMessage(sessionId, clientMessageId);
 
   // Расписка в получении — сразу, до обращения к провайдеру, который может
   // думать минуту. Пока её нет, телефон держит сообщение в очереди и
@@ -572,6 +629,7 @@ async function handleChatSend(
       provider,
       userId,
       content: command,
+      options: clientOptions,
     });
     sendJson(ws, {
       kind: 'chat_send_ack',
@@ -603,10 +661,26 @@ function verifiedClientAttachments(clientOptions: AnyRecord, userId: string | nu
     ...normalizeAttachmentDescriptors(clientOptions.files),
     ...normalizeAttachmentDescriptors(clientOptions.attachments),
   ];
-  const verifiedAttachments = filterAttachmentsToUploadStore(attachmentCandidates, undefined, userId);
-  return verifiedAttachments.filter(
-    (descriptor, index, all) => all.findIndex((candidate) => candidate.path === descriptor.path) === index,
-  );
+  if (!attachmentCandidates.length) return [];
+  const assetsRoot = getImageAssetsDirForUser(userId ?? null);
+  const lexical = filterAttachmentsToUploadStore(attachmentCandidates, assetsRoot, userId);
+  const verified = new Map<string, ChatAttachmentDescriptor>();
+  let canonicalRoot: string;
+  try {
+    canonicalRoot = realpathSync(assetsRoot);
+  } catch {
+    return [];
+  }
+  for (const descriptor of lexical) {
+    try {
+      const resolved = realpathSync(path.resolve(assetsRoot, descriptor.path));
+      if (path.dirname(resolved) !== canonicalRoot || !statSync(resolved).isFile()) continue;
+      if (!verified.has(resolved)) verified.set(resolved, { ...descriptor, path: resolved });
+    } catch {
+      // The attachment may have expired between upload and dispatch.
+    }
+  }
+  return [...verified.values()];
 }
 
 /**
@@ -624,16 +698,17 @@ async function steerIntoRunningTurn(input: {
   content: string;
   clientOptions: AnyRecord;
   dependencies: ChatWebSocketDependencies;
+  clientMessageId?: string;
 }): Promise<boolean> {
-  const { sessionId, userId, content, clientOptions, dependencies } = input;
+  const { sessionId, userId, content, clientOptions, dependencies, clientMessageId } = input;
   const run = chatRunRegistry.getRun(sessionId);
-  if (!run || run.status !== 'running' || !dependencies.runtime.steer) {
-    return false;
-  }
+  const provider = run?.status === 'running' ? run.provider : getSurvivorProvider(sessionId) as LLMProvider | null;
+  if (!provider || !dependencies.runtime.steer) return false;
   const attachments = verifiedClientAttachments(clientOptions, userId);
   const session = sessionsDb.getSessionById(sessionId);
   const runtimeContext = resolveWebUserRuntimeContext(userId);
-  return dependencies.runtime.steer(run.provider, sessionId, {
+  return dependencies.runtime.steer(provider, sessionId, {
+    clientMessageId,
     content,
     images: attachments.filter(isImageAttachmentDescriptor),
     files: attachments.filter((descriptor) => !isImageAttachmentDescriptor(descriptor)),
@@ -728,6 +803,10 @@ async function runProviderTurn(input: {
     // Attachments are re-validated server-side: only direct children of the
     // global upload store may reach provider runtimes or their file tools.
     attachments: uniqueAttachments,
+    appRunId: run.runId,
+    clientMessageId: run.pendingMessage?.id,
+    actorWorkspaceRoot: runtimeContext.workspaceRoot,
+    permissionMode: providerCapabilitiesService.resolvePermissionMode(provider, clientOptions.permissionMode, runtimeContext.workspaceRoot),
     images: uniqueAttachments.filter(isImageAttachmentDescriptor),
     files: uniqueAttachments.filter((descriptor) => !isImageAttachmentDescriptor(descriptor)),
     sessionId,
@@ -757,6 +836,8 @@ async function runProviderTurn(input: {
   };
 
   try {
+    // The queue may only retry an interrupted hand-off if dispatch had not begun.
+    if (!chatRunRegistry.markDispatchStarted(run)) return;
     // Прошлый ход этого чата закончился, но его процесс удержан ради фоновой
     // работы (фоновый агент/команда): сообщение уходит в ТОТ ЖЕ процесс новым
     // ходом. Новый `claude --resume` рядом с живым потерял бы результат фона.
@@ -767,7 +848,7 @@ async function runProviderTurn(input: {
         files: runtimeOptions.files,
         cwd: runtimeOptions.cwd,
         model: typeof clientOptions.model === 'string' ? clientOptions.model : undefined,
-        permissionMode: typeof clientOptions.permissionMode === 'string' ? clientOptions.permissionMode : undefined,
+        permissionMode: runtimeOptions.permissionMode,
         effort: typeof clientOptions.effort === 'string' ? clientOptions.effort : undefined,
         appendSystemPrompt: presetSystemPrompt || undefined,
         writer: run.writer,
@@ -794,49 +875,27 @@ async function runProviderTurn(input: {
     // (потеря 14.10.26, три сообщения чата 13fa2cd9). Отмена человеком уже
     // обнулила pendingMessage — отменённое не воскресаем.
     const pending = run.pendingMessage;
+    let uncertainDispatch = false;
     if (pending && !run.promptAnchored) {
       run.pendingMessage = null;
-      // Аутридж провайдера (все каналы Devin в cooldown/auth_failed) — это
-      // пауза сервиса, а не брак доставки: попытки не жжём и ждём до конца
-      // ближайшего cooldown, а не фиксированную минуту. Инцидент 06.11.26:
-      // сообщения дохли после 30 redispatch'ей подряд посреди суточной паузы.
-      const providerOutage = provider === 'devin' && /no usable connection|Devin недоступен/i.test(turnError ?? '');
-      const outcome = returnClaimedToQueue(
-        {
-          id: pending.id,
-          sessionId,
-          userId: pending.userId,
-          content: pending.content,
-          options: (pending.options ?? {}) as Record<string, unknown>,
-          createdAt: '',
-        },
-        turnError ?? 'ход завершился, не успев передать сообщение агенту',
-        providerOutage ? { notBefore: devinOutageRetryAt(), countAttempt: false } : undefined,
-      );
-      if (outcome === 'requeued') {
-        console.warn(`[Chat] сообщение ${pending.id} чата ${sessionId} не дошло до агента (${turnError ?? '?'}) — вернул в очередь`);
-        if (providerOutage) {
-          // Человеку — честный статус: не «ошибка», а «ждёт восстановления
-          // связи и уйдёт само». Строка в доке очереди видна и так, но лента —
-          // первое, куда смотрят.
-          broadcastJson({
-            kind: 'status',
-            sessionId,
-            provider,
-            text: 'Devin сейчас недоступен — сообщение останется в очереди и уйдёт само, когда связь восстановится. Ничего повторять не нужно.',
-            timestamp: new Date().toISOString(),
-          });
-        }
+      const queued = {
+        id: pending.id,
+        sessionId,
+        userId: pending.userId,
+        content: pending.content,
+        options: pending.options ?? {},
+        createdAt: '',
+      };
+      const providerOutage = provider === 'devin' && /no usable connection/i.test(turnError ?? '');
+      uncertainDispatch = run.dispatchStarted && !providerOutage;
+      if (uncertainDispatch) {
+        failQueuedMessageNow(queued, 'Доставка не подтверждена. Проверьте ход и результаты перед повтором.');
       } else {
-        // Открытая вкладка видит сбой и в ленте: строка в доке очереди уже
-        // помечена ошибкой, но лента — первое, куда смотрит человек.
-        broadcastJson({
-          kind: 'error',
-          sessionId,
-          provider,
-          content: 'Сервер не смог передать сообщение агенту — оно осталось в очереди с ошибкой.',
-          timestamp: new Date().toISOString(),
-        });
+        returnClaimedToQueue(
+          queued,
+          turnError ?? 'сообщение ещё не было передано агенту',
+          providerOutage ? { notBefore: devinOutageRetryAt(), countAttempt: false } : undefined,
+        );
       }
     }
     // Safety net: a runtime that crashed (or resolved) without emitting its
@@ -844,7 +903,10 @@ async function runProviderTurn(input: {
     // "processing" forever on every connected client. Scoped to THIS run —
     // a queued message can start the session's next run before this promise
     // settles, and the session-keyed completeRun would kill that new run.
-    chatRunRegistry.completeRunIfCurrent(run, { exitCode: 1 });
+    chatRunRegistry.completeRunIfCurrent(run, {
+      exitCode: 1,
+      terminalStatus: uncertainDispatch ? 'unknown' : undefined,
+    });
   }
 }
 
@@ -1001,6 +1063,8 @@ async function runQueuedChatMessage(
     kind: 'chat_run_started',
     sessionId,
     provider,
+    appRunId: run.runId,
+    runStartedAt: run.startedAt,
     timestamp: new Date().toISOString(),
   });
 
@@ -1333,10 +1397,13 @@ async function handleChatQueueSendNow(
       content: item.content,
       clientOptions: item.options ?? {},
       dependencies,
+      clientMessageId: item.id,
     });
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    console.error('[Очередь чата] «отправить сейчас» не удалось', { sessionId, error: message });
+    console.error('[Очередь чата] приём активным ходом не подтверждён', { sessionId, error: message });
+    failQueuedMessageNow(item, 'Агент не подтвердил приём. Проверьте ход перед повтором.');
+    return;
   }
   if (steered) {
     // Сообщение уже в идущем ходе — та же подтверждённая доставка, что и якорь.
@@ -1401,18 +1468,25 @@ function handleChatQueueEdit(ws: WebSocket, userId: string | number | null, mess
   reorderChatQueue(sessionId, ids);
 }
 
-/**
- * Handles `chat.permission-response`: forwards a tool-approval decision to the
- * pending approval resolver (Claude is the only provider with interactive
- * approvals today, but the message is intentionally provider-neutral).
- */
-function handlePermissionResponse(data: AnyRecord, dependencies: ChatWebSocketDependencies): void {
-  if (typeof data.requestId !== 'string' || data.requestId.length === 0) {
+/** Resolve only a request belonging to the authenticated user's active session. */
+function handlePermissionResponse(
+  userId: string | number | null,
+  data: AnyRecord,
+  dependencies: ChatWebSocketDependencies,
+): void {
+  if (typeof data.requestId !== 'string' || !data.requestId) return;
+  const sessionId = readRequiredSessionId(data);
+  if (sessionId) {
+    if (isSharedAgentSessionForbiddenForUser(sessionId, userId)) return;
+    const authorized = dependencies.runtime.getPendingApprovalsForSession(sessionId).some((request) =>
+      typeof request === 'object' && request !== null && 'requestId' in request && request.requestId === data.requestId);
+    if (!authorized) return;
+  } else if (OPEN_REGISTRATION && (userId == null || !isPlatformOwnerWebUser(Number(userId)))) {
     return;
   }
 
   dependencies.runtime.resolveToolApproval(data.requestId, {
-    allow: Boolean(data.allow),
+    allow: data.allow === true,
     updatedInput: data.updatedInput,
     message: typeof data.message === 'string' ? data.message : undefined,
     rememberEntry: data.rememberEntry,
@@ -1505,7 +1579,7 @@ export function handleChatConnection(
           handleChatSubscribe(ws, userId, data, dependencies);
           return;
         case 'chat.permission-response':
-          handlePermissionResponse(data, dependencies);
+          handlePermissionResponse(userId, data, dependencies);
           return;
         case 'chat.queue.remove':
         case 'chat.queue.reorder':

@@ -27,13 +27,70 @@ import {
   waitForCodexWorkerExit,
 } from '@/modules/providers/list/codex/codex-worker.provider.js';
 import { notifyRunFailed, notifyRunStopped } from '@/modules/notifications/index.js';
+import { chatMessagesDb } from '@/modules/database/index.js';
 import {
   createCompleteMessage,
   createNormalizedMessage,
   readCodexContextTokenUsage,
 } from '@/shared/utils.js';
 
+import { codexTerminalEvidence } from './codex-turn-evidence.js';
+import { controlCodexAppServerTurn } from './codex-app-server-turn.js';
+
 const activeCodexSessions = new Map();
+
+const activeControls = new Map();
+
+function projectCodexControlEvent(state, event, emit) {
+  if (event.type === 'turn.started' && typeof event.turnId === 'string' && typeof event.clientMessageId === 'string') {
+    try {
+      chatMessagesDb.bindCodexNativeTurn(state.sessionId, event.clientMessageId, event.turnId);
+    } catch (error) {
+      console.warn('[Codex] native turn binding failed:', error.message);
+    }
+  }
+  if (event.type === 'worker.permission_requested') {
+    const pending = {
+      kind: 'permission_request',
+      provider: 'codex',
+      sessionId: state.sessionId,
+      requestId: event.requestId,
+      toolName: event.toolName,
+      input: event.input,
+      receivedAt: new Date().toISOString(),
+    };
+    state.permissions.set(event.requestId, pending);
+    emit(pending);
+    return true;
+  }
+  if (event.type === 'worker.permission_resolved') {
+    state.permissions.delete(event.requestId);
+    emit(createNormalizedMessage({
+      kind: 'permission_cancelled',
+      provider: 'codex',
+      sessionId: state.sessionId,
+      requestId: event.requestId,
+    }));
+    return true;
+  }
+  return false;
+}
+
+async function reattachCodexControl(record, emit) {
+  if (!record.controlPath || !record.eventPath || activeControls.has(record.appSessionId)) return;
+  const state = { sessionId: record.appSessionId, controlPath: record.controlPath, permissions: new Map() };
+  activeControls.set(record.appSessionId, state);
+  try {
+    for await (const event of followCodexWorkerEvents(record)) {
+      projectCodexControlEvent(state, event, emit);
+    }
+  } finally {
+    for (const requestId of state.permissions.keys()) {
+      projectCodexControlEvent(state, { type: 'worker.permission_resolved', requestId }, emit);
+    }
+    if (activeControls.get(record.appSessionId) === state) activeControls.delete(record.appSessionId);
+  }
+}
 
 function extractCodexTokenBudget(event) {
   const info = event?.info || event?.payload?.info || event?.usage?.info;
@@ -189,6 +246,8 @@ function transformCodexEvent(event) {
  */
 function mapPermissionModeToCodexOptions(permissionMode) {
   switch (permissionMode) {
+    case 'plan':
+      return { sandboxMode: 'read-only', approvalPolicy: 'never' };
     case 'acceptEdits':
       return {
         sandboxMode: 'workspace-write',
@@ -246,6 +305,7 @@ export async function queryCodex(command, options = {}, ws, context) {
     : undefined;
 
   let workerHandle = null;
+  let control = null;
   let workerFinished = false;
   // Provider-native thread id (starts as the resume id, or is captured from
   // the stream for brand-new sessions).
@@ -297,6 +357,10 @@ export async function queryCodex(command, options = {}, ws, context) {
       : promptWithFiles;
     workerHandle = await launchCodexWorker({
       appSessionId: sessionId,
+      appRunId: options.appRunId,
+      clientMessageId: options.clientMessageId,
+      allowEscalatingApprovals: !options.actorWorkspaceRoot,
+      planMode: permissionMode === 'plan',
       providerSessionId,
       sessionSummary,
       workingDirectory,
@@ -306,6 +370,10 @@ export async function queryCodex(command, options = {}, ws, context) {
       effort: resolvedEffort,
       turnInput,
     });
+    if (workerHandle.controlPath && sessionId) {
+      control = { sessionId, controlPath: workerHandle.controlPath, permissions: new Map() };
+      activeControls.set(sessionId, control);
+    }
     // Отделённый worker уже владеет ходом и промптом — перезапуск сайта его не рвёт.
     options.onPromptAnchored?.();
 
@@ -325,7 +393,31 @@ export async function queryCodex(command, options = {}, ws, context) {
       }
     };
 
+    let terminalEvidence = null;
     for await (const event of followCodexWorkerEvents(workerHandle)) {
+      terminalEvidence = codexTerminalEvidence(event) ?? terminalEvidence;
+      if (control && projectCodexControlEvent(control, event, (message) => sendMessage(ws, message))) continue;
+      if (event.type === 'worker.token_usage') {
+        const last = event.usage?.last;
+        const total = event.usage?.total;
+        const usage = (snapshot) => snapshot && ({
+          input_tokens: snapshot.inputTokens,
+          output_tokens: snapshot.outputTokens,
+          cached_input_tokens: snapshot.cachedInputTokens,
+        });
+        const tokenBudget = readCodexContextTokenUsage({
+          model_context_window: event.usage?.modelContextWindow,
+          last_token_usage: usage(last),
+          total_token_usage: usage(total),
+        });
+        if (tokenBudget) {
+          sendMessage(ws, createNormalizedMessage({
+            kind: 'status', text: 'token_budget', tokenBudget,
+            sessionId: capturedSessionId || sessionId || null, provider: 'codex',
+          }));
+        }
+        continue;
+      }
       if (event.type === 'worker.error') {
         // Структурированная причина из turn.failed/error важнее generic-текста
         // «Codex Exec exited with code 1» — не перезаписываем её, а воркерный
@@ -442,18 +534,18 @@ export async function queryCodex(command, options = {}, ws, context) {
     // Send the terminal completion event — skipped for aborted runs, whose
     // terminal `complete` (aborted: true) was already sent by abort-session.
     const runSession = sessionKey() ? activeCodexSessions.get(sessionKey()) : null;
-    if (!workerFinished && runSession?.status !== 'aborted') {
-      terminalFailure ||= new Error('Codex worker stopped without a completion event.');
-    }
     const runAborted = runSession?.status === 'aborted';
+    const outcomeUnknown = !terminalEvidence && !terminalFailure;
     if (!runAborted) {
       sendMessage(ws, createCompleteMessage({
         provider: 'codex',
         sessionId: capturedSessionId || sessionId || null,
         actualSessionId: capturedSessionId || sessionId || null,
-        exitCode: terminalFailure ? 1 : 0,
+        exitCode: terminalFailure || outcomeUnknown || terminalEvidence !== 'completed' ? 1 : 0,
+        aborted: terminalEvidence === 'aborted',
+        ...(outcomeUnknown ? { terminalStatus: 'unknown' } : {}),
       }));
-      if (!terminalFailure) {
+      if (terminalEvidence === 'completed' && !terminalFailure) {
         notifyRunStopped({
           userId: ws?.userId || null,
           provider: 'codex',
@@ -461,7 +553,7 @@ export async function queryCodex(command, options = {}, ws, context) {
           sessionName: sessionSummary,
           stopReason: 'completed'
         });
-      } else if (!failureNotified) {
+      } else if (terminalFailure && !failureNotified) {
         notifyRunFailed({
           userId: ws?.userId || null,
           provider: 'codex',
@@ -507,6 +599,12 @@ export async function queryCodex(command, options = {}, ws, context) {
     }
 
   } finally {
+    if (control && activeControls.get(sessionId) === control) {
+      for (const requestId of control.permissions.keys()) {
+        projectCodexControlEvent(control, { type: 'worker.permission_resolved', requestId }, (message) => sendMessage(ws, message));
+      }
+      activeControls.delete(sessionId);
+    }
     if (workerHandle && workerFinished) {
       releaseCodexWorker(workerHandle);
     }
@@ -578,6 +676,36 @@ export function getActiveCodexSessions() {
 export const codexRuntime = {
   run: queryCodex,
   abort: abortCodexSession,
+  async steer(sessionId, payload) {
+    const state = activeControls.get(sessionId);
+    if (!state) return false;
+    const prompt = appendFilesInputTag(payload.content, payload.files);
+    const input = normalizeImageDescriptors(payload.images).length
+      ? buildCodexInputItems(prompt, payload.images, payload.cwd)
+      : prompt;
+    return controlCodexAppServerTurn(state.controlPath, {
+      action: 'steer', input, clientMessageId: payload.clientMessageId,
+    });
+  },
+  reattachSurvivor(record, emit) {
+    void reattachCodexControl(record, emit ?? (() => {})).catch((error) => {
+      console.warn('[Codex] control reattach failed:', error.message);
+    });
+  },
+  permissions: {
+    resolve(requestId, decision) {
+      for (const state of activeControls.values()) {
+        if (state.permissions.has(requestId)) {
+          void controlCodexAppServerTurn(state.controlPath, { action: 'decision', requestId, ...decision })
+            .catch((error) => console.warn('[Codex] permission response not confirmed:', error.message));
+          break;
+        }
+      }
+    },
+    listPending(sessionId) {
+      return [...(activeControls.get(sessionId)?.permissions.values() ?? [])];
+    },
+  },
 };
 
 /**

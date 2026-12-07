@@ -60,6 +60,15 @@ function findServerEchoForLocalUser(
   serverMessages: NormalizedMessage[],
   claimedServerIds: Set<string>,
 ): NormalizedMessage | null {
+  const clientMessageId = localMessage.clientMessageId ?? (isQueuedUserEcho(localMessage)
+    ? localMessage.id.slice('queued_'.length)
+    : undefined);
+  if (clientMessageId) {
+    const exact = serverMessages.find((message) => message.kind === 'text' && message.role === 'user'
+      && message.clientMessageId === clientMessageId && !claimedServerIds.has(message.id));
+    if (exact) return exact;
+  }
+
   const localFingerprint = userTurnFingerprint(localMessage);
   const localTime = readMessageTime(localMessage);
   if (!localFingerprint || localTime === null) {
@@ -76,7 +85,7 @@ function findServerEchoForLocalUser(
   let closestTimeDifference = Number.POSITIVE_INFINITY;
 
   for (const serverMessage of serverMessages) {
-    if (claimedServerIds.has(serverMessage.id)) {
+    if (claimedServerIds.has(serverMessage.id) || (clientMessageId && serverMessage.clientMessageId)) {
       continue;
     }
 

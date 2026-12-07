@@ -78,6 +78,52 @@ test('session creation route names a CloudCLI session from the initial message',
   });
 });
 
+test('new sessions retain one send ID and preserve the pending prompt across HTTP retries', async () => {
+  await withProviderServer(async (baseUrl, projectPath) => {
+    const endpoint = `${baseUrl}/api/providers/sessions`;
+    const first = {
+      provider: 'codex',
+      projectPath,
+      initialMessage: '',
+      initialSend: {
+        clientMessageId: 'qa-first-send-original',
+        options: { effort: 'high', attachments: [{ path: 'fixture image.png', mimeType: 'image/png' }] },
+      },
+    };
+    const create = async (body: typeof first) => {
+      const response = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      assert.equal(response.status, 201);
+      return (await response.json() as { data: { sessionId: string } }).data;
+    };
+    const [created, retry] = await Promise.all([create(first), create(first)]);
+    assert.equal(retry.sessionId, created.sessionId);
+    const separate = await create({ ...first, initialSend: { ...first.initialSend, clientMessageId: 'qa-first-send-separate' } });
+    assert.notEqual(separate.sessionId, created.sessionId);
+
+    const recoveryUrl = `${endpoint}/${created.sessionId}/pending-first-message?identity=1`;
+    const recover = async () => {
+      const response = await fetch(recoveryUrl);
+      assert.equal(response.headers.get('cache-control'), 'no-store');
+      return (await response.json() as { data: unknown }).data;
+    };
+    const expected = {
+      pendingFirstMessage: first.initialMessage,
+      clientMessageId: first.initialSend.clientMessageId,
+      options: first.initialSend.options,
+    };
+    assert.deepEqual(await recover(), expected);
+    sessionsDb.clearPendingFirstMessage(created.sessionId, 'unrelated-prompt-id');
+    assert.deepEqual(await recover(), expected);
+    sessionsDb.clearPendingFirstMessage(created.sessionId, first.initialSend.clientMessageId);
+    assert.equal((await create(first)).sessionId, created.sessionId);
+    assert.deepEqual(await recover(), { pendingFirstMessage: null });
+  });
+});
+
 test('conversation search streams title matches before transcript results', async () => {
   await withProviderServer(async (baseUrl, workspacePath) => {
     sessionsDb.createAppSession(

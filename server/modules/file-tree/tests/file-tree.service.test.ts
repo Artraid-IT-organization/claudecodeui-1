@@ -55,7 +55,7 @@ function createFakeFileSystem(
     openDirectory: () => ({
       [Symbol.asyncIterator]: () => ({ next: unexpectedOperation }),
     }),
-    realpath: unexpectedOperation,
+    realpath: async (candidatePath) => candidatePath,
     readTextFile: unexpectedOperation,
     writeTextFile: unexpectedOperation,
     makeDirectory: unexpectedOperation,
@@ -348,11 +348,8 @@ test('createEntry performs filesystem mutation only through the injected adapter
   const targetPath = path.join(projectRoot, 'notes.txt');
   const writtenFiles: Array<{ filePath: string; content: string }> = [];
   const fileSystem = createFakeFileSystem({
-    access: async (candidatePath) => {
-      if (candidatePath === targetPath) {
-        throw Object.assign(new Error('missing'), { code: 'ENOENT' });
-      }
-    },
+    access: async () => undefined,
+    lstat: async () => { throw Object.assign(new Error('missing'), { code: 'ENOENT' }); },
     writeTextFile: async (filePath, content) => {
       writtenFiles.push({ filePath, content });
     },
@@ -397,8 +394,10 @@ test('openFile раскрывает ~/ как корень рабочего пр
   const projectRoot = path.resolve('file-tree-test-project');
   const targetPath = path.join(projectRoot, 'reports', 'archive.zip');
   const fileSystem = createFakeFileSystem({
-    access: async (candidatePath) => {
+    realpath: async (candidatePath) => {
+      if (candidatePath === projectRoot) return candidatePath;
       assert.equal(candidatePath, targetPath, '«~/reports/…» обязан резолвиться в корень, а не в <project>/~');
+      return candidatePath;
     },
   });
   const service = createFileTreeService(createDependencies(fileSystem, projectRoot));
@@ -414,8 +413,8 @@ test('openFile с resolveByName находит файл по базовому и
   const nestedDir = path.join(reportsDir, 'mops');
   const targetPath = path.join(nestedDir, 'МОП-отчёты-связь.zip');
   const fileSystem = createFakeFileSystem({
-    access: async (candidatePath) => {
-      if (candidatePath !== path.join(projectRoot, 'МОП-отчёты-связь.zip')) return;
+    realpath: async (candidatePath) => {
+      if (candidatePath !== path.join(projectRoot, 'МОП-отчёты-связь.zip')) return candidatePath;
       throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
     },
     openDirectory: createDirectoryReader((directoryPath) => {
@@ -442,7 +441,8 @@ test('openFile без resolveByName на промахе отвечает 404 б�
   const projectRoot = path.resolve('file-tree-test-project');
   let directoriesOpened = 0;
   const fileSystem = createFakeFileSystem({
-    access: async () => {
+    realpath: async (candidatePath) => {
+      if (candidatePath === projectRoot) return candidatePath;
       throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
     },
     openDirectory: createDirectoryReader(() => {
@@ -457,4 +457,28 @@ test('openFile без resolveByName на промахе отвечает 404 б�
     (error: unknown) => error instanceof AppError && error.statusCode === 404,
   );
   assert.equal(directoriesOpened, 0);
+});
+
+test('read and save use an exact file and reject an obsolete revision without changing it', async () => {
+  const projectRoot = path.resolve('file-tree-test-project');
+  const targetPath = path.join(projectRoot, 'Встреча с командой %20.md');
+  let content = 'first';
+  const fileSystem = createFakeFileSystem({
+    readTextFile: async (candidate) => {
+      assert.equal(candidate, targetPath);
+      return content;
+    },
+    writeTextFile: async (candidate, nextContent) => {
+      assert.equal(candidate, targetPath);
+      content = nextContent;
+    },
+  });
+  const service = createFileTreeService(createDependencies(fileSystem, projectRoot));
+
+  const first = await service.readTextFile('project-1', 'Встреча с командой %20.md', { resolveByName: true });
+  await service.saveTextFile('project-1', first.path, 'second', first.revision);
+  await assert.rejects(service.saveTextFile('project-1', first.path, 'stale', first.revision), {
+    code: 'FILE_REVISION_CONFLICT',
+  });
+  assert.equal(content, 'second');
 });

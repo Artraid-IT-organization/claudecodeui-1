@@ -220,3 +220,18 @@ test('a server row earlier than the press time still does not merge', () => {
 
   assert.deepEqual(removeOptimisticUserEchoes([persisted], [local]), [local]);
 });
+
+test('matches accepted user messages by client identity before comparing text or files', () => {
+  const local = createUserMessage('local_rgb', '2026-07-28T20:30:21.000Z', {
+    provider: 'codex', clientMessageId: 'prompt-a', content: 'same', images: [{ path: 'first.png' }],
+  });
+  const anotherSend = createUserMessage('codex-turn-b', '2026-07-28T20:30:22.000Z', {
+    provider: 'codex', clientMessageId: 'prompt-b', content: 'same', images: [{ path: 'other.png' }],
+  });
+  const persisted = createUserMessage('codex-turn-a', '2026-07-28T21:30:00.000Z', {
+    provider: 'codex', clientMessageId: 'prompt-a', content: 'normalized text',
+  });
+
+  assert.deepEqual(removeOptimisticUserEchoes([anotherSend], [local]), [local]);
+  assert.deepEqual(removeOptimisticUserEchoes([anotherSend, persisted], [local]), []);
+});

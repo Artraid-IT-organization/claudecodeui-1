@@ -94,8 +94,7 @@ export function useSessionMessageQueue(sessionId: string | null) {
   const removeQueued = useCallback((id: string) => {
     const session = sessionIdRef.current;
     if (!session) return;
-    // Убираем сразу, не дожидаясь рассылки: нажатие должно отзываться мгновенно.
-    setQueue((prev) => prev.filter((item) => item.id !== id));
+    // Keep the row until the server confirms cancellation in its queue snapshot.
     sendMessage({ type: 'chat.queue.remove', sessionId: session, id });
   }, [sendMessage]);
 
@@ -124,7 +123,6 @@ export function useSessionMessageQueue(sessionId: string | null) {
   const clearQueued = useCallback(() => {
     const session = sessionIdRef.current;
     if (!session) return;
-    setQueue([]);
     sendMessage({ type: 'chat.queue.clear', sessionId: session });
   }, [sendMessage]);
 

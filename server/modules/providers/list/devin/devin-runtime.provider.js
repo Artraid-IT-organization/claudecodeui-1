@@ -941,6 +941,7 @@ async function attemptDevinTurn(command, options = {}, ws, context, route, provi
     appSessionId: sessionKey || null,
     providerSessionId: providerSessionId || null,
     extra: {
+      appRunId: options.appRunId,
       socketPath: child.socketPath || null,
       runId: child.runId || null,
       supervisorPid: child.supervisorPid || null,
@@ -1010,6 +1011,7 @@ async function attemptDevinTurn(command, options = {}, ws, context, route, provi
           appSessionId: sessionKey || null,
           providerSessionId: run.devinSessionId || providerSessionId || null,
           extra: {
+            appRunId: options.appRunId,
             socketPath: child.socketPath || null,
             runId: child.runId || null,
             supervisorPid: child.supervisorPid || null,

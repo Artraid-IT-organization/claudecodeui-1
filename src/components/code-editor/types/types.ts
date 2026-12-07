@@ -1,3 +1,5 @@
+import type { FileLocation } from '../../../utils/fileReference';
+
 export type CodeEditorDiffInfo = {
   old_string?: string;
   new_string?: string;
@@ -11,6 +13,7 @@ export type CodeEditorFile = {
   // URLs for reading and saving content.
   projectId?: string;
   diffInfo?: CodeEditorDiffInfo | null;
+  location?: FileLocation;
   [key: string]: unknown;
 };
 

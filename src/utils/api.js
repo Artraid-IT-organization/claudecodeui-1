@@ -472,14 +472,14 @@ export const api = {
     authenticatedFetch(`/api/projects/${encodeURIComponent(projectId)}/organize-sessions`, {
       method: 'POST',
     }),
-  readFile: (projectId, filePath) =>
-    authenticatedFetch(`/api/file-tree/projects/${projectId}/file?filePath=${encodeURIComponent(filePath)}`),
+  readFile: (projectId, filePath, { resolveByName, ...options } = {}) =>
+    authenticatedFetch(`/api/file-tree/projects/${projectId}/file?filePath=${encodeURIComponent(filePath)}${resolveByName ? '&resolve=1' : ''}`, options),
   readFileBlob: (projectId, filePath, options = {}) =>
     authenticatedFetch(`/api/file-tree/projects/${projectId}/files/content?path=${encodeURIComponent(filePath)}${options.resolveByName ? '&resolve=1' : ''}`),
-  saveFile: (projectId, filePath, content) =>
+  saveFile: (projectId, filePath, content, revision) =>
     authenticatedFetch(`/api/file-tree/projects/${projectId}/file`, {
       method: 'PUT',
-      body: JSON.stringify({ filePath, content }),
+      body: JSON.stringify({ filePath, content, revision }),
     }),
   getFiles: (projectId, options = {}) =>
     authenticatedFetch(`/api/file-tree/projects/${projectId}/files?respectGitignore=true`, options),

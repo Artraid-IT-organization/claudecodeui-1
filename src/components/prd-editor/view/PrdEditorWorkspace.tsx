@@ -17,7 +17,6 @@ type PrdEditorWorkspaceProps = {
   onSave: () => void;
   onDownload: () => void;
   onClose: () => void;
-  loadError: string | null;
 };
 
 export default function PrdEditorWorkspace({
@@ -31,7 +30,6 @@ export default function PrdEditorWorkspace({
   onSave,
   onDownload,
   onClose,
-  loadError,
 }: PrdEditorWorkspaceProps) {
   const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
   const [isDarkMode, setIsDarkMode] = useState<boolean>(true);
@@ -64,12 +62,6 @@ export default function PrdEditorWorkspace({
             : 'md:w-full md:max-w-6xl md:h-[85vh] md:max-h-[85vh]',
         )}
       >
-        {loadError && (
-          <div className="border-b border-yellow-200 bg-yellow-50 px-4 py-3 text-sm text-yellow-800 dark:border-yellow-800 dark:bg-yellow-900/20 dark:text-yellow-200">
-            {loadError}
-          </div>
-        )}
-
         <PrdEditorHeader
           fileName={fileName}
           onFileNameChange={onFileNameChange}

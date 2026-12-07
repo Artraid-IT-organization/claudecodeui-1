@@ -32,9 +32,11 @@ import path from 'node:path';
 import Database from 'better-sqlite3';
 
 import { verifyAgentRoom, wrapInAgentRoom } from '@/shared/agent-rooms.js';
+import { codexTerminalEvidence } from '../codex/codex-turn-evidence.js';
+import { isRunTerminalStatus } from '../../../../../shared/run-status.js';
 
 let shuttingDown = false;
-/** appSessionId → { pid, provider, providerSessionId, configDir, eventPath, startedAt, transcriptPath, transcriptMtime } */
+/** appSessionId → { pid, provider, providerSessionId, configDir, eventPath, startedAt, transcriptPath } */
 const survivors = new Map();
 let pollTimer = null;
 
@@ -74,9 +76,11 @@ export function registerSurvivableProcess(pid, context = {}) {
     pid,
     provider: context.provider || 'claude',
     appSessionId: context.appSessionId,
+    appRunId: context.appRunId || null,
     providerSessionId: context.providerSessionId || null,
     configDir: context.configDir || null,
     eventPath: context.eventPath || null,
+    controlPath: context.controlPath || null,
     startedAt: context.startedAt || Date.now(),
   };
   writeRecord(pid, record);
@@ -328,11 +332,13 @@ function readCodexProviderSession(eventPath) {
   return null;
 }
 
-function mtimeOf(file) {
+function fileProgressStamp(file) {
+  if (!file) return '';
   try {
-    return fs.statSync(file).mtimeMs;
+    const stat = fs.statSync(file);
+    return `${stat.ino}:${stat.size}:${stat.mtimeMs}`;
   } catch {
-    return 0;
+    return '';
   }
 }
 
@@ -344,9 +350,10 @@ function mtimeOf(file) {
  * запасной вариант — WAL откладывает чекпоинт, но файл хоть иногда шевелится.
  */
 function survivorProgressStamp(survivor) {
-  if (survivor.provider !== 'devin') {
-    return survivor.transcriptPath ? mtimeOf(survivor.transcriptPath) : 0;
+  if (survivor.provider === 'codex') {
+    return `${fileProgressStamp(survivor.eventPath)}|${fileProgressStamp(survivor.transcriptPath)}`;
   }
+  if (survivor.provider !== 'devin') return fileProgressStamp(survivor.transcriptPath);
 
   try {
     // Лист-модуль без импортов приложения: sqlite поднимаем напрямую. Каталог —
@@ -364,7 +371,7 @@ function survivorProgressStamp(survivor) {
     }
   } catch {
     const dataHome = survivor.devinDataHome || process.env.XDG_DATA_HOME || path.join(os.homedir(), '.local', 'share');
-    return mtimeOf(path.join(dataHome, 'devin', 'cli', 'sessions.db'));
+    return fileProgressStamp(path.join(dataHome, 'devin', 'cli', 'sessions.db'));
   }
 }
 
@@ -557,14 +564,13 @@ function refreshPhase(survivor) {
  * После старта сервера: найти агентов, переживших прошлый сервер, и следить
  * за ними. `onTranscriptChange(appSessionId)` — переписка изменилась,
  * `onPhase(appSessionId, phase)` — сменился этап работы (см. readTranscriptPhase),
- * `onGone(appSessionId, provider, endedCleanly)` — агент закончил;
-`endedCleanly`: true — доехал до результата, false — умер посреди хода
-(claude/codex судят по хвосту переписки), null — неизвестно (devin).
+ * `onGone(appSessionId, provider, outcome)` — процесс исчез; итог
+ * подтверждается терминальной записью провайдера, его отсутствие означает unknown.
  *
  * `onAdopted(record)` — подробная запись пережившего запуска (pid, socketPath
  * и т.п.): Devin по ней переподключается к супервизору живого хода.
  *
- * @param {{ onTranscriptChange?: (appSessionId: string, provider: string) => void, onPhase?: (appSessionId: string, phase: { phase: string, detail: string | null } | null, provider: string) => void, onGone?: (appSessionId: string, provider: string, endedCleanly: boolean | null) => void, onProviderSession?: (appSessionId: string, providerSessionId: string, provider: 'claude' | 'codex', transcriptPath: string | null) => void, onAdopted?: (record: object) => void, pollMs?: number }} [options]
+ * @param {{ onTranscriptChange?: (appSessionId: string, provider: string) => void, onPhase?: (appSessionId: string, phase: { phase: string, detail: string | null } | null, provider: string) => void, onGone?: (appSessionId: string, provider: string, outcome: import('../../../../../shared/run-status.js').RunTerminalStatus, record: import('@/shared/types.js').ProviderSurvivorRecord) => void, onProviderSession?: (appSessionId: string, providerSessionId: string, provider: 'claude' | 'codex', transcriptPath: string | null) => void, onAdopted?: (record: object) => void, pollMs?: number }} [options]
  */
 export function adoptSurvivors({ onTranscriptChange = (_id, _provider) => {}, onPhase = (_id, _phase, _provider) => {}, onGone = (_id, _provider) => {}, onProviderSession = (_id, _providerSessionId, _provider) => {}, onAdopted = (_record) => {}, pollMs = 3000 } = {}) {
   shuttingDown = false;
@@ -598,6 +604,8 @@ export function adoptSurvivors({ onTranscriptChange = (_id, _provider) => {}, on
       onProviderSession(record.appSessionId, record.providerSessionId, record.provider, findCodexTranscript(record));
     }
     if (!isAgentAlive(record)) {
+      const transcriptPath = record.provider === 'claude' ? findTranscript(record) : null;
+      onGone(record.appSessionId, record.provider, survivorTerminalOutcome({ ...record, transcriptPath }), record);
       removeRecord(record.pid);
       continue;
     }
@@ -606,7 +614,6 @@ export function adoptSurvivors({ onTranscriptChange = (_id, _provider) => {}, on
       ...record,
       provider: record.provider || 'claude',
       transcriptPath,
-      transcriptMtime: transcriptPath ? mtimeOf(transcriptPath) : 0,
       progressStamp: survivorProgressStamp({ ...record, transcriptPath }),
       phase: null,
     };
@@ -631,7 +638,7 @@ export function adoptSurvivors({ onTranscriptChange = (_id, _provider) => {}, on
 }
 
 /**
- * @param {{ onTranscriptChange?: (appSessionId: string, provider: string) => void, onPhase?: (appSessionId: string, phase: { phase: string, detail: string | null } | null, provider: string) => void, onGone?: (appSessionId: string, provider: string, endedCleanly: boolean | null) => void, onProviderSession?: (appSessionId: string, providerSessionId: string, provider: 'claude' | 'codex', transcriptPath: string | null) => void }} [options]
+ * @param {{ onTranscriptChange?: (appSessionId: string, provider: string) => void, onPhase?: (appSessionId: string, phase: { phase: string, detail: string | null } | null, provider: string) => void, onGone?: (appSessionId: string, provider: string, outcome: import('../../../../../shared/run-status.js').RunTerminalStatus, record: import('@/shared/types.js').ProviderSurvivorRecord) => void, onProviderSession?: (appSessionId: string, providerSessionId: string, provider: 'claude' | 'codex', transcriptPath: string | null) => void }} [options]
  */
 /**
  * Хвост файла — для определения, дожил ли переживший агент до конца хода.
@@ -653,57 +660,55 @@ function tailOfFile(filePath, bytes = 131072) {
   }
 }
 
-/**
- * Дожил ли переживший процесс до результата до своей смерти.
- *
- * «Нет процесса» снаружи одинаково выглядит у агента, ответившего и
- * вышедшего, и у убитого посреди хода (обрыв пайпа при рестарте сайта —
- * 15.10 тестовый claude-ход так и умер). Различает их переписка: у Claude
- * ход завершает строка `{"type":"result"}`, у Codex — событие `result` в
- * events.jsonl. `true` — доехал, `false` — оборвался, `null` — не судим
- * (devin: финал виден только в ACP-сессии, файла под нас нет).
- */
-function survivorEndedCleanly(survivor) {
+/** Derives an outcome from durable records after loss of the executor. */
+function survivorTerminalOutcome(survivor) {
+  if (survivor.provider === 'devin' && survivor.socketPath) {
+    const lines = tailOfFile(`${survivor.socketPath}.log`)?.trimEnd().split('\n') ?? [];
+    for (let index = lines.length - 1; index >= 0; index -= 1) {
+      const line = lines[index];
+      if (/^\S+ cloudcli\.prompt\.started$/.test(line)) break;
+      const terminal = /^\S+ cloudcli\.prompt\.terminal (.+)$/.exec(line);
+      if (terminal) {
+        try {
+          const record = JSON.parse(terminal[1]);
+          if (record.runId === survivor.runId && isRunTerminalStatus(record.status)) return record.status;
+        } catch {
+          // Read an incomplete record as unknown.
+        }
+        break;
+      }
+    }
+    return 'unknown';
+  }
   const target = survivor.provider === 'codex' ? survivor.eventPath : survivor.transcriptPath;
-  if (!target) {
-    return null;
-  }
+  if (!target) return 'unknown';
   const tail = tailOfFile(target);
-  if (!tail) {
-    return null;
-  }
+  if (!tail) return 'unknown';
   const lines = tail.split('\n');
   for (let i = lines.length - 1; i >= 0; i--) {
-    const line = lines[i].trim();
-    if (!line) continue;
-    let parsed;
+    let event;
     try {
-      parsed = JSON.parse(line);
+      event = JSON.parse(lines[i]);
     } catch {
-      continue; // обрезанная/не-JSON строка хвоста — идём выше
+      continue;
     }
     if (survivor.provider === 'codex') {
-      if (parsed?.type === 'result' || parsed?.kind === 'result' || parsed?.msg?.type === 'task_complete') {
-        return true;
-      }
-      return false; // осмысленная последняя запись, а не финал
+      const terminal = codexTerminalEvidence(event);
+      if (terminal) return terminal;
+      continue;
     }
-    if (parsed?.type === 'result') {
-      return true;
-    }
-    if (parsed?.type === 'user' || parsed?.type === 'assistant' || parsed?.type === 'system') {
-      return false;
-    }
+    if (event?.type === 'result') return event.is_error ? 'failed' : 'completed';
+    if (event?.type === 'user' || event?.type === 'assistant' || event?.type === 'system') break;
   }
-  return null;
+  return 'unknown';
 }
 
 export function pollSurvivors({ onTranscriptChange = (_id, _provider) => {}, onPhase = (_id, _phase, _provider) => {}, onGone = (_id, _provider) => {}, onProviderSession = (_id, _providerSessionId, _provider) => {} } = {}) {
   for (const [appSessionId, survivor] of survivors) {
     if (!isAgentAlive(survivor)) {
       survivors.delete(appSessionId);
+      onGone(appSessionId, survivor.provider || 'claude', survivorTerminalOutcome(survivor), survivor);
       removeRecord(survivor.pid);
-      onGone(appSessionId, survivor.provider || 'claude', survivorEndedCleanly(survivor));
       continue;
     }
     if (survivor.provider === 'codex' && !survivor.providerSessionId) {

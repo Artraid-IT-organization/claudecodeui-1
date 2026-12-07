@@ -144,7 +144,14 @@ function shutdown(): void {
  * Ответ на session/prompt пришёл: ход закончился. Клиенту — метка
  * `turn_end`; без клиента смысла держать агента больше нет — уборка.
  */
-function onPromptFinished(): void {
+function onPromptFinished(response: Record<string, unknown>): void {
+  const result = response.result as { stopReason?: unknown } | undefined;
+  const status = response.error
+    ? 'failed'
+    : result?.stopReason === 'cancelled'
+      ? 'aborted'
+      : result?.stopReason === 'end_turn' ? 'completed' : result?.stopReason ? 'failed' : 'unknown';
+  log(`cloudcli.prompt.terminal ${JSON.stringify({ runId: spec.runId, status })}`);
   if (client) {
     sendClient({ c: 'turn_end' });
   } else {
@@ -167,7 +174,7 @@ function handleAgentLine(line: string): void {
     // Ответ агента на наш запрос.
     if (pendingPromptIds.delete(msg.id as string | number)) {
       sendClient({ c: 'out', data: line });
-      onPromptFinished();
+      onPromptFinished(msg);
       return;
     }
   }
@@ -186,6 +193,7 @@ function handleClientFrame(frame: Record<string, unknown>): void {
     if (msg && msg.id !== undefined) {
       if (msg.method !== undefined) {
         if (msg.method === 'session/prompt') {
+          log('cloudcli.prompt.started');
           pendingPromptIds.add(msg.id as string | number);
         }
       } else {

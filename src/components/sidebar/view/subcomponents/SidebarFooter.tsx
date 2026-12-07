@@ -6,13 +6,7 @@ import SidebarAccountSwitcher from './SidebarAccountSwitcher';
 type SidebarFooterProps = {
   sessionId: string | null;
   sessionProvider: string | null;
-  accountLabel: string | null;
   switchAccountUrl: string | null;
-  // Real Claude account email for this instance (server-read from
-  // CLAUDE_CONFIG_DIR/.claude.json). This is what actually tells two
-  // same-labeled instances apart, since accountLabel is just an operator
-  // string; null hides it and leaves accountLabel standing alone.
-  accountEmail: string | null;
   onShowSettings: () => void;
   t: TFunction;
 };
@@ -20,9 +14,7 @@ type SidebarFooterProps = {
 export default function SidebarFooter({
   sessionId,
   sessionProvider,
-  accountLabel,
   switchAccountUrl,
-  accountEmail,
   onShowSettings,
   t,
 }: SidebarFooterProps) {
@@ -57,8 +49,6 @@ export default function SidebarFooter({
 
       <div className="px-3 pb-3 md:px-2 md:pb-1.5">
         <SidebarAccountSwitcher
-          accountLabel={accountLabel ?? 'Claude'}
-          accountEmail={accountEmail}
           sessionId={sessionId}
           sessionProvider={sessionProvider}
         />

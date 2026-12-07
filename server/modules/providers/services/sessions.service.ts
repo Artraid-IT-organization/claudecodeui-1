@@ -1,8 +1,8 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 
-import { projectsDb, sessionsDb } from '@/modules/database/index.js';
+import { getConnection, projectsDb, sessionsDb } from '@/modules/database/index.js';
 import { chatRunRegistry } from '@/modules/websocket/index.js';
 import { providerRegistry } from '@/modules/providers/provider.registry.js';
 import type {
@@ -10,6 +10,7 @@ import type {
   FetchHistoryResult,
   LLMProvider,
   NormalizedMessage,
+  PendingFirstSend,
   ServerScope,
 } from '@/shared/types.js';
 import { getRequestRuntimeContext } from '@/shared/request-context.js';
@@ -189,6 +190,14 @@ const MAX_CLOUDCLI_SESSION_NAME_WORDS = 4;
 // pasted link rendering as the session name instead of something readable.
 // This caps the result by characters too, regardless of word count.
 const MAX_CLOUDCLI_SESSION_NAME_CHARS = 50;
+
+function sessionIdForInitialSend(userId: string | number | null | undefined, clientMessageId: string): string {
+  const hash = createHash('sha256')
+    .update(JSON.stringify(['cloud-ui:first-send', userId == null ? null : String(userId), clientMessageId]))
+    .digest('hex');
+  // Preserve the UUID shape used by existing session consumers.
+  return `${hash.slice(0, 8)}-${hash.slice(8, 12)}-8${hash.slice(13, 16)}-a${hash.slice(17, 20)}-${hash.slice(20, 32)}`;
+}
 
 function buildCloudCliSessionName(initialMessage: string): string {
   const words = initialMessage.trim().split(/\s+/).filter(Boolean);
@@ -376,6 +385,7 @@ export const sessionsService = {
     projectPath: string,
     initialMessage: string,
     userId?: string | number | null,
+    initialSend?: PendingFirstSend,
   ): Promise<CreateAppSessionResult> {
     // Устаревший выбор провайдера в браузере («Claude» без живого входа)
     // заменяется рабочим — строка сразу ложится под тем провайдером, под
@@ -412,24 +422,30 @@ export const sessionsService = {
         )
       : { provider: effectiveProvider, model: null };
 
-    const sessionId = randomUUID();
-    const sessionName = buildCloudCliSessionName(initialMessage);
-    sessionsDb.createAppSession(sessionId, pinnedBrain.provider, normalizedProjectPath, sessionName);
-    // Write-ahead: первое сообщение хранится на сервере с момента создания
-    // строки — вкладка может умереть до отправки по сокету, текст не потерян.
-    if (initialMessage.trim()) {
-      sessionsDb.setPendingFirstMessage(sessionId, initialMessage);
-    }
-    if (pinnedBrain.model) {
-      sessionsDb.setSessionModel(sessionId, pinnedBrain.model);
-    }
-
-    return {
-      sessionId,
-      provider: pinnedBrain.provider,
-      projectPath: normalizedProjectPath,
-      sessionName,
-    };
+    // An HTTP retry after a lost creation response must open the same session,
+    // even if another device has already sent its first prompt.
+    const sessionId = initialSend
+      ? sessionIdForInitialSend(userId, initialSend.clientMessageId)
+      : randomUUID();
+    return getConnection().transaction(() => {
+      const existing = initialSend ? sessionsDb.getSessionById(sessionId) : null;
+      if (existing) {
+        assertSessionReadable(existing);
+        return {
+          sessionId,
+          provider: existing.provider as LLMProvider,
+          projectPath: existing.project_path ?? normalizedProjectPath,
+          sessionName: existing.custom_name ?? '',
+        };
+      }
+      const sessionName = buildCloudCliSessionName(initialMessage);
+      sessionsDb.createAppSession(
+        sessionId, pinnedBrain.provider, normalizedProjectPath, sessionName,
+        initialSend || initialMessage.trim() ? { text: initialMessage, send: initialSend } : undefined,
+      );
+      if (pinnedBrain.model) sessionsDb.setSessionModel(sessionId, pinnedBrain.model);
+      return { sessionId, provider: pinnedBrain.provider, projectPath: normalizedProjectPath, sessionName };
+    }).immediate();
   },
 
   /**
@@ -444,7 +460,7 @@ export const sessionsService = {
    * Страховочная копия первого сообщения (write-ahead) — читает только
    * владелец строки, guard общий с остальными чтениями сессии.
    */
-  getPendingFirstMessage(sessionId: string): string | null {
+  getPendingFirstMessage(sessionId: string) {
     const session = sessionsDb.getSessionById(sessionId);
     if (!session) {
       throw new AppError(`Session "${sessionId}" was not found.`, {

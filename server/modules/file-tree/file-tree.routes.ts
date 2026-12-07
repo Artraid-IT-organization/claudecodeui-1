@@ -127,7 +127,9 @@ export function createFileTreeRouter(
 
   router.get('/projects/:projectId/file', createRouteHandler(async (request, response) => {
     const filePath = readRequiredString(request.query.filePath, 'filePath', 'Invalid file path');
-    response.json(await services.readTextFile(readProjectId(request), filePath));
+    response.json(await services.readTextFile(readProjectId(request), filePath, {
+      resolveByName: request.query.resolve === '1',
+    }));
   }, logger));
 
   router.get('/projects/:projectId/files/content', createRouteHandler(async (request, response) => {
@@ -171,7 +173,11 @@ export function createFileTreeRouter(
         statusCode: 400,
       });
     }
-    response.json(await services.saveTextFile(readProjectId(request), filePath, body.content));
+    const revision = body.revision;
+    if (revision !== undefined && (typeof revision !== 'string' || !/^[a-f0-9]{64}$/.test(revision))) {
+      throw new AppError('Invalid file revision', { code: 'INVALID_FILE_REVISION', statusCode: 400 });
+    }
+    response.json(await services.saveTextFile(readProjectId(request), filePath, body.content, revision));
   }, logger));
 
   router.get('/projects/:projectId/files', createRouteHandler(async (request, response) => {

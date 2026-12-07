@@ -1,3 +1,4 @@
+import { parseFileReference } from '../../../../utils/fileReference';
 import React, { useMemo, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkBreaks from 'remark-breaks';
@@ -84,52 +85,17 @@ type MarkdownProps = {
 const isExternalHref = (href?: string): boolean =>
   !!href && (/^(https?:|mailto:|tel:|data:)/i.test(href) || href.startsWith('#'));
 
-// Strip a trailing `:line` / `:line:col` suffix (e.g. `src/foo.ts:130`).
-const stripLineSuffix = (value: string): string => value.replace(/:\d+(?::\d+)?$/, '');
-
-// A usable file path contains a separator or a filename with an extension.
-const looksLikeFilePath = (value?: string): value is string => {
-  if (!value) {
-    return false;
-  }
-  const cleaned = stripLineSuffix(value.trim());
-  if (!cleaned || cleaned === '#') {
-    return false;
-  }
-  return /[\\/]/.test(cleaned) || /\.[a-z0-9]+$/i.test(cleaned);
-};
-
 // File types a person can only consume as a saved file (documents, archives,
 // exports). References to them render as a download chip instead of opening
 // the editor, which cannot display binary content anyway.
 const DOWNLOADABLE_EXTENSIONS = 'docx?|xlsx?|xls|pptx?|ppt|csv|pdf|zip|rar|7z|tar|gz|tgz|bz2|xz|png|jpe?g|gif|webp|bmp|ico|mp3|mp4|mov|wav';
 const DOWNLOADABLE_FILE_PATTERN = new RegExp(`\\.(${DOWNLOADABLE_EXTENSIONS})$`, 'i');
-const DOWNLOADABLE_LINK_PATTERN = new RegExp(
-  `(\\[[^\\]\\n]+\\]\\()([^()\\n]+?\\.(?:${DOWNLOADABLE_EXTENSIONS}))(\\))`,
+const LOCAL_LINK_PATTERN = new RegExp(
+  `(\\[[^\\]\\n]+\\]\\()([^()\\n]+?\\.(?:[a-z0-9]{1,12})(?::[0-9]+(?::[0-9]+)?)?(?:#[^()\\n]*)?)(\\))`,
   'gi',
 );
 
-const isDownloadableRef = (value?: string): value is string => {
-  if (!value) {
-    return false;
-  }
-  const cleaned = stripLineSuffix(value.trim());
-  const base = cleaned.split(/[\\/]/).pop() ?? '';
-  // Reject a bare extension (`*.docx` mentioned as `.docx` in prose): a real
-  // file name has a non-empty stem before the last dot.
-  const stem = base.replace(/\.[^.]+$/, '');
-  return stem.length > 0 && DOWNLOADABLE_FILE_PATTERN.test(base);
-};
-
-const decodeFileReference = (value: string): string => {
-  try {
-    return decodeURIComponent(value);
-  } catch {
-    return value;
-  }
-};
-
-const normalizeDownloadableLinkDestinations = (value: string): string => {
+const normalizeLocalLinkDestinations = (value: string): string => {
   let fence: string | null = null;
   return value.split('\n').map((line) => {
     const marker = /^\s*(`{3,}|~{3,})/.exec(line);
@@ -141,7 +107,7 @@ const normalizeDownloadableLinkDestinations = (value: string): string => {
     }
     if (fence || line.includes('`')) return line;
     return line.replace(
-      DOWNLOADABLE_LINK_PATTERN,
+      LOCAL_LINK_PATTERN,
       (match: string, prefix: string, destination: string, suffix: string) => {
         const cleaned = destination.trim();
         if (isExternalHref(cleaned) || !/\s/.test(cleaned) || cleaned.startsWith('<')) return match;
@@ -172,7 +138,7 @@ function FileDownloadChip({ fileRef, label }: { fileRef: string; label: React.Re
         setFailed(false);
         // Отказ скачивания должен быть виден на самой ссылке: прежний откат в
         // редактор показывал «бинарный файл» и читался как «скачать нельзя».
-        void Promise.resolve(downloadFile(decodeFileReference(stripLineSuffix(fileRef)))).catch(() => setFailed(true));
+        void Promise.resolve(downloadFile(fileRef)).catch(() => setFailed(true));
       }}
       className={`cursor-pointer ${failed ? 'text-red-600 dark:text-red-400' : 'text-blue-600 hover:underline dark:text-blue-400'}`}
     >
@@ -222,8 +188,9 @@ const CodeBlock = ({ node: _node, className, children, forceBlock, ...props }: C
   if (shouldInline) {
     // A code span that names a deliverable file (`report.docx`) becomes a
     // download chip — models often hand files over as code, not links.
-    if (isDownloadableRef(raw)) {
-      return <FileDownloadChip fileRef={raw} label={raw} />;
+    const reference = parseFileReference(raw, false);
+    if (reference && DOWNLOADABLE_FILE_PATTERN.test(reference.path) && !/^\.[a-z0-9]+$/i.test(reference.path)) {
+      return <FileDownloadChip fileRef={reference.path} label={raw} />;
     }
     // box-decoration-clone + overflow-wrap:anywhere: this is an INLINE box with
     // horizontal padding and a border, so when its text filled the line the
@@ -511,7 +478,7 @@ installCopyParagraphBreaks();
 
 export function Markdown({ children, className }: MarkdownProps) {
   const content = separateMarkdownBlocks(normalizeInlineCodeFences(
-    normalizeDownloadableLinkDestinations(String(children ?? '')),
+    normalizeLocalLinkDestinations(String(children ?? '')),
   ));
   // Перенос строки теперь значим везде, а не только в репликах человека.
   // Модель разбивает мысль на строки осмысленно; склеивать их обратно в
@@ -527,19 +494,19 @@ export function Markdown({ children, className }: MarkdownProps) {
         // Prefer the href when it is a real path; otherwise fall back to the
         // link text, since models often emit `[src/foo.ts]()` with an empty href.
         const linkText = childrenToText(linkChildren);
-        const fileRef = looksLikeFilePath(href) ? href : looksLikeFilePath(linkText) ? linkText : undefined;
+        const fileRef = parseFileReference(href) ?? (!href ? parseFileReference(linkText, false) : null);
 
         if (fileRef && !isExternalHref(href)) {
-          if (isDownloadableRef(fileRef)) {
-            return <FileDownloadChip fileRef={fileRef} label={linkChildren} />;
+          if (DOWNLOADABLE_FILE_PATTERN.test(fileRef.path)) {
+            return <FileDownloadChip fileRef={fileRef.path} label={linkChildren} />;
           }
           return (
             <a
-              href={href || fileRef}
+              href={href || encodeURI(fileRef.path)}
               className="cursor-pointer text-blue-600 hover:underline dark:text-blue-400"
               onClick={(event) => {
                 event.preventDefault();
-                openFileInEditor(stripLineSuffix(fileRef));
+                openFileInEditor(fileRef.path, { line: fileRef.line, column: fileRef.column, fragment: fileRef.fragment });
               }}
             >
               {linkChildren}

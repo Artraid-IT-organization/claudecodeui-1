@@ -21,6 +21,8 @@ type ProviderCapabilities = {
   supportsFiles: boolean;
   /** Whether an in-flight run can be cancelled via chat.abort. */
   supportsAbort: boolean;
+  /** Whether the runtime accepts additional input in an active turn. */
+  supportsSteer: boolean;
   /** Whether interactive tool permission prompts can reach the UI. */
   supportsPermissionRequests: boolean;
   /** Whether the token-usage endpoint has data for this provider. */
@@ -43,6 +45,7 @@ const PROVIDER_CAPABILITIES: Record<LLMProvider, ProviderCapabilities> = {
     supportsImages: true,
     supportsFiles: true,
     supportsAbort: true,
+    supportsSteer: true,
     supportsPermissionRequests: true,
     supportsTokenUsage: true,
     supportsEffort: true,
@@ -54,6 +57,7 @@ const PROVIDER_CAPABILITIES: Record<LLMProvider, ProviderCapabilities> = {
     supportsImages: true,
     supportsFiles: true,
     supportsAbort: true,
+    supportsSteer: false,
     supportsPermissionRequests: false,
     supportsTokenUsage: false,
     supportsEffort: false,
@@ -65,6 +69,7 @@ const PROVIDER_CAPABILITIES: Record<LLMProvider, ProviderCapabilities> = {
     supportsImages: true,
     supportsFiles: true,
     supportsAbort: true,
+    supportsSteer: false,
     supportsPermissionRequests: false,
     supportsTokenUsage: true,
     supportsEffort: true,
@@ -79,12 +84,12 @@ const PROVIDER_CAPABILITIES: Record<LLMProvider, ProviderCapabilities> = {
     supportsImages: true,
     supportsFiles: true,
     supportsAbort: true,
+    supportsSteer: false,
     // ACP session/request_permission goes to the UI via the permission
     // gateway (bypass mode still auto-allows inside the runtime).
     supportsPermissionRequests: true,
-    // usage_update flows live into tokenBudget, but Devin's sessions.db does
-    // not persist per-turn usage — no REST endpoint data.
-    supportsTokenUsage: false,
+    // The REST adapter reads token metrics from the session database.
+    supportsTokenUsage: true,
     // Effort is baked into each Devin model uid (...-high/-medium/-max).
     supportsEffort: false,
   },
@@ -98,6 +103,7 @@ const PROVIDER_CAPABILITIES: Record<LLMProvider, ProviderCapabilities> = {
     supportsImages: true,
     supportsFiles: true,
     supportsAbort: true,
+    supportsSteer: false,
     supportsPermissionRequests: false,
     supportsTokenUsage: true,
     supportsEffort: true,
@@ -140,13 +146,33 @@ function resolveDefaultPermissionMode(capabilities: ProviderCapabilities): strin
 }
 
 function withResolvedDefault(capabilities: ProviderCapabilities): ProviderCapabilities {
-  return { ...capabilities, defaultPermissionMode: resolveDefaultPermissionMode(capabilities) };
+  const userId = getRequestRuntimeContext()?.userId;
+  const scoped = OPEN_REGISTRATION && (!userId || !isPlatformOwnerWebUser(Number(userId)));
+  const permissionModes = scoped
+    ? capabilities.permissionModes.filter((mode) => mode !== 'bypassPermissions')
+    : capabilities.permissionModes;
+  const requestedDefault = resolveDefaultPermissionMode(capabilities);
+  const nativeCodex = capabilities.provider === 'codex' && process.env.CLOUDUI_CODEX_TRANSPORT === 'app-server';
+  return {
+    ...capabilities,
+    permissionModes: nativeCodex ? [...permissionModes, 'plan'] : permissionModes,
+    supportsSteer: nativeCodex || capabilities.supportsSteer,
+    supportsPermissionRequests: (nativeCodex && !scoped) || capabilities.supportsPermissionRequests,
+    defaultPermissionMode: permissionModes.includes(requestedDefault) ? requestedDefault : capabilities.defaultPermissionMode,
+  };
 }
 
 /**
- * Application service exposing the provider capability matrix.
+ * Capability contract consumed by provider routes and the WebSocket dispatcher.
  */
 export const providerCapabilitiesService = {
+  resolvePermissionMode(provider: LLMProvider, requested: unknown, workspaceRoot: string | null): string {
+    const { permissionModes, defaultPermissionMode } = PROVIDER_CAPABILITIES[provider];
+    if (requested === 'plan' && provider === 'codex' && process.env.CLOUDUI_CODEX_TRANSPORT === 'app-server') return 'plan';
+    if (typeof requested !== 'string' || !permissionModes.includes(requested)) return defaultPermissionMode;
+    if (workspaceRoot && requested === 'bypassPermissions') return defaultPermissionMode;
+    return requested;
+  },
   getProviderCapabilities(provider: LLMProvider): ProviderCapabilities {
     return withResolvedDefault(PROVIDER_CAPABILITIES[provider]);
   },

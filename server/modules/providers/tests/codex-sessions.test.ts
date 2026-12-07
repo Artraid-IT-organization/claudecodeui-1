@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 
-import { chatMessagesDb, closeConnection, initializeDatabase, sessionsDb } from '@/modules/database/index.js';
+import { chatMessagesDb, chatRunsDb, closeConnection, initializeDatabase, sessionsDb } from '@/modules/database/index.js';
 import { CodexSessionSynchronizer } from '@/modules/providers/list/codex/codex-session-synchronizer.provider.js';
 import { CodexSessionsProvider } from '@/modules/providers/list/codex/codex-sessions.provider.js';
 
@@ -418,6 +418,78 @@ test('Codex history restores accepted prompts missing from the transcript (chat_
     });
   } finally {
     restoreHomeDir();
+    await rm(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test('a Codex rollout image triple is projected as one accepted user message', async () => {
+  const tempRoot = await mkdtemp(path.join(os.tmpdir(), 'codex-image-turn-'));
+  try {
+    await withIsolatedDatabase(async () => {
+      const transcriptPath = path.join(tempRoot, 'rollout-image-turn.jsonl');
+      const sessionId = sessionsDb.createSession('native-image', 'codex', tempRoot, 'test', undefined, undefined, transcriptPath);
+      chatRunsDb.begin({ runId: 'image-run', sessionId, provider: 'codex', pending: null });
+      const text = 'Сравни данные. Пример <image> относится к статье.';
+      chatMessagesDb.recordUserMessage({
+        clientMessageId: 'image-user-message', sessionId, runId: 'image-run', provider: 'codex', content: text,
+      });
+      const image = 'data:image/png;base64,aW1hZ2U=';
+      const timestamp = new Date().toISOString();
+      await writeFile(transcriptPath, [
+        { timestamp, type: 'event_msg', payload: { type: 'task_started', turn_id: 'image-turn' } },
+        { timestamp, type: 'response_item', payload: { type: 'message', role: 'user', content: [
+          { type: 'input_text', text: '<image name=[Image #1] path=/fixture/upload.png>' },
+          { type: 'input_image', image_url: image },
+          { type: 'input_text', text: '</image>' },
+          { type: 'input_text', text: text.trim() + '\n' },
+        ] } },
+        { timestamp, type: 'response_item', payload: { type: 'message', role: 'assistant', content: [
+          { type: 'output_text', text: 'Описание.' },
+        ] } },
+      ].map((line) => JSON.stringify(line)).join('\n') + '\n');
+      chatRunsDb.finish('image-run', { status: 'completed' });
+
+      const provider = new CodexSessionsProvider();
+      const first = (await provider.fetchHistory(sessionId)).messages;
+      const second = (await provider.fetchHistory(sessionId)).messages;
+      const visible = first.filter((message) => message.role === 'user');
+      assert.equal(visible.length, 1);
+      assert.equal(visible[0].id, 'codex-turn-image-turn');
+      assert.equal(visible[0].clientMessageId, 'image-user-message');
+      assert.equal(visible[0].content, text);
+      assert.deepEqual(visible[0].images, [{ data: image }]);
+      assert.deepEqual(first.map((message) => message.id), second.map((message) => message.id));
+    });
+  } finally {
+    await rm(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test('Codex history keeps stable pages across concurrent requests and invalidates on append', async (t) => {
+  const tempRoot = await mkdtemp(path.join(os.tmpdir(), 'codex-history-page-'));
+  try {
+    await withIsolatedDatabase(async () => {
+      const transcriptPath = path.join(tempRoot, 'rollout-page.jsonl');
+      const sessionId = sessionsDb.createSession('native-page', 'codex', tempRoot, 'test', undefined, undefined, transcriptPath);
+      const entry = (index: number) => JSON.stringify({
+        timestamp: new Date(Date.UTC(2026, 11, 7) + index * 1000).toISOString(),
+        type: 'response_item',
+        payload: { role: 'assistant', type: 'message', content: [{ type: 'output_text', text: `Answer ${index}` }] },
+      });
+      await writeFile(transcriptPath, Array.from({ length: 2000 }, (_, index) => entry(index)).join('\n') + '\n');
+      const provider = new CodexSessionsProvider();
+      const started = performance.now();
+      const pages = await Promise.all(Array.from({ length: 20 }, () => provider.fetchHistory(sessionId, { limit: 20 })));
+      t.diagnostic(`20 concurrent pages from 2000 entries: ${Math.round(performance.now() - started)} ms on the test host`);
+      assert.equal(pages[0].total, 2000);
+      assert.equal(pages[0].messages.length, 20);
+      assert.ok(pages.every((page) => page.messages.every((message, index) => message.id === pages[0].messages[index].id)));
+      await writeFile(transcriptPath, entry(2000) + '\n', { flag: 'a' });
+      const newTail = await provider.fetchHistory(sessionId, { limit: 20 });
+      assert.equal(newTail.total, 2001);
+      assert.equal(newTail.messages.at(-1)?.content, 'Answer 2000');
+    });
+  } finally {
     await rm(tempRoot, { recursive: true, force: true });
   }
 });

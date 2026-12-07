@@ -437,9 +437,22 @@ export const chatMessageQueueDb = {
       .run(sessionId, id);
   },
 
-  clear(sessionId: string): void {
+  /** WebSocket cancellation removes only rows that are still available to edit. */
+  removeUnclaimed(sessionId: string, id?: string): StoredQueuedChatMessage[] {
     ensureTable();
-    getConnection().prepare('DELETE FROM chat_message_queue WHERE session_id = ?').run(sessionId);
+    const db = getConnection();
+    const rows = id === undefined
+      ? db.prepare('DELETE FROM chat_message_queue WHERE session_id = ? AND claimed_at IS NULL RETURNING *').all(sessionId)
+      : db.prepare('DELETE FROM chat_message_queue WHERE session_id = ? AND claimed_at IS NULL AND id = ? RETURNING *').all(sessionId, id);
+    return (rows as QueueRow[]).map(toQueuedMessage);
+  },
+
+  /** WebSocket recognizes a write-ahead send after a crash before its receipt was saved. */
+  hasForSession(sessionId: string, id: string): boolean {
+    ensureTable();
+    return Boolean(getConnection().prepare(
+      'SELECT 1 FROM chat_message_queue WHERE session_id = ? AND id = ?',
+    ).get(sessionId, id));
   },
 
   /** Переставляет очередь в присланный порядок; не названные строки остаются в хвосте. */

@@ -235,12 +235,15 @@ test('завершившийся во время простоя сайта Codex
     }));
 
     const mappings: string[] = [];
+    const outcomes: string[] = [];
     const adopted = adoptSurvivors({
       pollMs: 0,
       onProviderSession: (appSessionId: string, nativeId: string) => mappings.push(`${appSessionId}:${nativeId}`),
+      onGone: (_id: string, _provider: string, outcome: string) => outcomes.push(outcome),
     });
     assert.deepEqual(adopted, []);
     assert.deepEqual(mappings, ['finished-app-id:finished-native-id']);
+    assert.deepEqual(outcomes, ['completed']);
     assert.deepEqual(await readdir(dir), ['finished-codex.jsonl']);
   });
 });
@@ -334,5 +337,18 @@ test('переживший агент: этап известен сразу по
     } finally {
       await rm(configDir, { recursive: true, force: true });
     }
+  });
+});
+
+test('a finished worker without a provider terminal record has an unknown outcome', async () => {
+  await withLiveDir(async (dir) => {
+    const eventPath = path.join(dir, 'unknown-codex.jsonl');
+    const pid = 999_999_999;
+    await writeFile(eventPath, line({ type: 'turn.started' }) + line({ type: 'worker.completed', exitCode: 0 }));
+    await writeFile(path.join(dir, `${pid}.json`), JSON.stringify({ pid, provider: 'codex', appSessionId: 'unknown', eventPath }));
+    const outcomes: string[] = [];
+    adoptSurvivors({ pollMs: 0, onGone: (_, _provider, result) => outcomes.push(result) });
+    adoptSurvivors({ pollMs: 0, onGone: (_, _provider, result) => outcomes.push(result) });
+    assert.deepEqual(outcomes, ['unknown']);
   });
 });

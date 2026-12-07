@@ -16,16 +16,47 @@ import {
 
 const PROVIDER = 'codex';
 
-type CodexHistoryResult =
-  | AnyRecord[]
-  | {
-      messages?: AnyRecord[];
-      total?: number;
-      hasMore?: boolean;
-      offset?: number;
-      limit?: number | null;
-      tokenUsage?: unknown;
-    };
+type CodexHistoryResult = {
+  messages: AnyRecord[];
+  tokenUsage?: AnyRecord | null;
+};
+
+const transcriptReads = new Map<string, { signature: string; bytes: number; read: Promise<CodexHistoryResult> }>();
+const MAX_CACHED_TRANSCRIPT_BYTES = 8 * 1024 * 1024;
+const MAX_CACHED_SINGLE_TRANSCRIPT_BYTES = 2 * 1024 * 1024;
+const MAX_CACHED_TRANSCRIPTS = 32;
+
+async function loadCodexTranscript(sessionId: string): Promise<CodexHistoryResult> {
+  const transcript = sessionsDb.getSessionById(sessionId)?.jsonl_path;
+  if (!transcript) return { messages: [] };
+
+  const file = await fsSync.promises.stat(transcript);
+  const signature = JSON.stringify([transcript, file.ino, file.size, file.mtimeMs, file.ctimeMs]);
+  const cached = transcriptReads.get(sessionId);
+  transcriptReads.delete(sessionId);
+  if (cached?.signature === signature) {
+    transcriptReads.set(sessionId, cached);
+    return cached.read;
+  }
+
+  const read = getCodexSessionMessages(sessionId, transcript);
+  const entry = { signature, bytes: file.size, read };
+  transcriptReads.set(sessionId, entry);
+  const remove = () => {
+    if (transcriptReads.get(sessionId) === entry) transcriptReads.delete(sessionId);
+  };
+  void read.then(() => {
+    if (file.size > MAX_CACHED_SINGLE_TRANSCRIPT_BYTES) remove();
+  }, remove);
+  let bytes = Array.from(transcriptReads.values()).reduce((sum, value) => sum + value.bytes, 0);
+  for (const [key, value] of transcriptReads) {
+    if (transcriptReads.size <= MAX_CACHED_TRANSCRIPTS && bytes <= MAX_CACHED_TRANSCRIPT_BYTES) break;
+    if (key === sessionId) break;
+    transcriptReads.delete(key);
+    bytes -= value.bytes;
+  }
+  return read;
+}
 
 function isVisibleCodexUserMessage(payload: AnyRecord | null | undefined): boolean {
   if (!payload || payload.type !== 'user_message') {
@@ -36,7 +67,11 @@ function isVisibleCodexUserMessage(payload: AnyRecord | null | undefined): boole
     return false;
   }
 
-  return typeof payload.message === 'string' && payload.message.trim().length > 0;
+  return typeof payload.message === 'string' && (
+    payload.message.trim().length > 0
+    || (Array.isArray(payload.images) && payload.images.length > 0)
+    || (Array.isArray(payload.local_images) && payload.local_images.length > 0)
+  );
 }
 
 /**
@@ -80,18 +115,22 @@ function extractCodexVisibleUserText(content: unknown): string | null {
   }
 
   const parts: string[] = [];
-  for (const item of content) {
-    if (!item || typeof item !== 'object') {
+  for (let index = 0; index < content.length; index += 1) {
+    const record = readObjectRecord(content[index]);
+    if (record?.type !== 'input_text' || typeof record.text !== 'string') continue;
+    // The CLI emits these triples for local images. Only remove a wrapper
+    // with a real adjacent image block and its matching closing part.
+    const image = readObjectRecord(content[index + 1]);
+    const closing = readObjectRecord(content[index + 2]);
+    if (
+      /^<image name=\[Image #\d+\] path=[^\n]+>$/u.test(record.text.trim())
+      && (image?.type === 'input_image' || image?.type === 'local_image')
+      && closing?.type === 'input_text' && typeof closing.text === 'string' && closing.text.trim() === '</image>'
+    ) {
+      index += 2;
       continue;
     }
-    const record = item as AnyRecord;
-    if (record.type !== 'input_text' || typeof record.text !== 'string') {
-      continue;
-    }
-    if (isCodexInjectedUserText(record.text)) {
-      continue;
-    }
-    parts.push(record.text);
+    if (!isCodexInjectedUserText(record.text)) parts.push(record.text);
   }
 
   const text = parts.join('\n').trim();
@@ -341,19 +380,8 @@ function readNonEmptyString(value: unknown): string | undefined {
   return typeof value === 'string' && value.length > 0 ? value : undefined;
 }
 
-async function getCodexSessionMessages(
-  sessionId: string,
-  limit: number | null = null,
-  offset = 0,
-): Promise<CodexHistoryResult> {
+async function getCodexSessionMessages(sessionId: string, sessionFilePath: string): Promise<CodexHistoryResult> {
   try {
-    const sessionFilePath = sessionsDb.getSessionById(sessionId)?.jsonl_path;
-
-    if (!sessionFilePath) {
-      console.warn(`Codex session file not found for session ${sessionId}`);
-      return { messages: [], total: 0, hasMore: false };
-    }
-
     const messages: AnyRecord[] = [];
     let tokenUsage: AnyRecord | null = null;
     const ignoredToolCallIds = new Set<string>();
@@ -366,9 +394,12 @@ async function getCodexSessionMessages(
     const subagentsByPath = new Map<string, CodexSubagentRecord>();
     // Уже отданные тексты пользовательских сообщений: response_item-копия
     // промпта в старом формате дублирует event_msg/user_message.
-    const recentUserTexts = new Map<string, { kind: 'event' | 'response'; at: number; turnId: string | null }>();
+    const recentUserTexts = new Map<string, { kind: 'event' | 'response'; at: number; turnId: string | null; index: number }>();
     let turnId: string | null = null;
     let firstUserInTurn = true;
+    let turnStartedAt: string | null = null;
+    let lineNumber = 0;
+    let taggedMessageCount = 0;
     const fileStream = fsSync.createReadStream(sessionFilePath);
     const rl = readline.createInterface({
       input: fileStream,
@@ -376,6 +407,7 @@ async function getCodexSessionMessages(
     });
 
     for await (const line of rl) {
+      lineNumber += 1;
       if (!line.trim()) {
         continue;
       }
@@ -402,10 +434,12 @@ async function getCodexSessionMessages(
 
         if (entry.type === 'event_msg' && entry.payload?.type === 'task_started') {
           turnId = readNonEmptyString(entry.payload.turn_id) ?? null;
+          turnStartedAt = entry.timestamp;
           firstUserInTurn = true;
         } else if (entry.type === 'turn_context' && typeof entry.payload?.turn_id === 'string'
           && entry.payload.turn_id !== turnId) {
           turnId = entry.payload.turn_id;
+          turnStartedAt = entry.timestamp;
           firstUserInTurn = true;
         }
 
@@ -414,8 +448,10 @@ async function getCodexSessionMessages(
           && entry.payload?.type === 'message' && entry.payload.role === 'user';
         const userText = userEvent ? String(entry.payload.message)
           : responseUser ? extractCodexVisibleUserText(entry.payload.content) : null;
-        if (userText) {
-          const key = userText.trim();
+        const images = userEvent ? extractCodexUserImages(entry.payload as AnyRecord)
+          : responseUser ? extractCodexResponseItemUserImages(entry.payload.content) : undefined;
+        if (userText || images?.length) {
+          const key = userText?.trim() ?? '';
           const reported = recentUserTexts.get(key);
           const at = Date.parse(entry.timestamp);
           const kind = userEvent ? 'event' : 'response';
@@ -423,23 +459,25 @@ async function getCodexSessionMessages(
             && (!Number.isFinite(at) || !Number.isFinite(reported.at)
               || Math.abs(at - reported.at) <= CODEX_USER_MESSAGE_DEDUPE_MS);
           if (dualWrite) {
+            if (images?.length && !messages[reported.index].images?.length) messages[reported.index].images = images;
             recentUserTexts.delete(key);
           } else {
             messages.push({
               type: 'user',
               uuid: firstUserInTurn && turnId ? `codex-turn-${turnId}` : undefined,
               timestamp: entry.timestamp,
-              message: { role: 'user', content: userText },
-              images: userEvent ? extractCodexUserImages(entry.payload as AnyRecord)
-                : extractCodexResponseItemUserImages(entry.payload.content),
+              message: { role: 'user', content: userText ?? '' },
+              nativeTurnStartedAt: firstUserInTurn && turnId ? turnStartedAt : undefined,
+              images,
             });
             firstUserInTurn = false;
-            recentUserTexts.set(key, { kind, at, turnId });
+            recentUserTexts.set(key, { kind, at, turnId, index: messages.length - 1 });
           }
         }
 
         if (entry.type === 'event_msg' && (entry.payload?.type === 'task_complete' || entry.payload?.type === 'turn_aborted')) {
           turnId = null;
+          turnStartedAt = null;
           firstUserInTurn = true;
         }
 
@@ -730,62 +768,86 @@ async function getCodexSessionMessages(
         }
       } catch {
         // Skip malformed lines.
+      } finally {
+        for (let index = taggedMessageCount; index < messages.length; index += 1) {
+          messages[index].uuid ??= `codex-rollout:${sessionId}:${lineNumber}:${index - taggedMessageCount}`;
+        }
+        taggedMessageCount = messages.length;
       }
     }
 
     messages.sort(
       (a, b) => new Date(a.timestamp || 0).getTime() - new Date(b.timestamp || 0).getTime(),
     );
-    const total = messages.length;
-
-    if (limit !== null) {
-      const startIndex = Math.max(0, total - offset - limit);
-      const endIndex = total - offset;
-      const paginatedMessages = messages.slice(startIndex, endIndex);
-      const hasMore = startIndex > 0;
-
-      return {
-        messages: paginatedMessages,
-        total,
-        hasMore,
-        offset,
-        limit,
-        tokenUsage,
-      };
-    }
-
     return { messages, tokenUsage };
   } catch (error) {
-    console.error(`Error reading Codex session messages for ${sessionId}:`, error);
-    return { messages: [], total: 0, hasMore: false };
+    throw new Error('Unable to read the Codex transcript', { cause: error });
   }
 }
 
 /**
- * Подмешивает в историю промпты из chat_messages, которых транскрипт
- * провайдера не содержит (SDK 0.172 до фикса парсера; ран, упавший до записи
- * rollout). Дефицит считается ПО ТЕКСТУ: у каждого текста добавляем
- * (принято платформой − уже есть в транскрипте), поэтому легитимные
- * одинаковые сообщения сохраняются, а технического дубля нет — источник
- * копии журнал принятых, а не схожесть строк.
+ * Correlates new Codex messages with the only native turn that began during
+ * their dispatched run. Legacy rows without an unambiguous run window retain
+ * text-based recovery, so upgrades cannot erase native-only history.
  */
 function mergeStoredUserMessages(sessionId: string, normalized: NormalizedMessage[]): void {
   const stored = chatMessagesDb.listUserMessages(sessionId);
-  if (stored.length === 0) {
-    return;
+  if (stored.length === 0) return;
+
+  const nativeTurns = normalized
+    .filter((message) => message.role === 'user' && typeof message.nativeTurnStartedAt === 'string')
+    .map((message) => ({ message, at: Date.parse(String(message.nativeTurnStartedAt)) }))
+    .filter(({ at }) => Number.isFinite(at))
+    .sort((left, right) => left.at - right.at);
+  const matches = new Map<NormalizedMessage, typeof stored>();
+  const exactTurns = new Map(nativeTurns.map(({ message }) => [message.id, message]));
+  for (const row of stored) {
+    if (row.nativeTurnId) {
+      const exact = exactTurns.get(`codex-turn-${row.nativeTurnId}`);
+      if (exact) matches.set(exact, [...(matches.get(exact) ?? []), row]);
+      continue;
+    }
+    if (!row.runStartedAt || row.dispatchStarted === false) continue;
+    const since = Date.parse(row.runStartedAt);
+    const until = row.runFinishedAt ? Date.parse(row.runFinishedAt) : Infinity;
+    let start = 0;
+    let end = nativeTurns.length;
+    while (start < end) {
+      const middle = Math.floor((start + end) / 2);
+      if (nativeTurns[middle].at < since) start = middle + 1;
+      else end = middle;
+    }
+    const first = nativeTurns[start];
+    const second = nativeTurns[start + 1];
+    if (!first || first.at > until || (second && second.at <= until)) {
+      continue;
+    }
+    matches.set(first.message, [...(matches.get(first.message) ?? []), row]);
+  }
+
+  const matched = new Set<string>();
+  for (const [candidate, rows] of matches) {
+    if (rows.length !== 1) continue;
+    const [row] = rows;
+    candidate.clientMessageId = row.messageKey.slice(2);
+    candidate.content = row.content ?? candidate.content;
+    candidate.images = row.images?.length ? row.images : candidate.images;
+    candidate.files = row.files?.length ? row.files : candidate.files;
+    matched.add(row.messageKey);
   }
 
   const transcriptCounts = new Map<string, number>();
   for (const msg of normalized) {
-    if (msg.role === 'user' && typeof msg.content === 'string') {
+    if (msg.role === 'user' && !msg.clientMessageId && typeof msg.content === 'string') {
       transcriptCounts.set(msg.content, (transcriptCounts.get(msg.content) ?? 0) + 1);
     }
   }
 
   const storedByText = new Map<string, typeof stored>();
   for (const row of stored) {
+    if (matched.has(row.messageKey)) continue;
     const text = row.content ?? '';
-    if (!text.trim()) {
+    if (!text.trim() && !row.images?.length && !row.files?.length) {
       continue;
     }
     const list = storedByText.get(text) ?? [];
@@ -807,6 +869,9 @@ function mergeStoredUserMessages(sessionId: string, normalized: NormalizedMessag
         kind: 'text',
         role: 'user',
         content: text,
+        clientMessageId: row.messageKey.slice(2),
+        images: row.images,
+        files: row.files,
       }));
     }
   }
@@ -892,6 +957,7 @@ export class CodexSessionsProvider implements IProviderSessions {
         content: parsedFiles.text,
         images: rawImages,
         files,
+        nativeTurnStartedAt: raw.nativeTurnStartedAt,
       })];
     }
 
@@ -1159,15 +1225,14 @@ export class CodexSessionsProvider implements IProviderSessions {
     try {
       // Load full history first so `total` reflects frontend-normalized messages,
       // not raw JSONL records.
-      result = await getCodexSessionMessages(sessionId, null, 0);
+      result = await loadCodexTranscript(sessionId);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       console.warn(`[CodexProvider] Failed to load session ${sessionId}:`, message);
       return { messages: [], total: 0, hasMore: false, offset: 0, limit: null };
     }
 
-    const rawMessages = Array.isArray(result) ? result : (result.messages || []);
-    const tokenUsage = Array.isArray(result) ? undefined : result.tokenUsage;
+    const { messages: rawMessages, tokenUsage } = result;
 
     const normalized: NormalizedMessage[] = [];
     for (const raw of rawMessages) {

@@ -144,6 +144,7 @@ interface UseChatComposerStateArgs {
   tokenBudget: Record<string, unknown> | null;
   sendMessage: (message: unknown) => void;
   sendByCtrlEnter?: boolean;
+  supportsSteer?: boolean;
   /** Растёт на каждое нажатие «Новый сеанс»: новый чат всегда открывается с пустым полем. */
   newSessionTrigger?: number;
   /** Открыть новый пустой чат в папке — для «Продолжить в новом чате». */
@@ -284,6 +285,10 @@ const createSessionForPendingSend = async (
         provider: record.provider,
         projectPath: record.projectPath,
         initialMessage: record.content,
+        initialSend: {
+          clientMessageId: record.id,
+          options: { ...record.options, attachments: record.attachments },
+        },
       }),
     });
     if (!response.ok) {
@@ -447,6 +452,7 @@ export function useChatComposerState({
   tokenBudget,
   sendMessage,
   sendByCtrlEnter,
+  supportsSteer = false,
   newSessionTrigger,
   onStartNewChat,
   onSessionProcessing,
@@ -2194,7 +2200,7 @@ export function useChatComposerState({
           event.preventDefault();
           // Во время ответа Ctrl/Cmd+Enter — «отправить сейчас», как в Claude
           // Code. Кто отправляет по Ctrl+Enter всегда, тому сочетание не меняем.
-          sendNowRequestedRef.current = isLoading && !sendByCtrlEnter && provider === 'claude';
+          sendNowRequestedRef.current = isLoading && !sendByCtrlEnter && supportsSteer;
           handleSubmit(event);
         } else if (
           !event.shiftKey &&
@@ -2214,8 +2220,8 @@ export function useChatComposerState({
       handleFileMentionsKeyDown,
       handleSubmit,
       isLoading,
-      provider,
       sendByCtrlEnter,
+      supportsSteer,
       showCommandMenu,
       showFileDropdown,
     ],
@@ -2292,6 +2298,7 @@ export function useChatComposerState({
       validIds.forEach((requestId) => {
         sendMessage({
           type: 'chat.permission-response',
+          sessionId: sessionKey,
           requestId,
           allow: Boolean(decision?.allow),
           updatedInput: decision?.updatedInput,
@@ -2304,7 +2311,7 @@ export function useChatComposerState({
         previous.filter((request) => !validIds.includes(request.requestId)),
       );
     },
-    [sendMessage, setPendingPermissionRequests],
+    [sendMessage, setPendingPermissionRequests, sessionKey],
   );
 
   const [isInputFocused, setIsInputFocused] = useState(false);

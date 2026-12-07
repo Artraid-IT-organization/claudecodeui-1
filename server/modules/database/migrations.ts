@@ -759,6 +759,7 @@ const addPendingFirstMessageColumn = (db: Database): void => {
   }
   const columnNames = getTableInfo(db, 'sessions').map((column) => column.name);
   addColumnToTableIfNotExists(db, 'sessions', columnNames, 'pending_first_message', 'TEXT');
+  addColumnToTableIfNotExists(db, 'sessions', columnNames, 'pending_first_send', 'TEXT');
 };
 
 export const runMigrations = (db: Database) => {

@@ -19,6 +19,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
+import { parseChatClientMessageId } from '@/shared/utils.js';
+
 /** Сколько помнить принятое сообщение. Повтор позже этого срока — уже новое сообщение. */
 const LEDGER_TTL_MS = 6 * 60 * 60 * 1000;
 
@@ -77,11 +79,7 @@ function persist(map: Map<string, number>): void {
 
 /** Номер сообщения от телефона; всё непохожее на номер отбрасывается. */
 export function readClientMessageId(data: Record<string, unknown>): string | null {
-  const value = data.clientMessageId;
-  if (typeof value !== 'string') {
-    return null;
-  }
-  return /^[A-Za-z0-9_-]{8,100}$/.test(value) ? value : null;
+  return parseChatClientMessageId(data.clientMessageId);
 }
 
 export function hasAcceptedSend(sessionId: string, clientMessageId: string): boolean {

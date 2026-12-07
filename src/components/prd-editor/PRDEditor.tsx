@@ -23,7 +23,6 @@ type PRDEditorProps = {
 export default function PRDEditor({
   file,
   onClose,
-  projectPath,
   project,
   initialContent = '',
   isNewFile = false,
@@ -32,12 +31,11 @@ export default function PRDEditor({
   const [showOverwriteConfirm, setShowOverwriteConfirm] = useState<boolean>(false);
   const [overwriteFileName, setOverwriteFileName] = useState<string>('');
 
-  const { content, setContent, fileName, setFileName, loading, loadError } = usePrdDocument({
+  const { content, setContent, fileName, setFileName, loading, loadError, canSave } = usePrdDocument({
     file,
     isNewFile,
     initialContent,
-    projectPath,
-  });
+    });
 
   // PRD hooks are now addressed by DB `projectId`; the backend resolves the
   // `.taskmaster/docs` folder from the `projects` table.
@@ -73,6 +71,7 @@ export default function PRDEditor({
 
   const handleSave = useCallback(
     async (allowOverwrite = false) => {
+      if (!canSave) return;
       const result = await savePrd({
         content,
         fileName,
@@ -89,7 +88,7 @@ export default function PRDEditor({
         alert(result.message);
       }
     },
-    [content, fileName, savePrd],
+    [canSave, content, fileName, savePrd],
   );
 
   const confirmOverwrite = useCallback(async () => {
@@ -108,6 +107,20 @@ export default function PRDEditor({
     return <PrdEditorLoadingState />;
   }
 
+  if (loadError) {
+    return (
+      <div className="fixed inset-0 z-[200] grid place-items-center bg-black/50 p-4">
+        <div className="w-full max-w-md rounded-lg border border-border bg-background p-5" role="alert">
+          <p className="text-sm font-medium">Unable to load the PRD.</p>
+          <p className="mt-1 text-sm text-muted-foreground">{loadError}</p>
+          <button type="button" className="mt-4 rounded-md bg-muted px-3 py-1.5 text-sm" onClick={onClose}>
+            Close
+          </button>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <>
       <PrdEditorWorkspace
@@ -123,7 +136,6 @@ export default function PRDEditor({
         }}
         onDownload={handleDownload}
         onClose={onClose}
-        loadError={loadError}
       />
 
       <OverwriteConfirmModal

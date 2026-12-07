@@ -32,6 +32,13 @@ import type {
   WorkspacePathValidationResult,
 } from '@/shared/types.js';
 
+//----------------- CHAT DELIVERY UTILITIES ------------
+
+/** HTTP session creation and WebSocket delivery accept the same opaque client message IDs. */
+export function parseChatClientMessageId(value: unknown): string | null {
+  return typeof value === 'string' && /^[A-Za-z0-9_-]{8,100}$/.test(value) ? value : null;
+}
+
 //----------------- ENVIRONMENT UTILITIES ------------
 /**
  * Indicates whether the backend is running in hosted Platform mode rather than
@@ -594,6 +601,7 @@ export function createCompleteMessage(opts: {
   actualSessionId?: string | null;
   exitCode?: number | null;
   aborted?: boolean;
+  terminalStatus?: NormalizedMessage['terminalStatus'];
 }): NormalizedMessage {
   const exitCode = typeof opts.exitCode === 'number' ? opts.exitCode : 1;
   const aborted = Boolean(opts.aborted);
@@ -606,6 +614,7 @@ export function createCompleteMessage(opts: {
     exitCode,
     success: exitCode === 0 && !aborted,
     aborted,
+    ...(opts.terminalStatus ? { terminalStatus: opts.terminalStatus } : {}),
   });
 }
 

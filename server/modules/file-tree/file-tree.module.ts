@@ -14,7 +14,8 @@ import type {
   FileTreeProjectGateway,
   FileTreeWorkspaceGateway,
 } from '@/shared/types.js';
-import { getWorkspacesRoot, validateWorkspacePath } from '@/shared/utils.js';
+import { getRequestRuntimeContext } from '@/shared/request-context.js';
+import { getWorkspacesRoot, isPlatformOwnerWebUser, validateWorkspacePath } from '@/shared/utils.js';
 
 const MAXIMUM_UPLOAD_SIZE_MEGABYTES = 200;
 const MAXIMUM_UPLOAD_SIZE_BYTES = MAXIMUM_UPLOAD_SIZE_MEGABYTES * 1024 * 1024;
@@ -62,7 +63,13 @@ const fileTreeFileSystem: FileTreeFileSystem = {
  * only the narrow project-path lookup contract.
  */
 const fileTreeProjects: FileTreeProjectGateway = {
-  getProjectPathById: (projectId) => projectsDb.getProjectPathById(projectId),
+  getProjectPathById: (projectId) => {
+    const root = projectsDb.getProjectPathById(projectId);
+    const actor = getRequestRuntimeContext();
+    const scope = actor?.workspaceRoot;
+    if (!root || !scope || (actor.userId != null && isPlatformOwnerWebUser(Number(actor.userId)))) return root;
+    return projectsDb.isProjectPathInScope(root, scope) ? root : null;
+  },
 };
 
 /**

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { api } from '../../../utils/api';
 import { PRD_TEMPLATE } from '../constants';
 import type { PrdFile } from '../types';
@@ -8,126 +8,70 @@ type UsePrdDocumentArgs = {
   file?: PrdFile | null;
   isNewFile: boolean;
   initialContent: string;
-  projectPath?: string;
 };
 
-type UsePrdDocumentResult = {
-  content: string;
-  setContent: (nextContent: string) => void;
-  fileName: string;
-  setFileName: (nextFileName: string) => void;
-  loading: boolean;
-  loadError: string | null;
-};
+type PrdDocument =
+  | { target: object; kind: 'ready'; content: string; name: string }
+  | { target: object; kind: 'failed'; message: string };
 
-export function usePrdDocument({
-  file,
-  isNewFile,
-  initialContent,
-  projectPath,
-}: UsePrdDocumentArgs): UsePrdDocumentResult {
-  const [content, setContent] = useState<string>(initialContent || '');
-  const [fileName, setFileNameState] = useState<string>('');
-  const [loading, setLoading] = useState<boolean>(!isNewFile);
-  const [loadError, setLoadError] = useState<string | null>(null);
-
-  const setFileName = useCallback((nextFileName: string) => {
-    setFileNameState(sanitizeFileName(nextFileName));
-  }, []);
+export function usePrdDocument({ file, isNewFile, initialContent }: UsePrdDocumentArgs) {
+  const [result, setResult] = useState<PrdDocument | null>(null);
+  const name = file?.name;
+  const projectId = file?.projectId;
+  const path = file?.path;
+  const suppliedContent = file?.content;
+  const target = useMemo(() => ({ name, projectId, path, suppliedContent, isNewFile, initialContent }),
+    [name, projectId, path, suppliedContent, isNewFile, initialContent]);
+  const current = result?.target === target ? result : null;
 
   useEffect(() => {
-    let isMounted = true;
-
+    const controller = new AbortController();
     const initialize = async () => {
-      const defaultName = file?.name
-        ? stripPrdExtension(file.name)
-        : createDefaultPrdName(new Date());
-
-      if (isMounted) {
-        setFileNameState(defaultName);
-      }
-
-      // Loading precedence:
-      // 1) new file -> initial content or template
-      // 2) provided content -> use it directly
-      // 3) legacy file path -> fetch from API
-      if (isNewFile) {
-        if (!isMounted) {
-          return;
-        }
-
-        setContent(initialContent || PRD_TEMPLATE);
-        setLoadError(null);
-        setLoading(false);
-        return;
-      }
-
-      if (file?.content) {
-        if (!isMounted) {
-          return;
-        }
-
-        setContent(file.content);
-        setLoadError(null);
-        setLoading(false);
-        return;
-      }
-
-      if (!file?.projectId || !file?.path) {
-        if (!isMounted) {
-          return;
-        }
-
-        setContent(initialContent || PRD_TEMPLATE);
-        setLoadError(null);
-        setLoading(false);
-        return;
-      }
-
+      const name = target.name ? stripPrdExtension(target.name) : createDefaultPrdName(new Date());
       try {
-        setLoading(true);
-
-        // readFile uses the DB projectId to resolve the project's path server-side.
-        const response = await api.readFile(file.projectId, file.path);
-        if (!response.ok) {
-          throw new Error(`Failed to load file: ${response.status} ${response.statusText}`);
-        }
-
-        const data = (await response.json()) as { content?: string };
-        if (!isMounted) {
+        if (target.isNewFile) {
+          setResult({ target, kind: 'ready', name, content: target.initialContent || PRD_TEMPLATE });
           return;
         }
-
-        setContent(data.content || PRD_TEMPLATE);
-        setLoadError(null);
+        if (typeof target.suppliedContent === 'string') {
+          setResult({ target, kind: 'ready', name, content: target.suppliedContent });
+          return;
+        }
+        if (!target.projectId || !target.path) throw new Error('Missing file location');
+        const response = await api.readFile(target.projectId, target.path, { signal: controller.signal });
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const data = await response.json();
+        if (typeof data.content !== 'string') throw new Error('Invalid file content');
+        if (!controller.signal.aborted) setResult({ target, kind: 'ready', name, content: data.content });
       } catch (error) {
-        const message = error instanceof Error ? error.message : 'Unknown error';
-        if (!isMounted) {
-          return;
-        }
-
-        setContent(initialContent || PRD_TEMPLATE);
-        setLoadError(`Unable to load file content: ${message}`);
-      } finally {
-        if (isMounted) {
-          setLoading(false);
+        if (!controller.signal.aborted) {
+          setResult({ target, kind: 'failed', message: error instanceof Error ? error.message : String(error) });
         }
       }
     };
-
     void initialize();
+    return () => controller.abort();
+  }, [target]);
 
-    return () => {
-      isMounted = false;
-    };
-  }, [file, initialContent, isNewFile, projectPath]);
+  const setContent = useCallback((content: string) => {
+    setResult((previous) => previous?.target === target && previous.kind === 'ready'
+      ? { ...previous, content }
+      : previous);
+  }, [target]);
+
+  const setFileName = useCallback((nextFileName: string) => {
+    setResult((previous) => previous?.target === target && previous.kind === 'ready'
+      ? { ...previous, name: sanitizeFileName(nextFileName) }
+      : previous);
+  }, [target]);
 
   return {
-    content,
+    content: current?.kind === 'ready' ? current.content : '',
+    fileName: current?.kind === 'ready' ? current.name : '',
     setContent,
-    fileName,
     setFileName,
-    loading,
-    loadError,
+    loading: !current,
+    loadError: current?.kind === 'failed' ? current.message : null,
+    canSave: current?.kind === 'ready',
   };
 }
