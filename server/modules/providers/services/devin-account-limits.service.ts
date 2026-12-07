@@ -1,9 +1,11 @@
+import { execFile } from 'node:child_process';
 import path from 'node:path';
 import { readFile, stat } from 'node:fs/promises';
+import { promisify } from 'node:util';
 
 import TOML from '@iarna/toml';
 
-import { getDevinDataDir } from '@/shared/utils.js';
+import { getDevinDataDir, resolveDevinCliCommand } from '@/shared/utils.js';
 
 /**
  * Devin subscription account and its quota windows, read from the same
@@ -53,6 +55,19 @@ const EMPTY: DevinAccountLimits = {
 
 const cacheByDataDir = new Map<string, { key: string; checkedAtMs: number; value: DevinAccountLimits }>();
 const inFlight = new Map<string, Promise<DevinAccountLimits>>();
+
+const execFileAsync = promisify(execFile);
+let versionCheck: { command: string; expiresAt: number; result: Promise<string | null> } | null = null;
+
+function readCliVersion(): Promise<string | null> {
+  const command = resolveDevinCliCommand();
+  if (versionCheck?.command === command && versionCheck.expiresAt > Date.now()) return versionCheck.result;
+  const result = execFileAsync(command, ['--version'], { timeout: 3_000, maxBuffer: 8_192 })
+    .then(({ stdout }) => /^devin(?:-cli)?\s+([0-9]+(?:\.[0-9]+){1,3}(?:[-+][\w.-]+)?)/im.exec(stdout)?.[1] ?? null)
+    .catch(() => null);
+  versionCheck = { command, expiresAt: Date.now() + CACHE_TTL_MS, result };
+  return result;
+}
 
 type DevinCredentials = { apiKey: string; apiServerUrl: string };
 
@@ -198,6 +213,9 @@ export async function readDevinAccountLimits(xdgDataHome?: string | null, refres
 async function queryDevinUsage(dataDir: string): Promise<DevinAccountLimits> {
   const credentials = await readCredentials(dataDir);
   if (!credentials) return { ...EMPTY, error: 'credentials' };
+  // The seat service validates client metadata against the installed CLI version.
+  const version = await readCliVersion();
+  if (!version) return { ...EMPTY, error: 'provider' };
   try {
     const response = await fetch(
       `${credentials.apiServerUrl.replace(/\/+$/, '')}/exa.seat_management_pb.SeatManagementService/GetUserStatus`,
@@ -212,9 +230,9 @@ async function queryDevinUsage(dataDir: string): Promise<DevinAccountLimits> {
           metadata: {
             apiKey: credentials.apiKey,
             ideName: 'devin-cli',
-            ideVersion: '1',
+            ideVersion: version,
             extensionName: 'devin-cli',
-            extensionVersion: '1',
+            extensionVersion: version,
           },
         }),
         redirect: 'error',
