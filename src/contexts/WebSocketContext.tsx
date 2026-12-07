@@ -500,6 +500,18 @@ const useWebSocketProviderState = (): WebSocketContextType => {
             outboxRef.current?.settle(data.clientMessageId);
             return;
           }
+          if ((data.kind === 'chat_queue' || data.kind === 'chat_subscribed') && Array.isArray(data.queue)) {
+            // A durable queue entry is a receipt even if the dedicated ACK was lost.
+            const outbox = outboxRef.current;
+            for (const item of data.queue) {
+              const id = item?.id;
+              if (typeof id !== 'string' || !outbox?.hasForSession(id, data.sessionId)) continue;
+              if (outbox.isWaitingForSlot(id)) {
+                dispatch({ kind: 'chat_send_waiting_done', sessionId: data.sessionId, clientMessageId: id, timestamp: Date.now() });
+              }
+              outbox.settle(id);
+            }
+          }
           if (data.kind === 'protocol_error') {
             // Ответ на нашу пробу связи от сервера без её поддержки — живость
             // уже доказана фактом кадра, а в ленте это была бы лишняя ошибка.
@@ -644,6 +656,9 @@ const useWebSocketProviderState = (): WebSocketContextType => {
       // Сообщение чата не выбрасывается никогда: оно ждёт в очереди, пока
       // сервер не распишется в получении.
       const outbox = outboxRef.current!;
+      if (typeof message.clientMessageId === 'string' && outbox.hasForSession(message.clientMessageId, message.sessionId)) {
+        return;
+      }
       const behindWaiting = outbox.hasWaitingInSession(message.sessionId);
       const entry = outbox.add(message);
       if (behindWaiting) {

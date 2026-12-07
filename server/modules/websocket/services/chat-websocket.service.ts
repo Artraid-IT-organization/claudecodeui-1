@@ -311,6 +311,9 @@ function recordAcceptedUserMessage(input: {
   }
 }
 
+// Auth and active-turn steering can yield before the accepted receipt is written.
+const acceptingChatSends = new Set<string>();
+
 /**
  * Handles `chat.send`: resolves the session row (provider, project path, and
  * provider-native id all come from the database — never from the client),
@@ -337,8 +340,13 @@ async function handleChatSend(
   // Копия уже принятого сообщения: расписка до телефона не дошла, и он
   // отправил его снова. Второй запуск не заводим — только расписываемся ещё
   // раз и подключаем эту связь к идущей работе.
-  if (clientMessageId && hasAcceptedSend(sessionId, clientMessageId)) {
+  if (clientMessageId && (
+    hasAcceptedSend(sessionId, clientMessageId)
+    || chatMessagesDb.hasAcceptedUserMessage(sessionId, clientMessageId)
+    || chatMessageQueueDb.hasForSession(sessionId, clientMessageId)
+  )) {
     console.log(`[Chat] повтор уже принятого сообщения ${clientMessageId} (чат ${sessionId}) — второй запуск не завожу`);
+    sessionsDb.clearPendingFirstMessage(sessionId, clientMessageId);
     if (chatRunRegistry.isProcessing(sessionId)) {
       chatRunRegistry.attachConnection(sessionId, ws);
     }
@@ -352,6 +360,24 @@ async function handleChatSend(
     return;
   }
 
+  const acceptanceKey = clientMessageId ? `${sessionId}:${clientMessageId}` : null;
+  if (acceptanceKey && acceptingChatSends.has(acceptanceKey)) return;
+  if (acceptanceKey) acceptingChatSends.add(acceptanceKey);
+  try {
+    await acceptChatSend(ws, userId, sessionId, clientMessageId, data, dependencies);
+  } finally {
+    if (acceptanceKey) acceptingChatSends.delete(acceptanceKey);
+  }
+}
+
+async function acceptChatSend(
+  ws: WebSocket,
+  userId: string | number | null,
+  sessionId: string,
+  clientMessageId: string | null,
+  data: AnyRecord,
+  dependencies: ChatWebSocketDependencies,
+): Promise<void> {
   const session = sessionsDb.getSessionById(sessionId);
   if (!session) {
     sendProtocolError(
@@ -416,6 +442,16 @@ async function handleChatSend(
         sessionId,
         clientMessageId,
       );
+      return;
+    }
+  }
+
+  if (data.recoverPendingFirstMessage === true) {
+    // A delayed HTTP response is not a new prompt. Recheck after awaiting
+    // provider selection, since a different delivery path may have won.
+    const pending = sessionsDb.getPendingFirstMessage(sessionId);
+    if (!pending || (pending.send && pending.send.clientMessageId !== clientMessageId)) {
+      sendJson(ws, { kind: 'chat_send_ack', sessionId, clientMessageId, duplicate: true, timestamp: new Date().toISOString() });
       return;
     }
   }
@@ -496,7 +532,7 @@ async function handleChatSend(
       return;
     }
     if (steered) {
-      sessionsDb.clearPendingFirstMessage(sessionId);
+      sessionsDb.clearPendingFirstMessage(sessionId, clientMessageId);
       if (clientMessageId) {
         rememberAcceptedSend(sessionId, clientMessageId);
         recordAcceptedUserMessage({ clientMessageId, sessionId, provider, userId, content: command, options: clientOptions });
@@ -524,7 +560,7 @@ async function handleChatSend(
       content: command,
       options: clientOptions,
     });
-    sessionsDb.clearPendingFirstMessage(sessionId);
+    sessionsDb.clearPendingFirstMessage(sessionId, clientMessageId);
     console.log(`[Очередь чата] сообщение ${queueId} ждёт своего хода (чат ${sessionId})`);
     // Копия в собственной истории платформы: сообщение принято — оно в
     // chat_messages даже если ран ещё не начался (и даже если не начнётся).
@@ -577,7 +613,7 @@ async function handleChatSend(
     }
   }
 
-  sessionsDb.clearPendingFirstMessage(sessionId);
+  sessionsDb.clearPendingFirstMessage(sessionId, clientMessageId);
 
   // Расписка в получении — сразу, до обращения к провайдеру, который может
   // думать минуту. Пока её нет, телефон держит сообщение в очереди и

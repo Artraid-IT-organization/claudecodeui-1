@@ -93,20 +93,23 @@ function ChatInterface({
     void (async () => {
       try {
         const response = await authenticatedFetch(
-          `/api/providers/sessions/${encodeURIComponent(rescueSessionId)}/pending-first-message`,
+          `/api/providers/sessions/${encodeURIComponent(rescueSessionId)}/pending-first-message?identity=1`,
         );
         if (!response.ok) return;
         const body = await response.json();
-        const text = typeof body?.data?.pendingFirstMessage === 'string'
-          ? body.data.pendingFirstMessage.trim()
-          : '';
-        if (!text || cancelled) return;
+        const text = body?.data?.pendingFirstMessage;
+        const clientMessageId = body?.data?.clientMessageId;
+        // An older backend may return recovery data without an ID. The
+        // primary browser outbox still delivers it with its original identity.
+        if (typeof text !== 'string' || typeof clientMessageId !== 'string' || cancelled) return;
         sendMessage({
           type: 'chat.send',
           sessionId: rescueSessionId,
           content: text,
-          ...(typeof body?.data?.clientMessageId === 'string' ? { clientMessageId: body.data.clientMessageId } : {}),
-          options: Array.isArray(body?.data?.attachments) ? { attachments: body.data.attachments } : {},
+          clientMessageId,
+          recoverPendingFirstMessage: true,
+          options: body.data.options
+            ?? (Array.isArray(body.data.attachments) ? { attachments: body.data.attachments } : {}),
         });
       } catch {
         // Сеть/таймаут — копия лежит на сервере, спасение повторится при

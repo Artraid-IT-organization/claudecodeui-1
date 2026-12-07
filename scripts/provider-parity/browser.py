@@ -36,12 +36,12 @@ def spare_port():
         return listener.getsockname()[1]
 
 
-def wait_for(condition, timeout=25):
+def wait_for(condition, timeout=25, pause=time.sleep):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if condition():
             return
-        time.sleep(0.1)
+        pause(0.1)
     raise AssertionError("Timed out waiting for the isolated fixture")
 
 
@@ -242,6 +242,46 @@ def application_checks(page, provider, root, evidence, restart):
     assert not writes and tracked.read_bytes() == original
     page.screenshot(path=evidence / f"{provider}-read-error.png")
     page.unroute(reads, fail_read)
+
+    # Deliver the same first prompt through both the live and recovery paths.
+    # Drop the queued prompt's ACK, then replay it on the replacement socket.
+    wire = {"duplicates": []}
+    release_hold = root / "fixtures/release-hold"
+    release_hold.unlink(missing_ok=True)
+    cancelled_prompt = "Убрать ожидающее QA"
+
+    def trace_socket(socket):
+        server = socket.connect_to_server()
+        wire["server"] = server
+
+        def outgoing(raw):
+            message = json.loads(raw)
+            if message.get("type") == "chat.send":
+                if message.get("content") == "[HOLD] Проверка подхвата" and "first" not in wire:
+                    wire["first"] = message
+                    recovery = json.dumps({**message, "recoverPendingFirstMessage": True})
+                    server.send(recovery if provider == "Devin" else raw)
+                    server.send(raw if provider == "Devin" else recovery)
+                    return
+                if message.get("content") == cancelled_prompt:
+                    wire["queued"] = message
+            server.send(raw)
+
+        def incoming(raw):
+            message = json.loads(raw)
+            if message.get("kind") == "chat_send_ack":
+                queued = wire.get("queued")
+                if queued and message.get("clientMessageId") == queued["clientMessageId"]:
+                    if message.get("duplicate"):
+                        wire["duplicates"].append(message)
+                    else:
+                        return
+            socket.send(raw)
+
+        socket.on_message(outgoing)
+        server.on_message(incoming)
+
+    page.route_web_socket(re.compile(r"/ws(?:\?|$)"), trace_socket)
     page.reload()
 
     previous_url = page.url
@@ -262,10 +302,32 @@ def application_checks(page, provider, root, evidence, restart):
                 (session,),
             ).fetchone()
 
-    wait_for(lambda: outcome() == ("running", 1))
-    restart()
-    wait_for(lambda: outcome() == ("completed", 1))
+    wait_for(lambda: outcome() == ("running", 1), pause=lambda seconds: page.wait_for_timeout(seconds * 1000))
+    composer.fill(cancelled_prompt)
+    page.get_by_role("button", name="Поставить в очередь", exact=True).click()
+    remove = page.get_by_role("button", name="Удалить из очереди", exact=True)
+    expect(remove).to_have_count(1)
+    assert wire["first"]["clientMessageId"] != wire["queued"]["clientMessageId"]
+    expect(page.get_by_text(cancelled_prompt, exact=True).last).to_be_visible()
+    assert page.evaluate("""(id) => !JSON.parse(localStorage.getItem('chat_send_outbox_v1') || '[]')
+        .some((entry) => entry.id === id)""", wire["queued"]["clientMessageId"])
+    remove.click()
+    expect(remove).to_have_count(0)
+    restart(forget_send_cache=True)
+    release_hold.touch()
+    wait_for(lambda: outcome() == ("completed", 1), pause=lambda seconds: page.wait_for_timeout(seconds * 1000))
     page.reload()
+    page.get_by_role("button", name="Отправить", exact=True).wait_for()
+    wire["server"].send(json.dumps(wire["queued"]))
+    wait_for(lambda: wire["duplicates"], timeout=10, pause=lambda seconds: page.wait_for_timeout(seconds * 1000))
+    expect(remove).to_have_count(0)
+    expect(page.get_by_text(cancelled_prompt, exact=True)).to_have_count(0)
+    with sqlite3.connect(root / "auth.db", timeout=5) as db:
+        assert db.execute("SELECT count(*) FROM chat_runs WHERE session_id=?", (session,)).fetchone() == (1,)
+        assert db.execute("""
+            SELECT content, json_extract(payload_json, '$.cancelled')
+            FROM chat_messages WHERE session_id=? AND kind='user' ORDER BY timestamp
+        """, (session,)).fetchall() == [("[HOLD] Проверка подхвата", None), (cancelled_prompt, 1)]
     expect(page.get_by_text("Готов результат.", exact=True)).to_have_count(
         1, timeout=20_000
     )
@@ -343,10 +405,12 @@ def main():
         wait_for(lambda: response_ok(f"http://127.0.0.1:{vendor_port}/health"))
         server = None
 
-        def restart():
+        def restart(forget_send_cache=False):
             nonlocal server
             if server:
                 stop(server)
+            if forget_send_cache:
+                (root / "chat-send-ledger.json").unlink(missing_ok=True)
             server = subprocess.Popen(
                 ["node", "dist-server/server/index.js"],
                 cwd=APP_DIR,
@@ -400,7 +464,7 @@ def main():
                     raise
                 context.close()
                 print(
-                    f"{provider}: attachment, Usage, download, encoded file, read failure, restart passed",
+                    f"{provider}: attachment, Usage, download, encoded file, read failure, first send, queue cancellation and restart passed",
                     flush=True,
                 )
             check_guest_workspace(browser, base_url, guest_token, sessions)

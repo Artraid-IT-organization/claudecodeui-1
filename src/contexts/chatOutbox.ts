@@ -112,6 +112,12 @@ export class ChatOutbox {
     return entry;
   }
 
+  /** A queue snapshot is a receipt only for a send in the same session. */
+  hasForSession(id: string, sessionId: unknown): boolean {
+    const entry = this.entries.get(id);
+    return entry !== undefined && entry.message.sessionId === sessionId;
+  }
+
   /** Расписка или окончательный отказ сервера: сообщение больше не досылается. */
   settle(id: unknown): boolean {
     if (typeof id !== 'string' || !this.entries.delete(id)) {

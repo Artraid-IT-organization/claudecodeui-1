@@ -19,7 +19,7 @@
  * доступа к провайдеру); сюда он подставляется через `setQueuedChatMessageRunner`,
  * иначе два модуля ссылались бы друг на друга по кругу.
  */
-import { chatMessageQueueDb, sessionsDb, type StoredQueuedChatMessage } from '@/modules/database/index.js';
+import { chatMessageQueueDb, chatMessagesDb, getConnection, sessionsDb, type StoredQueuedChatMessage } from '@/modules/database/index.js';
 import { chatRunRegistry } from '@/modules/websocket/services/chat-run-registry.service.js';
 import { broadcastRealtimeEvent } from '@/modules/websocket/services/websocket-state.service.js';
 import { normalizeAttachmentDescriptors } from '@/shared/image-attachments.js';
@@ -190,14 +190,28 @@ export function returnClaimedToQueue(
   return 'failed';
 }
 
-export function removeChatQueueItem(sessionId: string, id: string): void {
-  chatMessageQueueDb.remove(sessionId, id);
+function cancelQueuedMessages(sessionId: string, id?: string): void {
+  const provider = sessionsDb.getSessionById(sessionId)?.provider ?? null;
+  getConnection().transaction(() => {
+    for (const item of chatMessageQueueDb.removeUnclaimed(sessionId, id)) {
+      // Older queue rows and a crash before ACK may leave no history receipt.
+      chatMessagesDb.recordUserMessage({
+        clientMessageId: item.id, sessionId, provider, userId: item.userId, content: item.content,
+      });
+      chatMessagesDb.markQueuedUserMessageCancelled(sessionId, item.id);
+    }
+  }).immediate();
   broadcastChatQueue(sessionId);
 }
 
+/** WebSocket removes one waiting message, leaving a durable receipt for any retry. */
+export function removeChatQueueItem(sessionId: string, id: string): void {
+  cancelQueuedMessages(sessionId, id);
+}
+
+/** WebSocket and session rewind remove all waiting rows without cancelling a claimed turn. */
 export function clearChatQueue(sessionId: string): void {
-  chatMessageQueueDb.clear(sessionId);
-  broadcastChatQueue(sessionId);
+  cancelQueuedMessages(sessionId);
 }
 
 export function reorderChatQueue(sessionId: string, orderedIds: string[]): void {

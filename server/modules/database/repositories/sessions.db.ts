@@ -3,7 +3,7 @@ import { appConfigDb } from '@/modules/database/repositories/app-config.js';
 import { getRequestRuntimeContext } from '@/shared/request-context.js';
 import { getActiveAccountDir, type SessionOrigin } from '@/shared/session-scope.js';
 import { projectsDb } from '@/modules/database/repositories/projects.db.js';
-import type { ServerScope, SessionTitleSource } from '@/shared/types.js';
+import type { PendingFirstSend, ServerScope, SessionTitleSource } from '@/shared/types.js';
 import { normalizeProjectPath, pinnedProjectPathSql } from '@/shared/utils.js';
 
 const TITLE_SOURCE_RANK: Record<SessionTitleSource, number> = {
@@ -429,6 +429,7 @@ export const sessionsDb = {
     provider: string,
     projectPath: string,
     customName?: string,
+    pending?: { text: string; send?: PendingFirstSend },
   ): string {
     const db = getConnection();
     const normalizedProjectPath = normalizeProjectPathForProvider(provider, projectPath);
@@ -443,8 +444,8 @@ export const sessionsDb = {
       : Number(rawUserId);
 
     db.prepare(
-      `INSERT INTO sessions (session_id, provider, provider_session_id, custom_name, title_source, project_path, jsonl_path, account_dir, origin, initiated_by_user_id, isArchived, created_at, updated_at)
-       VALUES (?, ?, NULL, ?, 'naive', ?, NULL, ?, 'web', ?, 0, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`
+      `INSERT INTO sessions (session_id, provider, provider_session_id, custom_name, title_source, project_path, jsonl_path, account_dir, origin, initiated_by_user_id, isArchived, created_at, updated_at, pending_first_message, pending_first_send)
+       VALUES (?, ?, NULL, ?, 'naive', ?, NULL, ?, 'web', ?, 0, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, ?, ?)`
     ).run(
       sessionId,
       provider,
@@ -452,6 +453,8 @@ export const sessionsDb = {
       normalizedProjectPath,
       getActiveAccountDir(),
       Number.isFinite(initiatedByUserId) ? initiatedByUserId : null,
+      pending?.text ?? null,
+      pending?.send ? JSON.stringify(pending.send) : null,
     );
 
     return sessionId;
@@ -495,18 +498,25 @@ export const sessionsDb = {
       .run(text, sessionId);
   },
 
-  clearPendingFirstMessage(sessionId: string): void {
+  /** Clear the write-ahead copy only when its own prompt is accepted. Legacy rows have no send ID. */
+  clearPendingFirstMessage(sessionId: string, clientMessageId: string | null): void {
     getConnection()
-      .prepare('UPDATE sessions SET pending_first_message = NULL WHERE session_id = ? AND pending_first_message IS NOT NULL')
-      .run(sessionId);
+      .prepare(`UPDATE sessions SET pending_first_message = NULL, pending_first_send = NULL
+        WHERE session_id = ? AND pending_first_message IS NOT NULL
+          AND (pending_first_send IS NULL OR json_extract(pending_first_send, '$.clientMessageId') = ?)`)
+      .run(sessionId, clientMessageId);
   },
 
-  getPendingFirstMessage(sessionId: string): string | null {
+  /** Providers and WebSocket use the same write-ahead record for both live and recovered sends. */
+  getPendingFirstMessage(sessionId: string): { text: string; send: PendingFirstSend | null } | null {
     const row = getConnection()
-      .prepare('SELECT pending_first_message FROM sessions WHERE session_id = ?')
-      .get(sessionId) as { pending_first_message: string | null } | undefined;
-    const text = row?.pending_first_message;
-    return typeof text === 'string' && text.trim() ? text : null;
+      .prepare('SELECT pending_first_message, pending_first_send FROM sessions WHERE session_id = ?')
+      .get(sessionId) as { pending_first_message: string | null; pending_first_send: string | null } | undefined;
+    if (!row || row.pending_first_message === null) return null;
+    return {
+      text: row.pending_first_message,
+      send: row.pending_first_send ? JSON.parse(row.pending_first_send) as PendingFirstSend : null,
+    };
   },
 
   /**

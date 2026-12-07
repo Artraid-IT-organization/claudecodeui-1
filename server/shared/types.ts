@@ -22,6 +22,12 @@ export type ApiSuccessShape<TData = unknown> = {
 export type AnyRecord = Record<string, any>;
 
 // ---------------------------
+//----------------- CHAT DELIVERY TYPES ------------
+
+/** HTTP write-ahead metadata preserving the original chat.send ID and options during recovery. */
+export type PendingFirstSend = { clientMessageId: string; options: Record<string, unknown> };
+
+// ---------------------------
 //----------------- WEBSOCKET TRANSPORT TYPES ------------
 /**
  * Minimal websocket client contract used by backend broadcaster services.

@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 
-import { chatMessageQueueDb, closeConnection, initializeDatabase, sessionsDb } from '@/modules/database/index.js';
+import { chatMessageQueueDb, chatMessagesDb, closeConnection, initializeDatabase, sessionsDb } from '@/modules/database/index.js';
 import { chatRunRegistry, onChatRunCompleted } from '@/modules/websocket/services/chat-run-registry.service.js';
 import {
   clearChatQueue,
@@ -140,6 +140,33 @@ test('правка очереди: убрать строку, перестави
 
     clearChatQueue('chat-4');
     assert.deepEqual(listChatQueue('chat-4'), []);
+  });
+});
+
+test('cancelled sends keep durable receipts and cancellation leaves claimed sends alone', async () => {
+  await withIsolatedDatabase(() => {
+    const sessionId = 'cancel-queue-fixture';
+    sessionsDb.createAppSession(sessionId, 'devin', '/workspace/demo');
+    chatMessageQueueDb.appendClaimedLast({
+      id: 'already-claimed', sessionId, userId: '1', content: 'active', options: {},
+    });
+    for (const id of ['cancelled-one', 'cancelled-two']) {
+      queueChatMessage({ id, sessionId, userId: '1', content: 'same text', options: {} });
+    }
+    chatMessagesDb.recordUserMessage({
+      clientMessageId: 'cancelled-one', sessionId, provider: 'devin', content: 'same text',
+    });
+    removeChatQueueItem(sessionId, 'cancelled-one');
+    removeChatQueueItem(sessionId, 'already-claimed');
+    clearChatQueue(sessionId);
+    closeConnection();
+
+    assert.deepEqual(listChatQueue(sessionId), []);
+    assert.equal(chatMessagesDb.hasAcceptedUserMessage(sessionId, 'cancelled-one'), true);
+    assert.equal(chatMessagesDb.hasAcceptedUserMessage(sessionId, 'cancelled-two'), true);
+    assert.equal(chatMessagesDb.hasAcceptedUserMessage('other-session', 'cancelled-one'), false);
+    assert.deepEqual(chatMessagesDb.listUserMessages(sessionId), []);
+    assert.equal(chatMessageQueueDb.list(sessionId)[0]?.id, 'already-claimed');
   });
 });
 

@@ -36,6 +36,7 @@ import {
   isPlatformOwnerWebUser,
   normalizeServerScope,
   OPEN_REGISTRATION,
+  parseChatClientMessageId,
 } from '@/shared/utils.js';
 
 const router = express.Router();
@@ -935,7 +936,21 @@ router.post(
     const provider = parseProvider(body.provider);
     const projectPath = typeof body.projectPath === 'string' ? body.projectPath : '';
     const initialMessage = typeof body.initialMessage === 'string' ? body.initialMessage : '';
-    const result = await sessionsService.createAppSession(provider, projectPath, initialMessage, getRequestRuntimeContext()?.userId);
+    const initial = body.initialSend && typeof body.initialSend === 'object' && !Array.isArray(body.initialSend)
+      ? body.initialSend as Record<string, unknown>
+      : null;
+    const clientMessageId = parseChatClientMessageId(initial?.clientMessageId);
+    if (body.initialSend !== undefined && !clientMessageId) {
+      throw new AppError('Invalid initial message ID.', { code: 'INVALID_CLIENT_MESSAGE_ID', statusCode: 400 });
+    }
+    const options = initial?.options;
+    const result = await sessionsService.createAppSession(
+      provider, projectPath, initialMessage, getRequestRuntimeContext()?.userId,
+      clientMessageId ? {
+        clientMessageId,
+        options: options && typeof options === 'object' && !Array.isArray(options) ? options as Record<string, unknown> : {},
+      } : undefined,
+    );
     res.status(201).json(createApiSuccessResponse(result));
   }),
 );
@@ -949,11 +964,20 @@ router.get(
   '/sessions/:sessionId/pending-first-message',
   asyncHandler(async (req: Request, res: Response) => {
     const sessionId = String(req.params.sessionId ?? '');
-    const pendingFirstMessage = sessionsService.getPendingFirstMessage(sessionId);
-    const branch = pendingFirstMessage ? sessionsDb.getCodexBranch(sessionId) : null;
+    res.setHeader('Cache-Control', 'no-store');
+    const pending = sessionsService.getPendingFirstMessage(sessionId);
+    const branch = pending && !pending.send ? sessionsDb.getCodexBranch(sessionId) : null;
+    // An old page can recover identified sends and Codex edits. It used to
+    // invent a second ID when recovering an unidentified legacy draft.
+    if (!pending || (!pending.send && !branch && req.query.identity !== '1')) {
+      res.json(createApiSuccessResponse({ pendingFirstMessage: null }));
+      return;
+    }
     res.json(createApiSuccessResponse({
-      pendingFirstMessage,
-      ...(branch ? { clientMessageId: `codex-edit-${sessionId}`, attachments: JSON.parse(branch.attachments) } : {}),
+      pendingFirstMessage: pending.text,
+      clientMessageId: pending.send?.clientMessageId ?? (branch ? `codex-edit-${sessionId}` : `first-${sessionId}`),
+      options: pending.send?.options,
+      ...(branch ? { attachments: JSON.parse(branch.attachments) } : {}),
     }));
   }),
 );

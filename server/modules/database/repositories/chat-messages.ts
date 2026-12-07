@@ -200,6 +200,23 @@ export const chatMessagesDb = {
     ).run(turnId, sessionId, `u:${clientMessageId}`);
   },
 
+  /** WebSocket checks durable receipt, including prompts removed from the queue. */
+  hasAcceptedUserMessage(sessionId: string, clientMessageId: string): boolean {
+    ensureTable();
+    return Boolean(getConnection().prepare(
+      "SELECT 1 FROM chat_messages WHERE session_id = ? AND message_key = ? AND kind = 'user'",
+    ).get(sessionId, `u:${clientMessageId}`));
+  },
+
+  /** A cancelled queued send keeps its receipt without appearing as a delivered prompt. */
+  markQueuedUserMessageCancelled(sessionId: string, clientMessageId: string): void {
+    ensureTable();
+    getConnection().prepare(
+      `UPDATE chat_messages SET payload_json = json_set(COALESCE(payload_json, '{}'), '$.cancelled', 1)
+       WHERE session_id = ? AND message_key = ? AND kind = 'user'`,
+    ).run(sessionId, `u:${clientMessageId}`);
+  },
+
   /** Принятые платформой промпты чата — страховка истории против транскрипта. */
   listUserMessages(sessionId: string): StoredChatMessage[] {
     ensureTable();
@@ -210,7 +227,9 @@ export const chatMessagesDb = {
       .prepare(`SELECT msg.*, run.started_at AS run_started_at, run.finished_at AS run_finished_at,
                  json_extract(run.pending_json, '$.dispatchStarted') AS dispatch_started
                 FROM chat_messages msg LEFT JOIN chat_runs run ON run.run_id = msg.run_id
-                WHERE msg.session_id = ? AND msg.kind = 'user' ORDER BY msg.timestamp`)
+                WHERE msg.session_id = ? AND msg.kind = 'user'
+                  AND COALESCE(json_extract(msg.payload_json, '$.cancelled'), 0) = 0
+                ORDER BY msg.timestamp`)
       .all(sessionId) as ChatMessageRow[];
     return rows.map(toStored);
   },

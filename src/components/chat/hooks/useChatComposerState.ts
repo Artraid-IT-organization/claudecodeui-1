@@ -285,6 +285,10 @@ const createSessionForPendingSend = async (
         provider: record.provider,
         projectPath: record.projectPath,
         initialMessage: record.content,
+        initialSend: {
+          clientMessageId: record.id,
+          options: { ...record.options, attachments: record.attachments },
+        },
       }),
     });
     if (!response.ok) {

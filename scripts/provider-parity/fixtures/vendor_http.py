@@ -160,7 +160,12 @@ class Server(BaseHTTPRequestHandler):
                     ).encode()
                 )
                 self.wfile.flush()
-                time.sleep(4.5 if hold and i == 2 else 0.18)
+                if hold and i == 2:
+                    deadline = time.monotonic() + 45
+                    while not (root / "fixtures/release-hold").exists() and time.monotonic() < deadline:
+                        time.sleep(0.05)
+                else:
+                    time.sleep(0.18)
         except (BrokenPipeError, ConnectionResetError):
             pass
 

@@ -122,7 +122,9 @@ for l in sys.stdin:
             status="completed",
         )
         if "[HOLD]" in text:
-            time.sleep(4.5)
+            deadline = time.monotonic() + 45
+            while not (root / "fixtures/release-hold").exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
         update(
             sessionUpdate="agent_message_chunk",
             content={"type": "text", "text": answer},
