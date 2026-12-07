@@ -251,7 +251,8 @@ export function createUserService(dependencies: UserDependencies) {
       if (!isCodexAllowedForWebUser(userId)) {
         return { success: true, available: false, email: null, planType: null, fetchedAtMs: null, limits: [] };
       }
-      return { success: true, ...(await readCodexAccountLimits()) };
+      const { resetCredit: _credit, accountBinding: _binding, ...usage } = await readCodexAccountLimits();
+      return { success: true, ...usage };
     },
 
     /**

@@ -1,6 +1,8 @@
 import { spawn } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, statSync } from 'node:fs';
 import { createRequire } from 'node:module';
+import { createHash } from 'node:crypto';
+import { createInterface } from 'node:readline';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -50,6 +52,11 @@ type CodexAccountLimits = {
   reachedType: string | null;
   /** Бесплатные ресет-кредиты от OpenAI («Full reset»), сколько доступно. */
   resetsAvailable: number | null;
+  resetCredit: { id: string; expiresAt: string | null } | null;
+  accountBinding: string | null;
+  additionalLimits: Array<{ label: string; limits: CodexUsageWindow[] }>;
+  spendControlReached: boolean;
+  spendControl: CodexUsageWindow | null;
   error?: string;
 };
 
@@ -60,6 +67,11 @@ type RateLimitWindowPayload = {
 };
 
 type RateLimitSnapshotPayload = {
+  limitId?: string | null;
+  limitName?: string | null;
+  normalModelSlug?: string | null;
+  spendControlReached?: boolean | null;
+  individualLimit?: { remainingPercent: number; resetsAt: number } | null;
   primary?: RateLimitWindowPayload | null;
   secondary?: RateLimitWindowPayload | null;
   credits?: { hasCredits?: boolean; unlimited?: boolean; balance?: string | null } | null;
@@ -77,8 +89,8 @@ type JsonRpcMessage = {
 const CACHE_TTL_MS = 2 * 60 * 1000;
 const REQUEST_TIMEOUT_MS = 20 * 1000;
 
-let cached: CodexAccountLimits | null = null;
-let inFlight: Promise<CodexAccountLimits> | null = null;
+let cached: { key: string; checkedAt: number; value: CodexAccountLimits } | null = null;
+const inFlight = new Map<string, Promise<CodexAccountLimits>>();
 
 export function codexHome(): string {
   return process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
@@ -115,121 +127,146 @@ function windowKind(minutes: number | null | undefined): string {
 }
 
 function toUsageWindow(window: RateLimitWindowPayload | null | undefined, now: number): CodexUsageWindow | null {
-  if (!window || typeof window.usedPercent !== 'number') {
+  if (!window || typeof window.usedPercent !== 'number' || !Number.isFinite(window.usedPercent)) {
     return null;
   }
   const resetsAtMs = typeof window.resetsAt === 'number' ? window.resetsAt * 1000 : Number.NaN;
   return {
     kind: windowKind(window.windowDurationMins),
-    percent: Math.max(0, Math.min(100, Math.round(window.usedPercent))),
+    percent: Math.max(0, Math.min(100, window.usedPercent)),
     resetsAt: Number.isFinite(resetsAtMs) ? new Date(resetsAtMs).toISOString() : null,
     windowMinutes: window.windowDurationMins ?? null,
     expired: Number.isFinite(resetsAtMs) ? resetsAtMs <= now : false,
   };
 }
 
-/** One short-lived app-server: initialize, read account + limits, exit. */
-function queryAppServer(): Promise<CodexAccountLimits> {
-  return new Promise((resolve) => {
-    // Своя комната (agent-rooms): app-server — отдельный процесс, без
-    // обёртки ел потолок группы сайта (стреи 14–15.11.26).
-    const room = wrapInAgentRoom(resolveCodexBinary(), ['app-server'], {
-      ...process.env, CODEX_HOME: codexHome(),
-    }, 'codexlim');
-    const child = spawn(room.command, room.args, {
-      env: room.env,
-      stdio: ['pipe', 'pipe', 'ignore'],
-    });
-    const result: CodexAccountLimits = {
-      available: false,
-      email: null,
-      planType: null,
-      fetchedAtMs: null,
-      limits: [],
-      credits: null,
-      usageAllowed: null,
-      reachedType: null,
-      resetsAvailable: null,
-    };
-    let buffer = '';
-    let settled = false;
-    let pending = 2;
+/** Providers use the same short-lived app-server for account reads and native history operations. */
+export async function withCodexAppServer<T>(
+  purpose: string,
+  action: (call: (method: string, params?: Record<string, unknown>) => Promise<Record<string, unknown>>) => Promise<T>,
+): Promise<T> {
+  const room = wrapInAgentRoom(resolveCodexBinary(), ['app-server'], {
+    ...process.env, CODEX_HOME: codexHome(),
+  }, purpose);
+  const child = spawn(room.command, room.args, { env: room.env, stdio: ['pipe', 'pipe', 'ignore'] });
+  const lines = createInterface({ input: child.stdout });
+  const pending = new Map<number, {
+    resolve: (value: Record<string, unknown>) => void;
+    reject: (error: Error) => void;
+  }>();
+  let nextId = 0;
+  let failure: Error | null = null;
+  const fail = (error: Error) => {
+    failure = error;
+    for (const request of pending.values()) request.reject(error);
+    pending.clear();
+  };
+  child.on('error', fail);
+  child.stdin.on('error', fail);
+  child.on('exit', () => fail(new Error('Codex завершил соединение.')));
+  const timer = setTimeout(() => fail(new Error('Codex не ответил вовремя.')), REQUEST_TIMEOUT_MS);
+  lines.on('line', (line) => {
+    let message: JsonRpcMessage;
+    try { message = JSON.parse(line) as JsonRpcMessage; } catch { return; }
+    if (typeof message.id !== 'number') return;
+    const request = pending.get(message.id);
+    if (!request) return;
+    pending.delete(message.id);
+    if (message.error) request.reject(new Error(message.error.message ?? 'Codex отклонил запрос.'));
+    else request.resolve(message.result ?? {});
+  });
+  const send = (message: Record<string, unknown>) => child.stdin.write(`${JSON.stringify(message)}\n`);
+  const call = (method: string, params?: Record<string, unknown>) => new Promise<Record<string, unknown>>((resolve, reject) => {
+    if (failure) {
+      reject(failure);
+      return;
+    }
+    const id = ++nextId;
+    pending.set(id, { resolve, reject });
+    send({ id, method, params });
+  });
 
-    const finish = (error?: string) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      if (error) result.error = error;
-      child.kill();
-      resolve(result);
-    };
-    const timer = setTimeout(() => finish('Codex did not answer in time'), REQUEST_TIMEOUT_MS);
-    const send = (message: Record<string, unknown>) => child.stdin.write(`${JSON.stringify(message)}\n`);
+  try {
+    await call('initialize', { clientInfo: { name: 'cloudcli', version: '1' } });
+    send({ method: 'initialized' });
+    return await action(call);
+  } finally {
+    clearTimeout(timer);
+    lines.close();
+    child.kill();
+  }
+}
 
-    child.on('error', (error) => finish(error.message));
-    child.on('exit', () => finish(result.fetchedAtMs ? undefined : 'Codex exited early'));
-    child.stdout.on('data', (chunk: Buffer) => {
-      buffer += chunk.toString();
-      let newline: number;
-      while ((newline = buffer.indexOf('\n')) >= 0) {
-        const line = buffer.slice(0, newline);
-        buffer = buffer.slice(newline + 1);
-        let message: JsonRpcMessage;
-        try {
-          message = JSON.parse(line) as JsonRpcMessage;
-        } catch {
-          continue;
-        }
-        if (message.id === 1) {
-          send({ method: 'initialized' });
-          send({ id: 2, method: 'account/read', params: { refreshToken: false } });
-          send({ id: 3, method: 'account/rateLimits/read' });
-        } else if (message.id === 2) {
-          const account = message.result?.account as { type?: string; email?: string | null; planType?: string } | null | undefined;
-          if (account?.type === 'chatgpt') {
-            result.email = account.email ?? null;
-            result.planType = account.planType ?? null;
-            result.available = true;
-          }
-          pending -= 1;
-        } else if (message.id === 3) {
-          if (message.error) {
-            result.error = message.error.message ?? 'Codex refused the limits request';
-          } else {
-            const snapshot = message.result?.rateLimits as RateLimitSnapshotPayload | undefined;
-            const now = Date.now();
-            result.limits = [toUsageWindow(snapshot?.primary, now), toUsageWindow(snapshot?.secondary, now)]
-              .filter((window): window is CodexUsageWindow => window !== null);
-            if (snapshot?.credits) {
-              result.credits = {
-                hasCredits: typeof snapshot.credits.hasCredits === 'boolean' ? snapshot.credits.hasCredits : null,
-                unlimited: Boolean(snapshot.credits.unlimited),
-                balance: snapshot.credits.balance ?? null,
-              };
-            }
-            result.reachedType = snapshot?.rateLimitReachedType ?? null;
-            if (typeof message.result?.ordinaryUsageAllowed === 'boolean') {
-              result.usageAllowed = message.result.ordinaryUsageAllowed;
-            }
-            const resets = message.result?.rateLimitResetCredits as { availableCount?: number } | undefined;
-            if (typeof resets?.availableCount === 'number') {
-              result.resetsAvailable = resets.availableCount;
-            }
-            if (!result.planType && snapshot?.planType) {
-              result.planType = snapshot.planType;
-            }
-            result.fetchedAtMs = now;
-          }
-          pending -= 1;
-        }
-        if (pending === 0) {
-          finish(result.error);
-        }
+const EMPTY: CodexAccountLimits = {
+  available: false, email: null, planType: null, fetchedAtMs: null, limits: [],
+  credits: null, usageAllowed: null, reachedType: null, resetsAvailable: null,
+  resetCredit: null, accountBinding: null, additionalLimits: [], spendControlReached: false, spendControl: null,
+};
+
+function windows(snapshot: RateLimitSnapshotPayload | undefined, now: number) {
+  return [toUsageWindow(snapshot?.primary, now), toUsageWindow(snapshot?.secondary, now)]
+    .filter((window): window is CodexUsageWindow => window !== null);
+}
+
+/** The providers adapter and reset handler use this to preserve the account and bucket boundaries. */
+export function parseCodexUsage(accountRead: Record<string, unknown>, usage: Record<string, unknown>, now: number): CodexAccountLimits {
+  const account = accountRead.account as { type?: string; email?: string | null; planType?: string } | null;
+  if (account?.type !== 'chatgpt') return EMPTY;
+  const routing = accountRead.workspaceRouting as { chatgptAccountId?: string } | null;
+  const accountId = routing?.chatgptAccountId ?? usage.accountId;
+  if (usage.accountId && routing?.chatgptAccountId && usage.accountId !== routing.chatgptAccountId) {
+    return { ...EMPTY, available: true, error: 'Codex вернул лимиты другого аккаунта.' };
+  }
+  const buckets = (usage.rateLimitsByLimitId ?? {}) as Record<string, RateLimitSnapshotPayload>;
+  const snapshot = buckets.codex ?? usage.rateLimits as RateLimitSnapshotPayload | undefined;
+  const spendControl = snapshot?.individualLimit;
+  const resets = usage.rateLimitResetCredits as {
+    availableCount?: number;
+    credits?: Array<{ id: string; expiresAt?: number | null; status: string; resetType: string }> | null;
+  } | null;
+  const credit = resets?.credits?.find((item) =>
+    item.id && item.status === 'available' && item.resetType === 'codexRateLimits'
+    && (!item.expiresAt || item.expiresAt * 1000 > now));
+  return {
+    ...EMPTY,
+    available: true,
+    email: account.email ?? null,
+    planType: snapshot?.planType ?? account.planType ?? null,
+    fetchedAtMs: snapshot ? now : null,
+    limits: windows(snapshot, now),
+    additionalLimits: Object.entries(buckets).flatMap(([id, bucket]) => {
+      if (id === 'codex' || bucket.limitId === 'codex') return [];
+      const limits = windows(bucket, now);
+      return limits.length ? [{ label: bucket.limitName || bucket.normalModelSlug || 'Отдельная квота Codex', limits }] : [];
+    }),
+    credits: snapshot?.credits ? {
+      hasCredits: snapshot.credits.hasCredits ?? null,
+      unlimited: snapshot.credits.unlimited === true,
+      balance: snapshot.credits.balance ?? null,
+    } : null,
+    usageAllowed: typeof usage.ordinaryUsageAllowed === 'boolean' ? usage.ordinaryUsageAllowed : null,
+    reachedType: snapshot?.rateLimitReachedType ?? null,
+    spendControlReached: snapshot?.spendControlReached === true,
+    spendControl: spendControl ? toUsageWindow({ usedPercent: 100 - spendControl.remainingPercent, resetsAt: spendControl.resetsAt }, now) : null,
+    resetsAvailable: typeof resets?.availableCount === 'number' ? resets.availableCount : null,
+    resetCredit: credit ? { id: credit.id, expiresAt: credit.expiresAt ? new Date(credit.expiresAt * 1000).toISOString() : null } : null,
+    accountBinding: typeof accountId === 'string' ? accountId : null,
+  };
+}
+
+async function queryAppServer(): Promise<CodexAccountLimits> {
+  try {
+    return await withCodexAppServer('codexlim', async (call) => {
+      const account = await call('account/read', { refreshToken: false });
+      try {
+        return parseCodexUsage(account, await call('account/rateLimits/read'), Date.now());
+      } catch {
+        return { ...parseCodexUsage(account, {}, Date.now()), error: 'Codex не вернул данные о расходе.' };
       }
     });
-
-    send({ id: 1, method: 'initialize', params: { clientInfo: { name: 'cloudcli-limits', version: '1' } } });
-  });
+  } catch {
+    return { ...EMPTY, error: 'Не удалось связаться с Codex.' };
+  }
 }
 
 type CodexModelList = { ids: string[]; defaultId: string | null };
@@ -238,55 +275,20 @@ const MODEL_LIST_TTL_MS = 10 * 60 * 1000;
 let modelListCache: { at: number; list: CodexModelList } | null = null;
 let modelListInFlight: Promise<CodexModelList | null> | null = null;
 
-/** One short-lived app-server: `model/list` - the models THIS login may use. */
-function queryModelList(): Promise<CodexModelList | null> {
-  return new Promise((resolve) => {
-    const room = wrapInAgentRoom(resolveCodexBinary(), ['app-server'], {
-      ...process.env, CODEX_HOME: codexHome(),
-    }, 'codexmod');
-    const child = spawn(room.command, room.args, {
-      env: room.env,
-      stdio: ['pipe', 'pipe', 'ignore'],
+/** One short-lived app-server: `model/list` returns the models this login may use. */
+async function queryModelList(): Promise<CodexModelList | null> {
+  try {
+    return await withCodexAppServer('codexmod', async (call) => {
+      const result = await call('model/list', {});
+      const data = (result.data ?? []) as Array<{ id?: string; hidden?: boolean; isDefault?: boolean }>;
+      const visible = data.filter((model) => typeof model.id === 'string' && !model.hidden);
+      return visible.length
+        ? { ids: visible.map((model) => model.id as string), defaultId: visible.find((model) => model.isDefault)?.id ?? null }
+        : null;
     });
-    let buffer = '';
-    let settled = false;
-    const finish = (list: CodexModelList | null) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      child.kill();
-      resolve(list);
-    };
-    const timer = setTimeout(() => finish(null), REQUEST_TIMEOUT_MS);
-    const send = (message: Record<string, unknown>) => child.stdin.write(`${JSON.stringify(message)}\n`);
-    child.on('error', () => finish(null));
-    child.on('exit', () => finish(null));
-    child.stdout.on('data', (chunk: Buffer) => {
-      buffer += chunk.toString();
-      let newline: number;
-      while ((newline = buffer.indexOf('\n')) >= 0) {
-        const line = buffer.slice(0, newline);
-        buffer = buffer.slice(newline + 1);
-        let message: JsonRpcMessage;
-        try {
-          message = JSON.parse(line) as JsonRpcMessage;
-        } catch {
-          continue;
-        }
-        if (message.id === 1) {
-          send({ method: 'initialized' });
-          send({ id: 2, method: 'model/list', params: {} });
-        } else if (message.id === 2) {
-          const data = (message.result?.data ?? []) as Array<{ id?: string; hidden?: boolean; isDefault?: boolean }>;
-          const visible = data.filter((model) => typeof model.id === 'string' && !model.hidden);
-          finish(visible.length > 0
-            ? { ids: visible.map((model) => model.id as string), defaultId: visible.find((model) => model.isDefault)?.id ?? null }
-            : null);
-        }
-      }
-    });
-    send({ id: 1, method: 'initialize', params: { clientInfo: { name: 'cloudcli-models', version: '1' } } });
-  });
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -325,36 +327,59 @@ export async function readCodexModelList(): Promise<CodexModelList | null> {
  * Consumer: user module (GET /api/user/codex-account) - the sidebar account
  * switcher and the "Расход" panel.
  */
-export async function readCodexAccountLimits(): Promise<CodexAccountLimits> {
-  if (!existsSync(path.join(codexHome(), 'auth.json'))) {
+export async function readCodexAccountLimits(refresh = false): Promise<CodexAccountLimits> {
+  let key: string;
+  try {
+    const authPath = path.join(codexHome(), 'auth.json');
+    const stat = statSync(authPath);
+    key = `${authPath}:${stat.ino}:${stat.mtimeMs}:${stat.size}`;
+  } catch {
     cached = null;
-    return {
-      available: false,
-      email: null,
-      planType: null,
-      fetchedAtMs: null,
-      limits: [],
-      credits: null,
-      usageAllowed: null,
-      reachedType: null,
-      resetsAvailable: null,
-    };
+    return EMPTY;
   }
-  if (cached?.fetchedAtMs && Date.now() - cached.fetchedAtMs < CACHE_TTL_MS) {
-    return cached;
+  if (cached?.key === key && Date.now() - cached.checkedAt < (refresh ? 5_000 : cached.value.error ? 15_000 : CACHE_TTL_MS)) {
+    return cached.value;
   }
-  if (!inFlight) {
-    inFlight = queryAppServer()
-      .then((fresh) => {
-        // A failed read keeps the last good numbers rather than blanking the panel.
-        if (fresh.fetchedAtMs || !cached) {
-          cached = fresh;
-        }
-        return fresh.fetchedAtMs ? fresh : { ...(cached ?? fresh), error: fresh.error };
-      })
-      .finally(() => {
-        inFlight = null;
-      });
+  const existing = inFlight.get(key);
+  if (existing) return existing;
+  const request = queryAppServer()
+    .then((fresh) => {
+      const previous = cached?.key === key ? cached.value : null;
+      const value = !fresh.fetchedAtMs && previous?.fetchedAtMs && fresh.error
+        ? { ...previous, error: fresh.error } : fresh;
+      cached = { key, checkedAt: Date.now(), value };
+      return value;
+    })
+    .finally(() => inFlight.delete(key));
+  inFlight.set(key, request);
+  return request;
+}
+
+/** The providers Usage adapter exposes only an opaque account-and-credit confirmation. */
+export function codexResetConfirmation(usage: CodexAccountLimits): string | null {
+  if (!usage.accountBinding || !usage.resetCredit || !usage.resetsAvailable) return null;
+  return createHash('sha256')
+    .update(JSON.stringify([usage.accountBinding, usage.resetCredit.id, usage.resetsAvailable]))
+    .digest('hex');
+}
+
+/** The Usage service checks the confirmed snapshot again before redeeming its specific credit. */
+export async function redeemCodexReset(confirmation: string): Promise<string> {
+  try {
+    return await withCodexAppServer('codexlim', async (call) => {
+      const account = await call('account/read', { refreshToken: false });
+      const usage = parseCodexUsage(account, await call('account/rateLimits/read'), Date.now());
+      if (!usage.resetCredit || codexResetConfirmation(usage) !== confirmation) return 'changed';
+      // Stable across retries, concurrent web processes, and restarts.
+      const digest = createHash('sha256').update(JSON.stringify([usage.accountBinding, usage.resetCredit.id])).digest('hex');
+      const idempotencyKey = `${digest.slice(0, 8)}-${digest.slice(8, 12)}-4${digest.slice(13, 16)}-8${digest.slice(17, 20)}-${digest.slice(20, 32)}`;
+      const result = await call('account/rateLimitResetCredit/consume', { idempotencyKey, creditId: usage.resetCredit.id });
+      return typeof result.outcome === 'string' ? result.outcome : 'unknown';
+    });
+  } catch {
+    return 'unknown';
+  } finally {
+    await Promise.allSettled(inFlight.values());
+    cached = null;
   }
-  return inFlight;
 }

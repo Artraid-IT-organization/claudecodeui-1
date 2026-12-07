@@ -323,6 +323,11 @@ async function handleChatSend(
     return;
   }
 
+  if (isSharedAgentSessionForbiddenForUser(sessionId, userId)) {
+    sendProtocolError(ws, 'PROVIDER_NOT_ALLOWED', 'This session belongs to another user.', sessionId, clientMessageId);
+    return;
+  }
+
   // Копия уже принятого сообщения: расписка до телефона не дошла, и он
   // отправил его снова. Второй запуск не заводим — только расписываемся ещё
   // раз и подключаем эту связь к идущей работе.
@@ -352,11 +357,6 @@ async function handleChatSend(
     );
     return;
   }
-
-  // Write-ahead сработал: раз сообщение доехало через сокет — серверная
-  // страховочная копия первого сообщения больше не нужна (иначе при
-  // открытии чата клиент отправил бы её повторно).
-  sessionsDb.clearPendingFirstMessage(sessionId);
 
   let provider = session.provider as LLMProvider;
 
@@ -475,6 +475,7 @@ async function handleChatSend(
     // Ctrl/Cmd+Enter во время ответа — «отправить сейчас», без очереди.
     const steered = await steerIntoRunningTurn({ sessionId, userId, content: command, clientOptions, dependencies });
     if (steered) {
+      sessionsDb.clearPendingFirstMessage(sessionId);
       if (clientMessageId) {
         rememberAcceptedSend(sessionId, clientMessageId);
         recordAcceptedUserMessage({ clientMessageId, sessionId, provider, userId, content: command });
@@ -502,6 +503,7 @@ async function handleChatSend(
       content: command,
       options: clientOptions,
     });
+    sessionsDb.clearPendingFirstMessage(sessionId);
     console.log(`[Очередь чата] сообщение ${queueId} ждёт своего хода (чат ${sessionId})`);
     // Копия в собственной истории платформы: сообщение принято — оно в
     // chat_messages даже если ран ещё не начался (и даже если не начнётся).
@@ -553,6 +555,8 @@ async function handleChatSend(
       console.error(`[Chat] write-ahead очереди не записался (чат ${sessionId}): ${text}`);
     }
   }
+
+  sessionsDb.clearPendingFirstMessage(sessionId);
 
   // Расписка в получении — сразу, до обращения к провайдеру, который может
   // думать минуту. Пока её нет, телефон держит сообщение в очереди и
@@ -866,12 +870,12 @@ function broadcastJson(payload: unknown): void {
 }
 
 /**
- * Devin-чат — собственность инициировавшего пользователя (как и любой чат):
+ * Чат общего агента — собственность инициировавшего пользователя (как и любой чат):
  * чужой сокет не должен наблюдать его поток, отвечать на его permission-
  * запросы, останавливать его или править очередь. Наследие без автора —
  * только владельцу площадки. Нет строки — гейтить нечего.
  */
-function isDevinSessionForbiddenForUser(
+function isSharedAgentSessionForbiddenForUser(
   sessionId: string | null | undefined,
   userId: string | number | null,
 ): boolean {
@@ -879,7 +883,7 @@ function isDevinSessionForbiddenForUser(
     return false;
   }
   const session = sessionsDb.getSessionById(sessionId);
-  if (session?.provider !== 'devin') {
+  if (session?.provider !== 'devin' && session?.provider !== 'codex') {
     return false;
   }
   const numericUserId = userId === null || userId === undefined ? NaN : Number(userId);
@@ -1089,8 +1093,8 @@ async function handleChatAbort(
     return;
   }
 
-  if (isDevinSessionForbiddenForUser(sessionId, userId)) {
-    sendProtocolError(ws, 'PROVIDER_NOT_ALLOWED', 'The Devin provider is only available to the platform owner.', sessionId);
+  if (isSharedAgentSessionForbiddenForUser(sessionId, userId)) {
+    sendProtocolError(ws, 'PROVIDER_NOT_ALLOWED', 'This session belongs to another user.', sessionId);
     return;
   }
 
@@ -1173,8 +1177,8 @@ function handleChatSubscribe(
       continue;
     }
 
-    if (isDevinSessionForbiddenForUser(sessionId, userId)) {
-      sendProtocolError(ws, 'PROVIDER_NOT_ALLOWED', 'The Devin provider is only available to the platform owner.', sessionId);
+    if (isSharedAgentSessionForbiddenForUser(sessionId, userId)) {
+      sendProtocolError(ws, 'PROVIDER_NOT_ALLOWED', 'This session belongs to another user.', sessionId);
       continue;
     }
 
@@ -1278,6 +1282,7 @@ function handleChatSubscribe(
  */
 async function handleChatQueueSendNow(
   ws: WebSocket,
+  userId: string | number | null,
   data: AnyRecord,
   dependencies: ChatWebSocketDependencies,
 ): Promise<void> {
@@ -1285,6 +1290,10 @@ async function handleChatQueueSendNow(
   const id = typeof data.id === 'string' ? data.id.trim() : '';
   if (!sessionId || !id) {
     sendProtocolError(ws, 'QUEUE_ITEM_ID_REQUIRED', 'chat.queue.sendNow requires a sessionId and an id.', sessionId ?? undefined);
+    return;
+  }
+  if (isSharedAgentSessionForbiddenForUser(sessionId, userId)) {
+    sendProtocolError(ws, 'PROVIDER_NOT_ALLOWED', 'This session belongs to another user.', sessionId);
     return;
   }
   const queue = chatMessageQueueDb.list(sessionId);
@@ -1361,8 +1370,8 @@ function handleChatQueueEdit(ws: WebSocket, userId: string | number | null, mess
     return;
   }
 
-  if (isDevinSessionForbiddenForUser(sessionId, userId)) {
-    sendProtocolError(ws, 'PROVIDER_NOT_ALLOWED', 'The Devin provider is only available to the platform owner.', sessionId);
+  if (isSharedAgentSessionForbiddenForUser(sessionId, userId)) {
+    sendProtocolError(ws, 'PROVIDER_NOT_ALLOWED', 'This session belongs to another user.', sessionId);
     return;
   }
 
@@ -1504,7 +1513,7 @@ export function handleChatConnection(
           handleChatQueueEdit(ws, userId, messageType, data);
           return;
         case 'chat.queue.sendNow':
-          await handleChatQueueSendNow(ws, data, dependencies);
+          await handleChatQueueSendNow(ws, userId, data, dependencies);
           return;
         case 'ping':
           // Проба связи от сторожа страницы: любой ответ доказывает, что

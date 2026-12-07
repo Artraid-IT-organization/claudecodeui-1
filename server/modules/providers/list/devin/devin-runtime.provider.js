@@ -1384,6 +1384,7 @@ async function attemptDevinTurn(command, options = {}, ws, context, route, provi
       for (let attempt = 0; ; attempt += 1) {
         const isContinuation = attempt > 0;
         run.promptResponseReceived = false;
+        if (!isContinuation && sessionId) sessionsDb.setDevinUsageConnection(sessionId, devinConn.id);
         const promptResult = connection.call('session/prompt', {
           sessionId: run.devinSessionId,
           prompt: [{ type: 'text', text: isContinuation ? DEVIN_AUTO_CONTINUE_PROMPT : promptText }],

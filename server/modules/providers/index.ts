@@ -64,3 +64,4 @@ export { codexHome, resolveCodexBinary } from './services/codex-account-limits.s
 export { exportDevinTranscript } from './list/devin/devin-transcript.js';
 export { hideDevinSessionsInDirectory } from './list/devin/devin-chain.js';
 export { askDevinOnce } from './list/devin/devin-model.js';
+export { readAccountUsage, resetCodexUsage } from './services/account-usage.service.js';

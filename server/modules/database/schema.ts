@@ -164,6 +164,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     -- Через какой корпоративный канал Devin идёт чат (devin_connections.id).
     -- NULL — всё, что не devin, и devin-чаты до появления Connection Layer.
     devin_connection_id INTEGER,
+    devin_usage_connection_id INTEGER,
     isArchived BOOLEAN DEFAULT 0,
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
     updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,

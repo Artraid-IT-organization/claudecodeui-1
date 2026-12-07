@@ -12,6 +12,17 @@ const TITLE_SOURCE_RANK: Record<SessionTitleSource, number> = {
   custom: 2,
 };
 
+function ensureCodexBranches(db: ReturnType<typeof getConnection>): void {
+  db.exec(`CREATE TABLE IF NOT EXISTS codex_dialogue_branches (
+    session_id TEXT PRIMARY KEY,
+    parent_id TEXT NOT NULL,
+    target TEXT NOT NULL,
+    request_hash TEXT NOT NULL,
+    attachments TEXT NOT NULL,
+    inherited_messages TEXT NOT NULL DEFAULT '[]'
+  )`);
+}
+
 type SessionRow = {
   session_id: string;
   provider: string;
@@ -446,6 +457,32 @@ export const sessionsDb = {
     return sessionId;
   },
 
+  /** Providers persist lineage and replay identity alongside the native Codex fork. */
+  saveCodexBranch(sessionId: string, parentId: string, target: string, requestHash: string, attachments: string, inheritedMessages: string): void {
+    const db = getConnection();
+    ensureCodexBranches(db);
+    db.prepare(
+      'INSERT INTO codex_dialogue_branches (session_id, parent_id, target, request_hash, attachments, inherited_messages) VALUES (?, ?, ?, ?, ?, ?)',
+    ).run(sessionId, parentId, target, requestHash, attachments, inheritedMessages);
+  },
+
+  /** Providers read lineage and pending edit options after checking session access. */
+  getCodexBranch(sessionId: string): { parent_id: string; target: string; request_hash: string; attachments: string } | undefined {
+    const db = getConnection();
+    ensureCodexBranches(db);
+    return db.prepare(
+      'SELECT parent_id, target, request_hash, attachments FROM codex_dialogue_branches WHERE session_id = ?',
+    ).get(sessionId) as { parent_id: string; target: string; request_hash: string; attachments: string } | undefined;
+  },
+
+  /** The Codex history reader uses the snapshot of the provider-confirmed prefix. */
+  getCodexInheritedMessages(sessionId: string): string | undefined {
+    const db = getConnection();
+    ensureCodexBranches(db);
+    return (db.prepare('SELECT inherited_messages FROM codex_dialogue_branches WHERE session_id = ?')
+      .get(sessionId) as { inherited_messages: string } | undefined)?.inherited_messages;
+  },
+
   /**
    * Write-ahead первого сообщения нового чата (02.12.26): текст ложится в
    * строку сессии в момент создания — до первого хода чат уже нельзя
@@ -500,6 +537,21 @@ export const sessionsDb = {
     getConnection()
       .prepare('UPDATE sessions SET devin_connection_id = ?, updated_at = CURRENT_TIMESTAMP WHERE session_id = ?')
       .run(connectionId, sessionId);
+  },
+
+  /** Devin runtime records the credential used for the latest request, independently of the transcript lane. */
+  setDevinUsageConnection(sessionId: string, connectionId: number): void {
+    getConnection().prepare(
+      "UPDATE sessions SET devin_usage_connection_id = ? WHERE session_id = ? AND provider = 'devin'",
+    ).run(connectionId, sessionId);
+  },
+
+  /** Providers expose the actual Devin account in Usage only after checking session access. */
+  getDevinUsageConnection(sessionId: string): number | null {
+    const row = getConnection().prepare(
+      "SELECT devin_usage_connection_id FROM sessions WHERE session_id = ? AND provider = 'devin'",
+    ).get(sessionId) as { devin_usage_connection_id: number | null } | undefined;
+    return row?.devin_usage_connection_id ?? null;
   },
 
   /**

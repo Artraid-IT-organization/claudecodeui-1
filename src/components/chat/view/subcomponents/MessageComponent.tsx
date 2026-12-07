@@ -1,4 +1,4 @@
-import { Mail } from 'lucide-react';
+import { Mail, PencilLine, Undo2 } from 'lucide-react';
 import { memo, useMemo, useRef, useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
 
@@ -44,6 +44,7 @@ type MessageComponentProps = {
    * «Вернуться сюда»: убрать это сообщение и всё после него, текст — в поле
    * ввода. Нет обработчика — нет и кнопки (другие провайдеры, архив).
    */
+  onCodexHistory?: (message: ChatMessage, edit: boolean) => void;
   onRewindToMessage?: (message: ChatMessage) => void;
   selectedProject?: Project | null;
   provider: Provider | string;
@@ -73,7 +74,7 @@ function toRequestLabel(content: string): string | undefined {
   return cleaned ? cleaned.slice(0, 300) : undefined;
 }
 
-const MessageComponent = memo(({ message, prevMessage, createDiff, onFileOpen, showRawParameters, showThinking, onRewindToMessage, selectedProject, provider, sessionId }: MessageComponentProps) => {
+const MessageComponent = memo(({ message, prevMessage, createDiff, onFileOpen, showRawParameters, showThinking, onCodexHistory, onRewindToMessage, selectedProject, provider, sessionId }: MessageComponentProps) => {
   const { t } = useTranslation('chat');
 
   /*
@@ -161,6 +162,17 @@ const MessageComponent = memo(({ message, prevMessage, createDiff, onFileOpen, s
   const mid = getIntrinsicMessageKey(message);
   const rememberedHeight = peekRowHeight(mid);
 
+  const codexActions = onCodexHistory && message.sourceId?.startsWith('codex-turn-') ? (
+    <>
+      <button type="button" aria-label="Редактировать сообщение" title="Редактировать сообщение"
+        className="grid h-7 w-7 place-items-center rounded-md hover:bg-accent hover:text-foreground"
+        onClick={() => onCodexHistory(message, true)}><PencilLine size={14} /></button>
+      <button type="button" aria-label="Вернуться к сообщению" title="Вернуться к сообщению"
+        className="grid h-7 w-7 place-items-center rounded-md hover:bg-accent hover:text-foreground"
+        onClick={() => onCodexHistory(message, false)}><Undo2 size={14} /></button>
+    </>
+  ) : null;
+
   return (
     <div
       ref={messageRef}
@@ -208,6 +220,7 @@ const MessageComponent = memo(({ message, prevMessage, createDiff, onFileOpen, s
                   </Markdown>
                 </div>
                 <div className="mt-1 flex items-center justify-end gap-1 text-xs text-muted-foreground">
+                  {codexActions}
                   {onRewindToMessage && (
                     <MessageRewindControl onRewind={() => onRewindToMessage(message)} />
                   )}
@@ -220,6 +233,7 @@ const MessageComponent = memo(({ message, prevMessage, createDiff, onFileOpen, s
             ) : (
               /* Attachment-only turn: no text bubble, but the timestamp still shows */
               <div className="flex items-center justify-end gap-1 text-xs text-muted-foreground">
+                {codexActions}
                 <span>{formattedTime}</span>
               </div>
             )}

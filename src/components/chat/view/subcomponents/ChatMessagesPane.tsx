@@ -84,6 +84,7 @@ interface ChatMessagesPaneProps {
   showRawParameters?: boolean;
   showThinking?: boolean;
   /** «Вернуться сюда» под своим сообщением; не задан — кнопки нет. */
+  onCodexHistory?: (message: ChatMessage, edit: boolean) => void;
   onRewindToMessage?: (message: ChatMessage) => void;
   selectedProject: Project;
 }
@@ -158,6 +159,7 @@ function ChatMessagesPane({
   onGrantToolPermission,
   showRawParameters,
   showThinking,
+  onCodexHistory,
   onRewindToMessage,
   selectedProject,
 }: ChatMessagesPaneProps) {
@@ -478,6 +480,7 @@ function ChatMessagesPane({
                   showRawParameters={showRawParameters}
                   showThinking={showThinking}
                   onRewindToMessage={onRewindToMessage}
+                  onCodexHistory={onCodexHistory}
                   selectedProject={selectedProject}
                   provider={provider}
                   sessionId={selectedSession?.id}

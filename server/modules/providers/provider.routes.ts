@@ -15,6 +15,7 @@ import { providerTokenUsageService } from '@/modules/providers/services/provider
 import { providerSkillsService } from '@/modules/providers/services/skills.service.js';
 import { sessionConversationsSearchService } from '@/modules/providers/services/session-conversations-search.service.js';
 import { sessionsService } from '@/modules/providers/services/sessions.service.js';
+import { branchCodexHistory } from './services/codex-history-branch.service.js';
 import { sessionRewindService } from '@/modules/providers/services/session-rewind.service.js';
 import { getRequestRuntimeContext } from '@/shared/request-context.js';
 import { getActiveAccountDir } from '@/shared/session-scope.js';
@@ -948,8 +949,11 @@ router.get(
   '/sessions/:sessionId/pending-first-message',
   asyncHandler(async (req: Request, res: Response) => {
     const sessionId = String(req.params.sessionId ?? '');
+    const pendingFirstMessage = sessionsService.getPendingFirstMessage(sessionId);
+    const branch = pendingFirstMessage ? sessionsDb.getCodexBranch(sessionId) : null;
     res.json(createApiSuccessResponse({
-      pendingFirstMessage: sessionsService.getPendingFirstMessage(sessionId),
+      pendingFirstMessage,
+      ...(branch ? { clientMessageId: `codex-edit-${sessionId}`, attachments: JSON.parse(branch.attachments) } : {}),
     }));
   }),
 );
@@ -1091,6 +1095,43 @@ router.post(
     }
     const result = await sessionRewindService.rewind({ sessionId, messageId, text });
     res.json(createApiSuccessResponse(result));
+  }),
+);
+
+router.get(
+  '/sessions/:sessionId/history-branch',
+  asyncHandler(async (req: Request, res: Response) => {
+    const sessionId = parseSessionId(req.params.sessionId);
+    assertSessionRowAllowed(sessionId);
+    const source = sessionsDb.getCodexBranch(sessionId);
+    const parentSessionId = source && sessionsDb.getSessionById(source.parent_id) ? source.parent_id : null;
+    if (parentSessionId) assertSessionRowAllowed(parentSessionId);
+    res.json(createApiSuccessResponse({ parentSessionId }));
+  }),
+);
+
+router.post(
+  '/sessions/:sessionId/history-branch',
+  asyncHandler(async (req: Request, res: Response) => {
+    const sessionId = parseSessionId(req.params.sessionId);
+    assertSessionRowAllowed(sessionId);
+    const { requestId, messageId, editedText } = req.body ?? {};
+    if (typeof requestId !== 'string' || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(requestId)
+      || typeof messageId !== 'string' || !/^codex-turn-[a-z0-9_-]{1,128}$/i.test(messageId)
+      || (editedText !== null && (typeof editedText !== 'string' || !editedText.trim() || editedText.length > 250_000))) {
+      throw new AppError('Проверьте выбранное сообщение и текст правки.', { statusCode: 400 });
+    }
+    res.json(createApiSuccessResponse(await branchCodexHistory({ sessionId, requestId, messageId, editedText })));
+  }),
+);
+
+router.get(
+  '/sessions/:sessionId/usage-account',
+  asyncHandler(async (req: Request, res: Response) => {
+    const sessionId = parseSessionId(req.params.sessionId);
+    assertSessionRowAllowed(sessionId);
+    res.set('Cache-Control', 'private, no-store');
+    res.json(createApiSuccessResponse({ connectionId: sessionsDb.getDevinUsageConnection(sessionId) }));
   }),
 );
 

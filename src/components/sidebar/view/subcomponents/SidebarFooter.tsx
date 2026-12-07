@@ -4,9 +4,8 @@ import type { TFunction } from 'i18next';
 import SidebarAccountSwitcher from './SidebarAccountSwitcher';
 
 type SidebarFooterProps = {
-  // Multi-account labeling (both optional, off by default - see server ACCOUNT_LABEL /
-  // SWITCH_ACCOUNT_URL env vars). accountLabel null means the badge is hidden entirely;
-  // switchAccountUrl null means the badge renders without the "Switch account" link.
+  sessionId: string | null;
+  sessionProvider: string | null;
   accountLabel: string | null;
   switchAccountUrl: string | null;
   // Real Claude account email for this instance (server-read from
@@ -19,18 +18,14 @@ type SidebarFooterProps = {
 };
 
 export default function SidebarFooter({
+  sessionId,
+  sessionProvider,
   accountLabel,
   switchAccountUrl,
   accountEmail,
   onShowSettings,
   t,
 }: SidebarFooterProps) {
-  // Без ACCOUNT_LABEL блок аккаунта раньше не показывался вовсе, и свежая
-  // установка выглядела иначе, чем у владельца (Егор, 17.09.26). Теперь блок
-  // есть всегда с подписью «Claude», а переключатель сам прячется, если почта
-  // аккаунта неизвестна (не владелец площадки) — пустой плашки не бывает.
-  const shownAccountLabel = accountLabel ?? 'Claude';
-  const hideWithoutEmail = !accountLabel;
   return (
     <div className="flex-shrink-0" style={{ paddingBottom: 'env(safe-area-inset-bottom, 0)' }}>
       {/* Settings */}
@@ -47,32 +42,6 @@ export default function SidebarFooter({
         </button>
       </div>
 
-      {/* Desktop account indicator: only rendered when the server was started with
-          ACCOUNT_LABEL set (multi-instance setup, one instance per account). */}
-      {shownAccountLabel && (
-        <div className="hidden px-2 pb-1.5 md:block">
-          {/* The badge doubles as the account switcher when this user has more
-              than one real Claude account wired up - see
-              SidebarAccountSwitcher for why it lives here and not only in
-              Settings. With a single account it renders exactly as before. */}
-          <SidebarAccountSwitcher
-            accountLabel={shownAccountLabel}
-            accountEmail={accountEmail}
-            hideWithoutEmail={hideWithoutEmail}
-            variant="desktop"
-          />
-          {switchAccountUrl && (
-            <a
-              href={switchAccountUrl}
-              className="mt-1 flex items-center gap-1 px-1 text-xs font-medium text-violet-600 hover:text-violet-800 dark:text-violet-300 dark:hover:text-violet-100"
-            >
-              <ArrowLeftRight className="h-3 w-3" />
-              {t('actions.switchAccount')}
-            </a>
-          )}
-        </div>
-      )}
-
       {/* Mobile settings */}
       <div className="px-3 pb-3 pt-3 md:hidden">
         <button
@@ -86,27 +55,20 @@ export default function SidebarFooter({
         </button>
       </div>
 
-      {/* Mobile account indicator: only rendered when the server was started with
-          ACCOUNT_LABEL set (multi-instance setup, one instance per account). */}
-      {shownAccountLabel && (
-        <div className="px-3 pb-3 md:hidden">
-          <SidebarAccountSwitcher
-            accountLabel={shownAccountLabel}
-            accountEmail={accountEmail}
-            hideWithoutEmail={hideWithoutEmail}
-            variant="mobile"
-          />
-          {switchAccountUrl && (
-            <a
-              href={switchAccountUrl}
-              className="mt-1 flex items-center gap-1 px-1 text-xs font-medium text-violet-600 dark:text-violet-300"
-            >
-              <ArrowLeftRight className="h-3.5 w-3.5" />
-              {t('actions.switchAccount')}
-            </a>
-          )}
-        </div>
-      )}
+      <div className="px-3 pb-3 md:px-2 md:pb-1.5">
+        <SidebarAccountSwitcher
+          accountLabel={accountLabel ?? 'Claude'}
+          accountEmail={accountEmail}
+          sessionId={sessionId}
+          sessionProvider={sessionProvider}
+        />
+        {switchAccountUrl && (
+          <a href={switchAccountUrl} className="mt-1 flex items-center gap-1 px-1 text-xs font-medium text-violet-600 dark:text-violet-300">
+            <ArrowLeftRight className="h-3 w-3" />
+            {t('actions.switchAccount')}
+          </a>
+        )}
+      </div>
     </div>
   );
 }

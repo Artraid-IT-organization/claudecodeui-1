@@ -39,7 +39,7 @@ export function canReceiveProviderEvents(
   provider: string | null | undefined,
   sessionId?: string | null,
 ): boolean {
-  if (provider !== 'devin' || !OPEN_REGISTRATION) {
+  if ((provider !== 'devin' && provider !== 'codex') || !OPEN_REGISTRATION) {
     return true;
   }
   const userId = clientUserIds.get(client);
@@ -61,11 +61,11 @@ export function canReceiveProviderEvents(
 /**
  * Broadcast one JSON payload to every connected client allowed to see
  * `provider` traffic. `sessionId` вытаскивается из payload, если вызывающий
- * его явно не передал — нужен для per-user фильтрации devin-событий.
+ * его явно не передал — нужен для per-user фильтрации событий общих агентов.
  */
 export function broadcastRealtimeEvent(payload: string, provider?: string | null, sessionId?: string | null): void {
   let sid = sessionId ?? null;
-  if (provider === 'devin' && sid == null) {
+  if ((provider === 'devin' || provider === 'codex') && sid == null) {
     try {
       const parsed = JSON.parse(payload) as { sessionId?: unknown; newSessionId?: unknown };
       sid = typeof parsed.sessionId === 'string' ? parsed.sessionId
