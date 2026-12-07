@@ -82,6 +82,28 @@ export function isPlatformOwnerWebUser(userId: number): boolean {
 }
 
 /**
+ * Web users trusted to run turns under `bypassPermissions` inside their
+ * workspace scope. On OPEN_REGISTRATION instances the workspace hardening
+ * demotes `bypassPermissions` to the default mode for every non-owner —
+ * people listed here keep the mode they select (e.g. ssh to other hosts
+ * from a workspace-scoped Codex turn). Platform owners are exempt already.
+ *
+ * Configured via `BYPASS_PERMISSIONS_WEB_USER_IDS` (comma-separated numbers).
+ * Empty by default — no behavior change unless explicitly set.
+ */
+const _bypassAllowedIds: Set<number> = new Set(
+  (process.env.BYPASS_PERMISSIONS_WEB_USER_IDS ?? '')
+    .split(',')
+    .map((s) => Number(s.trim()))
+    .filter((n) => Number.isFinite(n) && n > 0)
+);
+
+export function isBypassAllowedWebUser(userId: number | string | null | undefined): boolean {
+  const numericUserId = userId === null || userId === undefined ? Number.NaN : Number(userId);
+  return Number.isFinite(numericUserId) && _bypassAllowedIds.has(numericUserId);
+}
+
+/**
  * Whether this web user may use the host's Codex login (~/.codex/auth.json).
  *
  * Codex has no per-user login on this server: the SDK and the limits reader

@@ -793,16 +793,20 @@
     animation: chat-shimmer-sweep 1.6s linear infinite;
   }
 
-  /* «Догружаю историю» у низа ленты: в потоке, как «печатает…» в мессенджере,
-     отдельно от activity-плашки над полем ввода. */
+  /* «Догружаю историю» — оверлей у низа видимой ленты (не в потоке: монтирование
+     не двигает разметку и скролл), отдельно от activity-плашки над полем ввода. */
   .chat-history-sync {
     display: flex;
     align-items: center;
     justify-content: center;
     gap: 0.5rem;
-    padding: 0.5rem 0;
+    padding: 0.25rem 0.75rem;
     font-size: 0.75rem;
     color: rgb(128 128 128 / 0.9);
+    border-radius: 9999px;
+    border: 1px solid hsl(var(--border) / 0.5);
+    background: hsl(var(--background) / 0.85);
+    backdrop-filter: blur(4px);
   }
 
   .chat-history-sync__spinner {

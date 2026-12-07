@@ -1,6 +1,6 @@
 import { getRequestRuntimeContext } from '@/shared/request-context.js';
 import type { LLMProvider } from '@/shared/types.js';
-import { OPEN_REGISTRATION, isPlatformOwnerWebUser } from '@/shared/utils.js';
+import { isBypassAllowedWebUser, OPEN_REGISTRATION, isPlatformOwnerWebUser } from '@/shared/utils.js';
 
 /**
  * Static, backend-owned description of what one provider integration supports.
@@ -140,14 +140,16 @@ function resolveDefaultPermissionMode(capabilities: ProviderCapabilities): strin
 
   const userId = getRequestRuntimeContext()?.userId;
   const numericUserId = userId === undefined || userId === null ? NaN : Number(userId);
-  return Number.isFinite(numericUserId) && isPlatformOwnerWebUser(numericUserId)
+  return Number.isFinite(numericUserId)
+    && (isPlatformOwnerWebUser(numericUserId) || isBypassAllowedWebUser(numericUserId))
     ? configured
     : capabilities.defaultPermissionMode;
 }
 
 function withResolvedDefault(capabilities: ProviderCapabilities): ProviderCapabilities {
   const userId = getRequestRuntimeContext()?.userId;
-  const scoped = OPEN_REGISTRATION && (!userId || !isPlatformOwnerWebUser(Number(userId)));
+  const scoped = OPEN_REGISTRATION
+    && (!userId || (!isPlatformOwnerWebUser(Number(userId)) && !isBypassAllowedWebUser(userId)));
   const permissionModes = scoped
     ? capabilities.permissionModes.filter((mode) => mode !== 'bypassPermissions')
     : capabilities.permissionModes;
@@ -166,11 +168,14 @@ function withResolvedDefault(capabilities: ProviderCapabilities): ProviderCapabi
  * Capability contract consumed by provider routes and the WebSocket dispatcher.
  */
 export const providerCapabilitiesService = {
-  resolvePermissionMode(provider: LLMProvider, requested: unknown, workspaceRoot: string | null): string {
+  resolvePermissionMode(provider: LLMProvider, requested: unknown, workspaceRoot: string | null, userId?: string | number | null): string {
     const { permissionModes, defaultPermissionMode } = PROVIDER_CAPABILITIES[provider];
     if (requested === 'plan' && provider === 'codex' && process.env.CLOUDUI_CODEX_TRANSPORT === 'app-server') return 'plan';
     if (typeof requested !== 'string' || !permissionModes.includes(requested)) return defaultPermissionMode;
-    if (workspaceRoot && requested === 'bypassPermissions') return defaultPermissionMode;
+    // Chat-WS path has no ALS context — callers pass the user id explicitly.
+    const actorId = userId ?? getRequestRuntimeContext()?.userId;
+    if (workspaceRoot && requested === 'bypassPermissions'
+        && !isBypassAllowedWebUser(actorId)) return defaultPermissionMode;
     return requested;
   },
   getProviderCapabilities(provider: LLMProvider): ProviderCapabilities {

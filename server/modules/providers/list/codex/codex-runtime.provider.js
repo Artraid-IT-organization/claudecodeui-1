@@ -31,6 +31,7 @@ import { chatMessagesDb } from '@/modules/database/index.js';
 import {
   createCompleteMessage,
   createNormalizedMessage,
+  isBypassAllowedWebUser,
   readCodexContextTokenUsage,
 } from '@/shared/utils.js';
 
@@ -359,7 +360,12 @@ export async function queryCodex(command, options = {}, ws, context) {
       appSessionId: sessionId,
       appRunId: options.appRunId,
       clientMessageId: options.clientMessageId,
-      allowEscalatingApprovals: !options.actorWorkspaceRoot,
+      // Воркспейс-пользователям эскалации не показываем (комната держит их в
+      // своей зоне) — кроме явно доверенных BYPASS_PERMISSIONS_WEB_USER_IDS:
+      // кому разрешён bypass, тому бессмысленно резать окно разрешений.
+      // ALS-контекста на ws-пути нет — пользователя берём из сокета.
+      allowEscalatingApprovals: !options.actorWorkspaceRoot
+        || isBypassAllowedWebUser(ws?.userId ?? options.userId),
       planMode: permissionMode === 'plan',
       providerSessionId,
       sessionSummary,

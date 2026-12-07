@@ -164,24 +164,6 @@ function ChatMessagesPane({
   selectedProject,
 }: ChatMessagesPaneProps) {
   const { t } = useTranslation('chat');
-  // Индикатор «догружаю историю» монтируется с задержкой 250 мс — после того,
-  // как лента уже доскроллена к последнему сообщению. Без доводки его высота
-  // уходит под фолд: пользователь у низа увидел бы только дёрганье.
-  const lastSyncScrollAtRef = useRef(0);
-  useLayoutEffect(() => {
-    if (!isHistorySyncing) return;
-    const el = scrollContainerRef.current;
-    if (!el) return;
-    // Доводка — не чаще раза в 15 с: при повторных рефрешах (реконнекты,
-    // upsert-пачки) индикатор монтируется снова, и каждая доводка дёргала бы
-    // ленту вниз заново.
-    if (Date.now() - lastSyncScrollAtRef.current < 15_000) return;
-    const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 120;
-    if (nearBottom) {
-      el.scrollTop = el.scrollHeight;
-      lastSyncScrollAtRef.current = Date.now();
-    }
-  }, [isHistorySyncing, scrollContainerRef]);
   // Вся работа между сообщением и ответом — одной свёрнутой строкой «Ход работы»,
   // как в Claude Code для VS Code; внутри — ключевые мысли и сделанные шаги.
   // Егор 13.09.26: «должно быть только то, что мне нужно знать в размышлениях и
@@ -490,19 +472,26 @@ function ChatMessagesPane({
             });
           })()}
 
-          {isHistorySyncing && (
-            <div
-              className="chat-history-sync"
-              role="status"
-              aria-live="polite"
-            >
-              <span className="chat-history-sync__spinner" aria-hidden="true" />
-              <span>{t('session.loading.historySyncing')}</span>
-            </div>
-          )}
         </>
       )}
       </div>
+
+      {/* «Догружаю историю» — оверлей у нижней кромки видимой ленты, вне
+          потока сообщений: обёртка нулевой высоты ничего в разметке не
+          сдвигает, поэтому появление/исчезновение не дёргает чат. sticky
+          держит плашку у низа вьюпорта, пока её якорь ниже края. */}
+      {isHistorySyncing && (
+        <div className="pointer-events-none sticky bottom-2 z-10 flex h-0 items-end justify-center overflow-visible">
+          <div
+            className="chat-history-sync"
+            role="status"
+            aria-live="polite"
+          >
+            <span className="chat-history-sync__spinner" aria-hidden="true" />
+            <span>{t('session.loading.historySyncing')}</span>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

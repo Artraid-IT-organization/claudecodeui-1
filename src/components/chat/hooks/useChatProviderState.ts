@@ -203,6 +203,12 @@ export function useChatProviderState({ selectedSession, selectedProject: _select
   const [providerModelsLoading, setProviderModelsLoading] = useState(true);
 
   const providerModelsRequestIdRef = useRef(0);
+  // Каталог моделей: провал загрузки (рестарт сайта, обрыв связи в момент
+  // открытия страницы) прятал секцию выбора модели до перезагрузки страницы —
+  // пока каталог неполон, догружаем его повторами и на возврат во вкладку.
+  const providerModelsStaleRef = useRef(true);
+  const providerModelsRetryAttemptRef = useRef(0);
+  const providerModelsRetryTimerRef = useRef<number | null>(null);
   const sessionSelectionLoadRequestIdRef = useRef(0);
   const sessionModelMutationIdRef = useRef(0);
   const sessionEffortMutationIdRef = useRef(0);
@@ -279,17 +285,49 @@ export function useChatProviderState({ selectedSession, selectedProject: _select
       });
 
       setProviderModelCatalog(nextCatalog);
+      providerModelsStaleRef.current = PROVIDERS.some((provider) => !nextCatalog[provider]);
     } catch (error) {
       console.error('Error loading provider models:', error);
+      providerModelsStaleRef.current = true;
     } finally {
       if (providerModelsRequestIdRef.current === requestId) {
         setProviderModelsLoading(false);
+        if (providerModelsStaleRef.current) {
+          providerModelsRetryAttemptRef.current += 1;
+          const delay = Math.min(5000 * 2 ** (providerModelsRetryAttemptRef.current - 1), 60_000);
+          providerModelsRetryTimerRef.current = window.setTimeout(() => {
+            providerModelsRetryTimerRef.current = null;
+            void loadProviderModels();
+          }, delay);
+        } else {
+          providerModelsRetryAttemptRef.current = 0;
+        }
       }
     }
   }, []);
 
   useEffect(() => {
     void loadProviderModels();
+    const retryWhenStale = () => {
+      if (providerModelsStaleRef.current) {
+        void loadProviderModels();
+      }
+    };
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') {
+        retryWhenStale();
+      }
+    };
+    window.addEventListener('online', retryWhenStale);
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      window.removeEventListener('online', retryWhenStale);
+      document.removeEventListener('visibilitychange', onVisible);
+      if (providerModelsRetryTimerRef.current !== null) {
+        window.clearTimeout(providerModelsRetryTimerRef.current);
+        providerModelsRetryTimerRef.current = null;
+      }
+    };
   }, [loadProviderModels]);
 
   useEffect(() => {

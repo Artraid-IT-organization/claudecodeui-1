@@ -806,7 +806,7 @@ async function runProviderTurn(input: {
     appRunId: run.runId,
     clientMessageId: run.pendingMessage?.id,
     actorWorkspaceRoot: runtimeContext.workspaceRoot,
-    permissionMode: providerCapabilitiesService.resolvePermissionMode(provider, clientOptions.permissionMode, runtimeContext.workspaceRoot),
+    permissionMode: providerCapabilitiesService.resolvePermissionMode(provider, clientOptions.permissionMode, runtimeContext.workspaceRoot, userId),
     images: uniqueAttachments.filter(isImageAttachmentDescriptor),
     files: uniqueAttachments.filter((descriptor) => !isImageAttachmentDescriptor(descriptor)),
     sessionId,
