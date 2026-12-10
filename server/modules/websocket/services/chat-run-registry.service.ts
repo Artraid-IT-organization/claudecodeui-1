@@ -1,7 +1,7 @@
 import path from 'node:path';
 
 import { chatGroupsDb, chatMessageQueueDb, chatMessagesDb, chatRunsDb, projectsDb, sessionsDb } from '@/modules/database/index.js';
-import { isRecordedAgentAlive, isSurvivorRunning, listSurvivors } from '@/modules/providers/index.js';
+import { isRecordedAgentAlive, isSurvivorRunning, listSurvivors, stopRecordedAgents } from '@/modules/providers/index.js';
 import { generateDisplayName } from '@/modules/projects/index.js';
 import { ChatSessionWriter } from '@/modules/websocket/services/chat-session-writer.service.js';
 import { broadcastRealtimeEvent } from '@/modules/websocket/services/websocket-state.service.js';
@@ -886,6 +886,14 @@ function sweepRunsOnce(): void {
 
     if (age > RUN_STUCK_BOOTSTRAP_MS && now - run.lastActivityAt > RUN_STUCK_BOOTSTRAP_MS) {
       console.warn(`[run-watchdog] чат ${run.appSessionId}: сборка хода висит ${Math.round(age / 60_000)} мин без единого события — закрываю`);
+      // Закрыть ход и бросить процесс — значит оставить сироту, держащего
+      // замок беседы: обход очереди запустит сообщение заново, оно упрётся
+      // в живой замок и через 10 минут будет закрыто так же — цикл инцидента
+      // 10.12.26. Живого кандидата в записи live-runs добиваем вместе с ходом.
+      const stopped = stopRecordedAgents(run.appSessionId);
+      if (stopped > 0) {
+        console.warn(`[run-watchdog] чат ${run.appSessionId}: добито ${stopped} процесс(а/ов) зависшей сборки`);
+      }
       chatRunRegistry.failRunSilentlyDead(
         run,
         'Запуск агента завис до начала ответа и не дожил до результата. Отправьте сообщение ещё раз.',

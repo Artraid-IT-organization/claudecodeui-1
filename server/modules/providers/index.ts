@@ -14,6 +14,7 @@ export {
   isRecordedAgentAlive,
   isSurvivorRunning,
   listSurvivors,
+  stopRecordedAgents,
   stopSurvivor,
 } from './list/claude/survivor-runs.js';
 export { getLiveLimits, recordRateLimitEvent } from './services/usage-limits.store.js';

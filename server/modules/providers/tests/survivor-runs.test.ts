@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { appendFile, mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
+import { appendFile, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -17,6 +17,7 @@ import {
   readCodexEventPhase,
   resetSurvivorsForTests,
   spawnSurvivableClaude,
+  stopRecordedAgents,
   stopSurvivor,
 } from '@/modules/providers/list/claude/survivor-runs.js';
 
@@ -350,5 +351,34 @@ test('a finished worker without a provider terminal record has an unknown outcom
     adoptSurvivors({ pollMs: 0, onGone: (_, _provider, result) => outcomes.push(result) });
     adoptSurvivors({ pollMs: 0, onGone: (_, _provider, result) => outcomes.push(result) });
     assert.deepEqual(outcomes, ['unknown']);
+  });
+});
+
+test('stopRecordedAgents добивает процесс по записи live-runs без усыновления (инцидент 10.12.26)', async () => {
+  await withLiveDir(async (dir) => {
+    // Гонка уборки старого хода со стартом нового уносила регистрацию хода из
+    // реестра рантайма: канал жив, процесс жив, а runtime.abort его не видит.
+    // Запись в live-runs при этом есть всегда — по ней и добиваем.
+    spawnSurvivableClaude(fakeAgent(60000), { appSessionId: 'chat-lost' });
+    spawnSurvivableClaude(fakeAgent(60000), { appSessionId: 'chat-neighbor' });
+    // У обёртки супервизора pid наружу не отдан — читаем его из записей.
+    const pidOf = async (appSessionId: string): Promise<number> => {
+      for (const name of await readdir(dir)) {
+        const record = JSON.parse(await readFile(path.join(dir, name), 'utf8'));
+        if (record.appSessionId === appSessionId) return Number(record.pid);
+      }
+      throw new Error(`нет записи о ${appSessionId}`);
+    };
+    const ownPid = await pidOf('chat-lost');
+    const otherPid = await pidOf('chat-neighbor');
+
+    const stopped = stopRecordedAgents('chat-lost');
+    assert.equal(stopped, 1, 'один процесс этой беседы остановлен');
+    assert.ok(await waitFor(() => !alive(ownPid)), 'процесс беседы добит');
+    assert.equal(alive(otherPid), true, 'соседнюю беседу не задело');
+
+    assert.equal(stopRecordedAgents('chat-lost'), 0, 'запись снята — повторный заход пуст');
+    assert.equal(stopRecordedAgents('chat-neighbor'), 1, 'сосед добивается своим вызовом');
+    assert.ok(await waitFor(() => !alive(otherPid)), 'сосед тоже добит');
   });
 });

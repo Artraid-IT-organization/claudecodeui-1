@@ -48,6 +48,21 @@ import { readDevinTokenUsage } from '@/modules/providers/list/devin/devin-usage.
 const activeDevinRuns = new Map();
 
 /**
+ * Снимает ход с реестра активных, только если запись всё ещё принадлежит
+ * ему самому. По `complete` остановленного хода очередь запускает следующее
+ * сообщение за миллисекунды ДО конца уборки прежнего runtime (cancel идёт
+ * в агент сотни миллисекунд): finish старого хода со стертым без проверки
+ * `delete` уносил регистрацию НОВОГО хода — и «стоп» больше не находил его
+ * процесс, агент уходил в сироты и держал замок беседы часами
+ * (инцидент 10.12.26, чат «Артрейд — перехват клиентов»).
+ */
+function releaseActiveRun(sessionKey, run) {
+  if (sessionKey && activeDevinRuns.get(sessionKey) === run) {
+    activeDevinRuns.delete(sessionKey);
+  }
+}
+
+/**
  * Незакрытые запросы разрешений Devin (permission gateway → UI).
  * requestId → { requestId, sessionKey, toolName, input, options, receivedAt,
  * respond, reattached }.
@@ -72,6 +87,20 @@ const DEVIN_USAGE_POLL_MS = 4_000;
  */
 const LOCK_HOLDER_POLL_MS = 2_000;
 const LOCK_HOLDER_WAIT_MS = 30 * 60_000;
+/**
+ * Ожидание живого держателя замка штатно молчит до 30 минут, а сторож ходов
+ * закрывает «сборку без единого события» уже через 10 — и обход очереди
+ * запускал то же сообщение вторым процессом, пока первый ещё ждал
+ * (инцидент 10.12.26: к концу часа беседу ждала толпа дублей). Поэтому
+ * ожидание периодически повторяет свой статус: любое событие хода — метка
+ * жизни для сторожа. Интервал с запасом меньше сторожевых 10 минут.
+ * Тесты сжимают время через DEVIN_LOCK_HEARTBEAT_MS/DEVIN_LOCK_POLL_MS.
+ */
+const LOCK_HOLDER_HEARTBEAT_MS = 4 * 60_000;
+const envMs = (name, fallback) => {
+  const value = Number(process.env[name]);
+  return Number.isFinite(value) && value > 0 ? value : fallback;
+};
 const LOCK_ZOMBIE_RETRIES = 3;
 /**
  * Пауза после добития сироты-держателя замка перед повтором session/load
@@ -856,9 +885,7 @@ async function attemptDevinTurn(command, options = {}, ws, context, route, provi
   // Команды Devin, меняющие модель изнутри чата ("/model opus", "/fusion", "/adaptive"), обошли бы
   // выбор модели из пикера — до запуска агента такой ход отклоняем.
   if (/^\s*\/(model|fusion|adaptive)\b/i.test(String(command ?? ''))) {
-    if (sessionKey) {
-      activeDevinRuns.delete(sessionKey);
-    }
+    releaseActiveRun(sessionKey, run);
     sendMessage(ws, createNormalizedMessage({
       provider: 'devin',
       sessionId: sessionId || null,
@@ -982,9 +1009,7 @@ async function attemptDevinTurn(command, options = {}, ws, context, route, provi
       run.usageTimer = null;
     }
 
-    if (sessionKey) {
-      activeDevinRuns.delete(sessionKey);
-    }
+    releaseActiveRun(sessionKey, run);
 
     try {
       child.kill('SIGTERM');
@@ -1036,9 +1061,7 @@ async function attemptDevinTurn(command, options = {}, ws, context, route, provi
   // Уборка неудачной попытки без `complete` в UI: ход продолжается на другом
   // канале, и сказать «закончилось» было бы ложью.
   const silentCleanup = () => {
-    if (sessionKey) {
-      activeDevinRuns.delete(sessionKey);
-    }
+    releaseActiveRun(sessionKey, run);
     cancelPendingPermissions(sessionKey, ws, sessionId || run.devinSessionId);
     if (run.unregisterSurvivor) {
       run.unregisterSurvivor();
@@ -1188,8 +1211,19 @@ async function attemptDevinTurn(command, options = {}, ws, context, route, provi
           //   конца держателя (он пишет в ту же sessions.db) и грузим сессию —
           //   для человека это обычная очередь «ответ → следующее сообщение».
           let lockWaitNotified = false;
+          let lockNoticeSentAt = 0;
           let zombieRetries = 0;
           const lockWaitDeadline = Date.now() + LOCK_HOLDER_WAIT_MS;
+          const lockHeartbeatMs = envMs('DEVIN_LOCK_HEARTBEAT_MS', LOCK_HOLDER_HEARTBEAT_MS);
+          const lockPollMs = envMs('DEVIN_LOCK_POLL_MS', LOCK_HOLDER_POLL_MS);
+          const lockWaitStatus = (minutes) => createNormalizedMessage({
+            provider: 'devin',
+            sessionId: sessionId || run.devinSessionId || null,
+            kind: 'status',
+            text: minutes > 0
+              ? `Прошлый ответ в этом чате ещё дописывается (жду уже ${minutes} мин) — сообщение отправлю, как только он завершится.`
+              : 'Прошлый ответ в этом чате ещё дописывается — сообщение отправлю, как только он завершится.',
+          });
           for (;;) {
             try {
               const loadResult = await connection.call('session/load', {
@@ -1225,15 +1259,17 @@ async function attemptDevinTurn(command, options = {}, ws, context, route, provi
               if (!run.aborted && holderPid && isDevinPidAlive(holderPid) && Date.now() < lockWaitDeadline) {
                 if (!lockWaitNotified) {
                   lockWaitNotified = true;
+                  lockNoticeSentAt = Date.now();
                   console.warn(`[Devin] беседу ${providerSessionId} держит живой процесс ${holderPid} — жду конца его хода`);
-                  sendMessage(ws, createNormalizedMessage({
-                    provider: 'devin',
-                    sessionId: sessionId || run.devinSessionId || null,
-                    kind: 'status',
-                    text: 'Прошлый ответ в этом чате ещё дописывается — сообщение отправлю, как только он завершится.',
-                  }));
+                  sendMessage(ws, lockWaitStatus(0));
+                } else if (Date.now() - lockNoticeSentAt >= lockHeartbeatMs) {
+                  // Метка жизни для сторожа ходов: без неё штатное ожидание
+                  // замка выглядело «сборка висит без единого события».
+                  lockNoticeSentAt = Date.now();
+                  const waitedMin = Math.max(1, Math.round((Date.now() - (lockWaitDeadline - LOCK_HOLDER_WAIT_MS)) / 60_000));
+                  sendMessage(ws, lockWaitStatus(waitedMin));
                 }
-                await new Promise((r) => setTimeout(r, LOCK_HOLDER_POLL_MS));
+                await new Promise((r) => setTimeout(r, lockPollMs));
                 continue;
               }
               if (run.aborted || Date.now() > lockWaitDeadline || zombieRetries >= LOCK_ZOMBIE_RETRIES) {

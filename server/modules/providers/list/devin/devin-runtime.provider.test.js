@@ -89,6 +89,17 @@ rl.on('line', (line) => {
       break;
     case 'session/prompt': {
       if (process.env.DEVIN_HANG === '1') return; // never answer → abort test
+      if (process.env.DEVIN_HANG_MS) {
+        // Висит ограниченно, потом отвечает: тест гонки остановки даже при
+        // регрессии завершается чисто, а не висит на живом процессе.
+        const delayMs = Number(process.env.DEVIN_HANG_MS) || 15000;
+        setTimeout(() => {
+          notify('session/update', { sessionId: msg.params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'LIVE-REPLY' } } });
+          respond(msg.id, { stopReason: 'end_turn' });
+          setTimeout(() => process.exit(0), 500);
+        }, delayMs);
+        return;
+      }
       const sid = msg.params.sessionId;
       promptCount += 1;
       // Подписка = credentials.toml под XDG_DATA_HOME процесса; «limited» — исчерпана.
@@ -1060,5 +1071,83 @@ test('devin supervisor: ход переживает разрыв клиента,
     await waitFor(() => {
       try { process.kill(child.pid, 0); return false; } catch { return true; }
     }, 5000, 'agent reaped after disconnect without prompt');
+  });
+});
+
+test('devin runtime: гонка остановки — уборка старого хода не снимает регистрацию нового (инцидент 10.12.26)', async () => {
+  await withFakeDevin(async (tempRoot) => {
+    // Кейс инцидента: ход 1 остановлен, очередь запустила ход 2 той же
+    // беседы за миллисекунды до finish() первого — безусловный delete в
+    // уборке старого хода уносил регистрацию НОВОГО, и его остановка
+    // возвращала false: процесс оставался сиротой и держал замок беседы.
+    process.env.DEVIN_HANG_MS = '15000';
+    const writer1 = makeWriter();
+    const run1Promise = devinRuntime.run('Первый', { cwd: tempRoot, sessionId: 'app-race' }, writer1, runtimeContext);
+    await waitFor(() => writer1.sessionId === 'devin-sess-1', 5000, 'run1 session created');
+
+    assert.equal(devinRuntime.abort('app-race'), true, 'первая остановка находит первый ход');
+
+    // Очередь запускает следующий ход сразу — старый ещё в трёхсекундной
+    // отсрочке SIGKILL, его finish() с уборкой впереди.
+    const writer2 = makeWriter();
+    const run2Promise = devinRuntime.run('Второй', { cwd: tempRoot, sessionId: 'app-race' }, writer2, runtimeContext);
+    await waitFor(() => writer2.sessionId === 'devin-sess-1', 5000, 'run2 session created');
+
+    await run1Promise; // уборка первого хода прошла — регистрация второго обязана уцелеть
+
+    assert.equal(devinRuntime.abort('app-race'), true, 'остановка после гонки находит именно новый ход');
+    await run2Promise;
+
+    const completes2 = writer2.messages.filter((m) => m.kind === 'complete');
+    assert.equal(completes2.length, 1);
+    assert.equal(completes2[0].aborted, true);
+    delete process.env.DEVIN_HANG_MS;
+  });
+});
+
+test('devin runtime: ожидание живого держателя замка шлёт метки жизни для сторожа ходов', async () => {
+  await withFakeDevin(async (tempRoot) => {
+    // Ожидание замка штатно молчит до 30 минут, а сторож закрывает «сборку
+    // без единого события» через 10 — обход очереди плодил дублей (10.12.26).
+    // Метка жизни — повтор статуса ожидания: любое событие хода освежает
+    // lastActivityAt. Время сжато DEVIN_LOCK_HEARTBEAT_MS/DEVIN_LOCK_POLL_MS.
+    const { spawn } = await import('node:child_process');
+    const holder = spawn('bash', ['-c', 'exec -a "devin acp x" sleep 60'], { stdio: 'ignore' });
+    await waitFor(() => {
+      try { process.kill(holder.pid, 0); return true; } catch { return false; }
+    }, 5000, 'holder alive');
+    // Держатель числится в live-runs (живой чужой ход) — его ждут, а не добивают.
+    const { registerSurvivableProcess } = await import('../claude/survivor-runs.js');
+    registerSurvivableProcess(holder.pid, { appSessionId: 'holder-run', provider: 'devin' });
+
+    process.env.DEVIN_SESSION_LOCKED = '1';
+    process.env.DEVIN_LOCK_PID = String(holder.pid);
+    process.env.DEVIN_LOCK_HEARTBEAT_MS = '200';
+    process.env.DEVIN_LOCK_POLL_MS = '50';
+    try {
+      await setupExhaustedLane(tempRoot, { hostSession: true });
+      const writer = makeWriter();
+      const runPromise = devinRuntime.run('Hi', { cwd: tempRoot, sessionId: 'app-resume' }, writer, runtimeContext).catch(() => {});
+
+      await waitFor(
+        () => writer.messages.filter((m) => m.kind === 'status' && /жду уже/.test(m.text || '')).length >= 2,
+        5000,
+        'lock-wait heartbeats',
+      );
+      assert.ok(
+        writer.messages.some((m) => m.kind === 'status' && /ещё дописывается/.test(m.text || '')),
+        'первое уведомление об ожидании ушло сразу',
+      );
+
+      assert.equal(devinRuntime.abort('app-resume'), true, 'ожидающий замок ход останавливается');
+      await runPromise;
+    } finally {
+      try { holder.kill('SIGKILL'); } catch { /* уже умер */ }
+      delete process.env.DEVIN_SESSION_LOCKED;
+      delete process.env.DEVIN_LOCK_PID;
+      delete process.env.DEVIN_LOCK_HEARTBEAT_MS;
+      delete process.env.DEVIN_LOCK_POLL_MS;
+      restoreLaneEnv();
+    }
   });
 });

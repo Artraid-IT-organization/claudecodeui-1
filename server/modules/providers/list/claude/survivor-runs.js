@@ -793,6 +793,62 @@ export function listSurvivors() {
   }));
 }
 
+/**
+ * «Стоп» по записям live-runs, минуя карту усыновлённых: человек просил
+ * остановить ход, а runtime его потерял (гонка уборки старого хода со
+ * стартом нового — инцидент 10.12.26). Запись об усыновлённых пишется
+ * только при подъёме сервера, поэтому stopSurvivor такой процесс не видел
+ * вовсе, хотя он числится в live-runs и держит чат.
+ *
+ * Убиваются только процессы, чей cmdline ещё похож на агента своего
+ * провайдера (isAgentAlive — защита от переиспользованного pid). Сначала
+ * SIGTERM, через 2 с страховочный SIGKILL — как в обычном abort рантайма.
+ * Возвращает число процессов, которым сигнал ушёл.
+ */
+export function stopRecordedAgents(appSessionId) {
+  if (!appSessionId) return 0;
+  let files = [];
+  try {
+    files = fs.readdirSync(liveRunsDir()).filter((name) => name.endsWith('.json'));
+  } catch {
+    return 0;
+  }
+  let stopped = 0;
+  for (const name of files) {
+    let record;
+    try {
+      record = JSON.parse(fs.readFileSync(path.join(liveRunsDir(), name), 'utf8'));
+    } catch {
+      continue; // битая запись — не чей-то ход
+    }
+    if (record?.appSessionId !== appSessionId || !record?.pid) {
+      continue;
+    }
+    if (!isAgentAlive(record)) {
+      removeRecord(record.pid);
+      continue;
+    }
+    const pid = Number(record.pid);
+    try {
+      process.kill(pid, 'SIGTERM');
+      stopped += 1;
+    } catch {
+      // уже умер между проверкой и сигналом
+    }
+    const killer = setTimeout(() => {
+      try {
+        process.kill(pid, 'SIGKILL');
+      } catch {
+        // уже умер
+      }
+    }, 2_000);
+    killer.unref?.();
+    survivors.delete(appSessionId);
+    removeRecord(pid);
+  }
+  return stopped;
+}
+
 /** «Стоп» для пережившего перезапуск агента: сервер уже не держит его канал, остаётся сигнал. */
 export function stopSurvivor(appSessionId) {
   const survivor = survivors.get(appSessionId);

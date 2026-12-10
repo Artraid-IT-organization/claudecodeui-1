@@ -16,6 +16,7 @@ import {
   clampProjectProviderModel,
   resolvePinnedSessionProvider,
   describeDevinFailureForUser,
+  stopRecordedAgents,
 } from '@/modules/providers/index.js';
 import { chatRunRegistry, onChatRunCompleted } from '@/modules/websocket/services/chat-run-registry.service.js';
 import {
@@ -1205,7 +1206,22 @@ async function handleChatAbort(
   }
 
   chatRunRegistry.markAbortRequested(sessionId);
-  const success = await dependencies.runtime.abort(run.provider, sessionId);
+  let success = await dependencies.runtime.abort(run.provider, sessionId);
+
+  if (!success) {
+    // Runtime не нашёл этот ход в своём реестре — а процесс может быть жив:
+    // гонка уборки предыдущего хода со стартом нового уничтожала регистрацию
+    // (инцидент 10.12.26: процесс-сирота держал замок сессии ещё час, а каждый
+    // следующий запуск зависал в ожидании). Записи live-runs пишутся при старте
+    // процесса — добиваем по ним, минуя карту усыновлённых (запись об
+    // усыновлённых создаётся только при подъёме сервера, поэтому stopSurvivor
+    // такого процесса не видит вовсе).
+    const stopped = stopRecordedAgents(sessionId);
+    if (stopped > 0) {
+      console.warn(`[Chat] остановка хода ${sessionId}: runtime потерял процесс — добит по live-runs (${stopped} шт.)`);
+      success = true;
+    }
+  }
 
   chatRunRegistry.completeRun(sessionId, {
     exitCode: success ? 0 : 1,

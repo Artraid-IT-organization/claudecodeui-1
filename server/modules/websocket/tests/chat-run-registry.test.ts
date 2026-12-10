@@ -516,3 +516,56 @@ test('shutdown leaves a dispatched but unacknowledged prompt for reconciliation'
     assert.equal(run.pendingMessage?.id, 'possibly-sent');
   });
 });
+
+test('сторож закрывает зависшую сборку вместе с процессом — сироты замка больше нет (инцидент 10.12.26)', async () => {
+  await withIsolatedDatabase(async () => {
+    // Инцидент 10.12.26: ход, ожидающий живой замок беседы, молчал 10 минут —
+    // сторож закрывал его «завис до начала ответа», но процесс оставался ждать
+    // замок дальше, а обход очереди запускал то же сообщение вторым процессом.
+    sessionsDb.createAppSession('app-stuck-lock', 'devin', '/workspace/demo');
+    const connection = new FakeConnection();
+    const run = chatRunRegistry.startRun({
+      appSessionId: 'app-stuck-lock',
+      provider: 'devin',
+      providerSessionId: null,
+      connection,
+      userId: '1',
+    });
+    assert.ok(run);
+
+    // Живой процесс хода, записанный в live-runs (каталог изолированной базы).
+    const { spawn } = await import('node:child_process');
+    const { registerSurvivableProcess } = await import('@/modules/providers/list/claude/survivor-runs.js');
+    const fake = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)', 'claude', '--output-format', 'stream-json'], { stdio: 'ignore' });
+    registerSurvivableProcess(fake.pid!, { appSessionId: 'app-stuck-lock', provider: 'claude' });
+
+    run.startedAt = Date.now() - 11 * 60_000;
+    run.lastActivityAt = Date.now() - 11 * 60_000;
+
+    const { sweepRunsOnceForTests } = await import('@/modules/websocket/services/chat-run-registry.service.js');
+    sweepRunsOnceForTests();
+
+    assert.equal(run.status, 'completed', 'ход закрыт');
+    assert.ok(
+      connection.frames.some((frame) => frame.kind === 'error' && /завис до начала ответа/.test(String(frame.content))),
+      'человеку — понятная причина',
+    );
+
+    // Процесс добит вместе с ходом — замок беседы он больше не держит.
+    const gone = await (async () => {
+      for (let i = 0; i < 60; i += 1) {
+        try {
+          process.kill(fake.pid!, 0);
+          const { readFileSync } = await import('node:fs');
+          if (!readFileSync(`/proc/${fake.pid}/cmdline`, 'utf8')) return true; // зомби — тоже смерть
+        } catch {
+          return true;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      return false;
+    })();
+    try { fake.kill('SIGKILL'); } catch { /* уже добит сторожем */ }
+    assert.equal(gone, true, 'процесс зависшей сборки добит, а не оставлен ждать замок');
+  });
+});
