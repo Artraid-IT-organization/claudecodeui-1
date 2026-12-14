@@ -114,9 +114,12 @@ export class CodexProviderModels implements IProviderModels {
       return CODEX_PREDEFINED_MODELS;
     }
     const known = new Map(CODEX_PREDEFINED_MODELS.OPTIONS.map((option) => [option.value, option]));
-    const options = list.ids.map((id) => known.get(id) ?? { value: id, label: id });
-    const defaultId = list.defaultId && list.ids.includes(list.defaultId) ? list.defaultId : list.ids[0];
-    return { ...CODEX_PREDEFINED_MODELS, OPTIONS: options, DEFAULT: defaultId };
+    const options = list.models.map((model) => ({
+      label: model.value,
+      ...known.get(model.value),
+      ...model,
+    }));
+    return { OPTIONS: options, DEFAULT: list.defaultId };
   }
 
   async getCurrentActiveModel(): Promise<ProviderCurrentActiveModel> {

@@ -189,7 +189,8 @@
     "model": "Model",
     "effortDefault": "Default",
     "loadingModels": "Loading models…",
-    "modelMenu": "Select model and reasoning effort",
+    "modelMenu": "Select model",
+    "effortAuto": "Auto",
     "permissionHeading": "How should {{provider}} actions be approved?"
   },
   "providerSelection": {

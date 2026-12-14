@@ -540,7 +540,7 @@ export default function ChatComposer({
             />
         </PromptInputBody>
 
-        <PromptInputFooter className="gap-2">
+        <PromptInputFooter className="flex-wrap gap-2">
           {/*
             shrink-0 на самом ряду, а не только на его детях.
 
@@ -639,7 +639,7 @@ export default function ChatComposer({
                 режим доступа и отправка. */}
           </PromptInputTools>
 
-          <div className="flex min-w-0 items-center gap-1.5 sm:gap-2">
+          <div className="flex max-w-full flex-1 items-center justify-end gap-1.5 sm:gap-2">
             {/* min-w-0 + truncate lets this shrink (and ellipsize) under
                 space pressure instead of forcing PromptInputTools on the
                 left to overflow past its box and visually collide with it -
@@ -672,7 +672,7 @@ export default function ChatComposer({
             <div
               ref={hintRef}
               aria-hidden={!hintFits}
-              className={`min-w-0 flex-1 overflow-hidden whitespace-nowrap text-xs text-muted-foreground/50 transition-opacity duration-200 ${
+              className={`w-0 min-w-0 flex-1 overflow-hidden whitespace-nowrap text-xs text-muted-foreground/50 transition-opacity duration-200 ${
                 !hintFits || (input.trim() && !canQueueDraft) ? 'invisible opacity-0' : 'opacity-100'
               }`}
             >
@@ -680,7 +680,7 @@ export default function ChatComposer({
             </div>
             )}
 
-            <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
+            <div className="flex max-w-full shrink-0 items-center gap-1.5 sm:gap-2">
             <ComposerModelMenu
               effort={effort}
               effortOptions={availableEffortOptions}

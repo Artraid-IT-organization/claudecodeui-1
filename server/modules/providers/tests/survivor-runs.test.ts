@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { once } from 'node:events';
 import { appendFile, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -26,9 +27,21 @@ import {
 function fakeAgent(lifetimeMs: number) {
   return {
     command: process.execPath,
-    args: ['-e', `setTimeout(() => {}, ${lifetimeMs})`, 'claude', '--output-format', 'stream-json'],
+    args: ['-e', `process.stdout.write('ready\\n'); setTimeout(() => {}, ${lifetimeMs})`, 'claude', '--output-format', 'stream-json'],
     env: process.env,
   };
+}
+
+async function startReadyAgent(context: { appSessionId: string; configDir?: string }) {
+  const child = spawnSurvivableClaude(fakeAgent(60_000), context);
+  try {
+    // The PID is registered before the systemd launcher execs the agent.
+    await once(child.stdout!, 'data', { signal: AbortSignal.timeout(10_000) });
+    return child;
+  } catch (error) {
+    child.kill('SIGKILL');
+    throw error;
+  }
 }
 
 function alive(pid: number): boolean {
@@ -66,7 +79,7 @@ async function withLiveDir(runTest: (dir: string) => Promise<void>) {
 
 test('при остановке сервера уборка SDK не убивает агента, новый сервер его находит и может остановить', async () => {
   await withLiveDir(async (dir) => {
-    const child = spawnSurvivableClaude(fakeAgent(60000), { appSessionId: 'chat-1' });
+    const child = await startReadyAgent({ appSessionId: 'chat-1' });
     const files = await readdir(dir);
     assert.equal(files.length, 1, 'запись о запуске появилась');
     const pid = Number(files[0].replace('.json', ''));
@@ -94,7 +107,7 @@ test('копия сайта со своей базой не усыновляет
   resetSurvivorsForTests();
   try {
     process.env.DATABASE_PATH = path.join(root, 'prod', 'auth.db');
-    const child = spawnSurvivableClaude(fakeAgent(60000), { appSessionId: 'prod-chat' });
+    const child = await startReadyAgent({ appSessionId: 'prod-chat' });
     assert.equal((await readdir(path.join(root, 'prod', 'live-runs'))).length, 1, 'запись — рядом с базой боя');
     markShuttingDown();
 
@@ -317,13 +330,12 @@ test('переживший агент: этап известен сразу по
       await mkdir(path.dirname(transcript), { recursive: true });
       await writeFile(transcript, toolUse('a1', 'Agent'));
 
-      spawnSurvivableClaude(fakeAgent(60000), { appSessionId: 'chat-4', configDir });
+      await startReadyAgent({ appSessionId: 'chat-4', configDir });
       noteSurvivorProviderSession('chat-4', 'provider-4');
       markShuttingDown();
       adoptSurvivors({ pollMs: 0 });
       assert.deepEqual(getSurvivorPhase('chat-4'), { phase: 'agents', detail: '1' });
 
-      await new Promise((resolve) => setTimeout(resolve, 20));
       await appendFile(transcript, toolResult('a1'));
       const phases: unknown[] = [];
       pollSurvivors({ onPhase: (_id: string, phase: { phase: string; detail: string | null } | null, _provider: string) => { phases.push(phase); } });
@@ -359,8 +371,8 @@ test('stopRecordedAgents добивает процесс по записи live-
     // Гонка уборки старого хода со стартом нового уносила регистрацию хода из
     // реестра рантайма: канал жив, процесс жив, а runtime.abort его не видит.
     // Запись в live-runs при этом есть всегда — по ней и добиваем.
-    spawnSurvivableClaude(fakeAgent(60000), { appSessionId: 'chat-lost' });
-    spawnSurvivableClaude(fakeAgent(60000), { appSessionId: 'chat-neighbor' });
+    await startReadyAgent({ appSessionId: 'chat-lost' });
+    await startReadyAgent({ appSessionId: 'chat-neighbor' });
     // У обёртки супервизора pid наружу не отдан — читаем его из записей.
     const pidOf = async (appSessionId: string): Promise<number> => {
       for (const name of await readdir(dir)) {

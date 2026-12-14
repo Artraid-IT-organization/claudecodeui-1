@@ -7,6 +7,8 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { wrapInAgentRoom } from '@/shared/agent-rooms.js';
+import type { ProviderModelOption } from '@/shared/types.js';
+import { readObjectRecord, readOptionalString } from '@/shared/utils.js';
 
 /**
  * Codex subscription account and its usage windows, read from Codex itself.
@@ -269,7 +271,41 @@ async function queryAppServer(): Promise<CodexAccountLimits> {
   }
 }
 
-type CodexModelList = { ids: string[]; defaultId: string | null };
+type CodexModelList = {
+  models: Pick<ProviderModelOption, 'value' | 'effort'>[];
+  defaultId: string;
+};
+
+/** Normalize the account catalog for the Codex picker and runtime effort validation. */
+export function parseCodexModelList(data: unknown): CodexModelList | null {
+  if (!Array.isArray(data)) return null;
+  const models: CodexModelList['models'] = [];
+  let defaultId: string | undefined;
+  for (const row of data) {
+    const model = readObjectRecord(row);
+    const id = readOptionalString(model?.id);
+    if (!model || !id || model.hidden) continue;
+    if (model.isDefault) defaultId ??= id;
+
+    // Older servers omit the field. An explicit empty list, however, must
+    // override any historical effort choices for the same model.
+    const option: CodexModelList['models'][number] = { value: id };
+    if (Array.isArray(model.supportedReasoningEfforts)) {
+      const values: NonNullable<ProviderModelOption['effort']>['values'] = [];
+      for (const entry of model.supportedReasoningEfforts) {
+        const level = readObjectRecord(entry);
+        const value = readOptionalString(level?.reasoningEffort);
+        if (!value || value === 'default' || value.length > 32 || values.some((v) => v.value === value)) continue;
+        const description = readOptionalString(level?.description);
+        values.push(description ? { value, description } : { value });
+      }
+      const preferred = readOptionalString(model.defaultReasoningEffort);
+      option.effort = values.some((v) => v.value === preferred) ? { values, default: preferred } : { values };
+    }
+    models.push(option);
+  }
+  return models.length ? { models, defaultId: defaultId ?? models[0].value } : null;
+}
 
 const MODEL_LIST_TTL_MS = 10 * 60 * 1000;
 let modelListCache: { at: number; list: CodexModelList } | null = null;
@@ -280,11 +316,7 @@ async function queryModelList(): Promise<CodexModelList | null> {
   try {
     return await withCodexAppServer('codexmod', async (call) => {
       const result = await call('model/list', {});
-      const data = (result.data ?? []) as Array<{ id?: string; hidden?: boolean; isDefault?: boolean }>;
-      const visible = data.filter((model) => typeof model.id === 'string' && !model.hidden);
-      return visible.length
-        ? { ids: visible.map((model) => model.id as string), defaultId: visible.find((model) => model.isDefault)?.id ?? null }
-        : null;
+      return parseCodexModelList(result.data);
     });
   } catch {
     return null;

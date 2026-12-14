@@ -146,7 +146,8 @@
     "model": "Modelo",
     "effortDefault": "Por defecto",
     "loadingModels": "Cargando modelos…",
-    "modelMenu": "Seleccionar modelo y esfuerzo de razonamiento",
+    "modelMenu": "Seleccionar modelo",
+    "effortAuto": "Auto",
     "permissionHeading": "¿Cómo se deben aprobar las acciones de {{provider}}?"
   },
   "providerSelection": {

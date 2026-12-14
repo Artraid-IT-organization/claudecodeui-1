@@ -9,6 +9,7 @@ export type ComposerMenuAnchor = {
 
 const VIEWPORT_MARGIN = 8;
 const MENU_GAP = 8;
+const MIN_MENU_WIDTH = 200;
 
 /**
  * Positions a composer popover above its trigger and right-aligned to it.
@@ -33,12 +34,16 @@ export function useComposerMenuAnchor(
       return;
     }
 
-    const right = Math.max(VIEWPORT_MARGIN, window.innerWidth - rect.right);
+    // On narrow screens the model trigger can sit left of the menu's minimum width.
+    const right = Math.max(
+      VIEWPORT_MARGIN,
+      Math.min(window.innerWidth - rect.right, window.innerWidth - MIN_MENU_WIDTH - VIEWPORT_MARGIN),
+    );
     setAnchor({
       right,
       bottom: window.innerHeight - rect.top + MENU_GAP,
       maxHeight: Math.max(160, rect.top - MENU_GAP - VIEWPORT_MARGIN),
-      maxWidth: Math.max(200, Math.min(preferredWidth, window.innerWidth - right - VIEWPORT_MARGIN)),
+      maxWidth: Math.max(MIN_MENU_WIDTH, Math.min(preferredWidth, window.innerWidth - right - VIEWPORT_MARGIN)),
     });
   }, [preferredWidth]);
 

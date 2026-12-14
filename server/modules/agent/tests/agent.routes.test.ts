@@ -11,6 +11,10 @@ import { createAgentRouter } from '../agent.routes.js';
 
 type AgentDependencies = Parameters<typeof createAgentRouter>[0];
 
+// Node 22 can misread stdout diagnostics as binary test frames (nodejs/node#64061).
+const routeLog = test.mock.method(console, 'log', (...args: unknown[]) => console.error(...args));
+test.after(() => routeLog.mock.restore());
+
 function createDependencies(
   overrides: Partial<AgentDependencies> = {},
 ): AgentDependencies {

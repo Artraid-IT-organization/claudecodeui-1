@@ -13,11 +13,7 @@ import type {
   ProviderModelOption,
   ProviderModelsDefinition,
 } from '../../../types/app';
-import {
-  DEFAULT_EFFORT_VALUE,
-  FALLBACK_PROVIDER_EFFORT_VALUES,
-  toProviderEffortOptions,
-} from '../constants/providerEffort';
+import { DEFAULT_EFFORT_VALUE } from '../constants/providerEffort';
 import { reportProviderProbe } from '../../../hooks/providerProbe';
 import { readSelectedProviderRaw, writeSelectedProvider } from '../../../utils/selectedProvider';
 
@@ -374,14 +370,6 @@ export function useChatProviderState({ selectedSession, selectedProject: _select
     return modes[0] ?? 'default';
   }, [getPermissionModesForProvider, providerCapabilities]);
 
-  const getSupportsEffortForProvider = useCallback((targetProvider: LLMProvider): boolean => {
-    const capabilitySupport = providerCapabilities?.[targetProvider]?.supportsEffort;
-    if (typeof capabilitySupport === 'boolean') {
-      return capabilitySupport;
-    }
-    return Boolean(FALLBACK_PROVIDER_EFFORT_VALUES[targetProvider]?.length);
-  }, [providerCapabilities]);
-
   const pickStoredOrCurrent = (
     storageKey: string,
     current: string,
@@ -400,33 +388,14 @@ export function useChatProviderState({ selectedSession, selectedProject: _select
     return def.DEFAULT;
   };
 
-  const getModelOption = useCallback((
-    targetProvider: LLMProvider,
-    model: string,
-  ): ProviderModelOption | null => {
-    const definition = providerModelCatalog[targetProvider];
-    if (!definition) {
-      return null;
-    }
-
-    return definition.OPTIONS.find((option) => option.value === model) ?? null;
-  }, [providerModelCatalog]);
-
   const getEffortOptionsForModel = useCallback((
     targetProvider: LLMProvider,
     model: string,
   ): NonNullable<ProviderModelOption['effort']>['values'] => {
-    if (!getSupportsEffortForProvider(targetProvider)) {
-      return [];
-    }
-
-    const option = getModelOption(targetProvider, model);
-    if (option) {
-      return option.effort?.values ?? [];
-    }
-
-    return toProviderEffortOptions(FALLBACK_PROVIDER_EFFORT_VALUES[targetProvider] ?? []);
-  }, [getModelOption, getSupportsEffortForProvider]);
+    if (providerCapabilities?.[targetProvider]?.supportsEffort === false) return [];
+    const option = providerModelCatalog[targetProvider]?.OPTIONS.find((item) => item.value === model);
+    return option?.effort?.values ?? [];
+  }, [providerCapabilities, providerModelCatalog]);
 
   const getAllowedEffortValues = useCallback((
     targetProvider: LLMProvider,
@@ -534,6 +503,8 @@ export function useChatProviderState({ selectedSession, selectedProject: _select
     let hasUpdates = false;
 
     for (const targetProvider of PROVIDERS) {
+      // Do not erase a saved level while its model catalog is still loading.
+      if (!providerModelCatalog[targetProvider]) continue;
       const currentEffort = providerEfforts[targetProvider] ?? DEFAULT_EFFORT_VALUE;
       const nextEffort = reconcileStoredEffort(targetProvider, providerModels[targetProvider], currentEffort);
       if (nextEffort === currentEffort) {
@@ -548,7 +519,7 @@ export function useChatProviderState({ selectedSession, selectedProject: _select
     if (hasUpdates) {
       setProviderEfforts((previous) => ({ ...previous, ...nextEfforts }));
     }
-  }, [providerEfforts, providerModels, reconcileStoredEffort]);
+  }, [providerEfforts, providerModels, providerModelCatalog, reconcileStoredEffort]);
 
   useEffect(() => {
     const validModes = getPermissionModesForProvider(provider);
