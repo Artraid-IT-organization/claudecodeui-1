@@ -1,7 +1,7 @@
 import path from 'node:path';
 
 import { chatGroupsDb, chatMessageQueueDb, chatMessagesDb, chatRunsDb, projectsDb, sessionsDb } from '@/modules/database/index.js';
-import { isRecordedAgentAlive, isSurvivorRunning, listSurvivors, stopRecordedAgents } from '@/modules/providers/index.js';
+import { hasCompletedCodexJournal, isRecordedAgentAlive, isSurvivorRunning, listSurvivors, stopRecordedAgents } from '@/modules/providers/index.js';
 import { generateDisplayName } from '@/modules/projects/index.js';
 import { ChatSessionWriter } from '@/modules/websocket/services/chat-session-writer.service.js';
 import { broadcastRealtimeEvent } from '@/modules/websocket/services/websocket-state.service.js';
@@ -830,6 +830,22 @@ const RUN_STALL_NOTICE_MS = 15 * 60_000;
  * (событие 'close' обычно обгоняет обход), потом закрываем за него.
  */
 const RUN_DEAD_CONFIRM_MS = 10_000;
+const UNCONFIRMED_AGENT_EXIT = 'Процесс агента завершился без подтверждённого исхода. Проверьте историю и результаты перед повтором.';
+
+export function getLastRunOutcome(sessionId: string) {
+  const run = chatRunsDb.latestFinishedForSession(sessionId);
+  if (!run || run.status === 'completed') return null;
+
+  // Old watchdog warnings can predate a successful Codex result. Recheck the
+  // original run window and leave the stored audit entry in place.
+  if (run.provider === 'codex' && run.status === 'unknown' && run.promptAnchored
+    && run.error === UNCONFIRMED_AGENT_EXIT && run.finishedAt
+    && hasCompletedCodexJournal(sessionId, Date.parse(run.startedAt), Date.parse(run.finishedAt))) {
+    return null;
+  }
+
+  return { status: run.status, error: run.error, finishedAt: run.finishedAt };
+}
 
 let watchdogTimer: ReturnType<typeof setInterval> | null = null;
 
@@ -845,19 +861,15 @@ function sweepRunsOnce(): void {
     }
 
     // Единственный честный признак жизни: процесс, записавший себя в
-    // live-runs. 'unknown' — записи нет (провайдер не переживает рестарт
-    // или запись ещё/уже не лежит): по ней не судим о смерти.
-    const alive = isRecordedAgentAlive(run.appSessionId);
+    // live-runs для этого хода. Отсутствие записи не означает смерть процесса.
+    const alive = isRecordedAgentAlive(run.appSessionId, run.runId);
 
     if (alive === false) {
       if (now - run.lastActivityAt < RUN_DEAD_CONFIRM_MS) {
         continue; // финал мог быть секунду назад — следующий обход решит
       }
       console.warn(`[run-watchdog] чат ${run.appSessionId}: процесс агента мёртв, а ход не отчитался — закрываю с причиной`);
-      chatRunRegistry.failRunSilentlyDead(
-        run,
-        'Процесс агента завершился без подтверждённого исхода. Проверьте историю и результаты перед повтором.',
-      );
+      chatRunRegistry.failRunSilentlyDead(run, UNCONFIRMED_AGENT_EXIT);
       continue;
     }
 
@@ -890,7 +902,7 @@ function sweepRunsOnce(): void {
       // замок беседы: обход очереди запустит сообщение заново, оно упрётся
       // в живой замок и через 10 минут будет закрыто так же — цикл инцидента
       // 10.12.26. Живого кандидата в записи live-runs добиваем вместе с ходом.
-      const stopped = stopRecordedAgents(run.appSessionId);
+      const stopped = stopRecordedAgents(run.appSessionId, run.runId);
       if (stopped > 0) {
         console.warn(`[run-watchdog] чат ${run.appSessionId}: добито ${stopped} процесс(а/ов) зависшей сборки`);
       }

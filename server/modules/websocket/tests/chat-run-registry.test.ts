@@ -537,7 +537,7 @@ test('сторож закрывает зависшую сборку вместе
     const { spawn } = await import('node:child_process');
     const { registerSurvivableProcess } = await import('@/modules/providers/list/claude/survivor-runs.js');
     const fake = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)', 'claude', '--output-format', 'stream-json'], { stdio: 'ignore' });
-    registerSurvivableProcess(fake.pid!, { appSessionId: 'app-stuck-lock', provider: 'claude' });
+    registerSurvivableProcess(fake.pid!, { appSessionId: 'app-stuck-lock', appRunId: run.runId, provider: 'claude' });
 
     run.startedAt = Date.now() - 11 * 60_000;
     run.lastActivityAt = Date.now() - 11 * 60_000;

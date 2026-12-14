@@ -18,7 +18,7 @@ import {
   describeDevinFailureForUser,
   stopRecordedAgents,
 } from '@/modules/providers/index.js';
-import { chatRunRegistry, onChatRunCompleted } from '@/modules/websocket/services/chat-run-registry.service.js';
+import { chatRunRegistry, getLastRunOutcome, onChatRunCompleted } from '@/modules/websocket/services/chat-run-registry.service.js';
 import {
   broadcastChatQueue,
   clearChatQueue,
@@ -1311,14 +1311,7 @@ function handleChatSubscribe(
     let lastRun: Record<string, unknown> | null = null;
     if (!isProcessing) {
       try {
-        const finished = chatRunsDb.latestFinishedForSession(sessionId);
-        if (finished && finished.status !== 'completed') {
-          lastRun = {
-            status: finished.status,
-            error: finished.error,
-            finishedAt: finished.finishedAt,
-          };
-        }
+        lastRun = getLastRunOutcome(sessionId);
       } catch {
         // журнал не читается — работе подписки это не мешает
       }

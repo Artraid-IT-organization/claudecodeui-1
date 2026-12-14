@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 
-import { chatMessageQueueDb, chatRunsDb, closeConnection, initializeDatabase, sessionsDb } from '@/modules/database/index.js';
-import { chatRunRegistry, reconcilePersistedRuns } from '@/modules/websocket/services/chat-run-registry.service.js';
+import { chatMessageQueueDb, chatRunsDb, closeConnection, getConnection, initializeDatabase, sessionsDb } from '@/modules/database/index.js';
+import { registerSurvivableProcess } from '@/modules/providers/list/claude/survivor-runs.js';
+import { chatRunRegistry, getLastRunOutcome, reconcilePersistedRuns, sweepRunsOnceForTests } from '@/modules/websocket/services/chat-run-registry.service.js';
 import { listChatQueue } from '@/modules/websocket/services/chat-queue.service.js';
 import { connectedClients } from '@/modules/websocket/services/websocket-state.service.js';
 
@@ -27,17 +30,20 @@ class FakeConnection {
   }
 }
 
-async function withIsolatedDatabase(runTest: () => void | Promise<void>): Promise<void> {
+async function withIsolatedDatabase(runTest: (liveDir: string) => void | Promise<void>): Promise<void> {
   const previousDatabasePath = process.env.DATABASE_PATH;
+  const previousLiveRunsDir = process.env.CLOUDCLI_LIVE_RUNS_DIR;
   const tempDirectory = await mkdtemp(path.join(tmpdir(), 'chat-runs-'));
   const databasePath = path.join(tempDirectory, 'auth.db');
+  const liveDir = path.join(tempDirectory, 'live-runs');
 
   closeConnection();
   process.env.DATABASE_PATH = databasePath;
+  process.env.CLOUDCLI_LIVE_RUNS_DIR = liveDir;
   await initializeDatabase();
 
   try {
-    await runTest();
+    await runTest(liveDir);
   } finally {
     connectedClients.clear();
     chatRunRegistry.clearAll();
@@ -46,6 +52,11 @@ async function withIsolatedDatabase(runTest: () => void | Promise<void>): Promis
       delete process.env.DATABASE_PATH;
     } else {
       process.env.DATABASE_PATH = previousDatabasePath;
+    }
+    if (previousLiveRunsDir === undefined) {
+      delete process.env.CLOUDCLI_LIVE_RUNS_DIR;
+    } else {
+      process.env.CLOUDCLI_LIVE_RUNS_DIR = previousLiveRunsDir;
     }
     await rm(tempDirectory, { recursive: true, force: true });
   }
@@ -177,41 +188,40 @@ test('сверка не трогает живой ход, который уже 
   });
 });
 
-test('сторож: ход «running» с мёртвым процессом закрывается с видимой причиной', async (t) => {
+test('сторож проверяет процесс именно текущего хода Codex', async () => {
   await withIsolatedDatabase(async () => {
-    sessionsDb.createAppSession('jr-7', 'claude', '/workspace/demo');
+    sessionsDb.createAppSession('jr-7', 'codex', '/workspace/demo');
     const conn = new FakeConnection();
     const run = chatRunRegistry.startRun({
       appSessionId: 'jr-7',
-      provider: 'claude',
+      provider: 'codex',
       providerSessionId: null,
       connection: conn,
       userId: '1',
     });
     assert.ok(run);
 
-    // Имитация «умер молча»: процесс по записи live-runs погиб, а поток
-    // промиса не отчитался. Старт сдвигаем за грейс сторожа.
     run.startedAt = Date.now() - 120_000;
     assert.equal(chatRunRegistry.markDispatchStarted(run), true);
     run.promptAnchored = true;
     run.lastActivityAt = Date.now() - 60_000;
 
-    // Пишем мёртвую запись live-runs вручную: pid, которого точно нет.
-    const liveDir = process.env.CLOUDCLI_LIVE_RUNS_DIR ?? path.join(tmpdir(), `live-runs-${Date.now()}`);
-    process.env.CLOUDCLI_LIVE_RUNS_DIR = liveDir;
-    const fs = await import('node:fs');
-    fs.mkdirSync(liveDir, { recursive: true });
-    fs.writeFileSync(path.join(liveDir, '999999.json'), JSON.stringify({
-      pid: 999999,
-      provider: 'claude',
-      appSessionId: 'jr-7',
-      startedAt: Date.now(),
-    }));
-    t.after(() => { delete process.env.CLOUDCLI_LIVE_RUNS_DIR; });
+    registerSurvivableProcess(4_194_304, { provider: 'codex', appSessionId: 'jr-7', appRunId: 'previous-run' });
+    sweepRunsOnceForTests();
+    assert.equal(run.status, 'running', 'старая запись не доказывает смерть текущего хода');
 
-    // Обход сторожа — напрямую (интервал в тесте не ждём).
-    const { sweepRunsOnceForTests } = await import('@/modules/websocket/services/chat-run-registry.service.js') as typeof import('@/modules/websocket/services/chat-run-registry.service.js') & { sweepRunsOnceForTests: () => void };
+    const worker = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)', 'codex-worker.provider', '--cloudcli-codex-worker'], { stdio: 'ignore' });
+    const closed = once(worker, 'exit');
+    try {
+      registerSurvivableProcess(worker.pid!, { provider: 'codex', appSessionId: 'jr-7', appRunId: run.runId });
+      sweepRunsOnceForTests();
+      assert.equal(run.status, 'running');
+      assert.ok(!conn.frames.some((frame) => frame.kind === 'error'));
+    } finally {
+      worker.kill();
+      await closed;
+    }
+
     sweepRunsOnceForTests();
 
     assert.equal(run.status, 'completed');
@@ -221,6 +231,39 @@ test('сторож: ход «running» с мёртвым процессом за
     // Вкладке ушли видимая ошибка и complete.
     assert.ok(conn.frames.some((frame) => frame.kind === 'error'));
     assert.ok(conn.frames.some((frame) => frame.kind === 'complete'));
+  });
+});
+
+test('подписка снимает старую плашку только при однозначном успешном финале Codex', async () => {
+  await withIsolatedDatabase(async (liveDir) => {
+    const sessionId = 'recovered-codex';
+    const runId = 'recovered-run';
+    const startedAt = Date.now() - 120_000;
+    const error = 'Процесс агента завершился без подтверждённого исхода. Проверьте историю и результаты перед повтором.';
+    sessionsDb.createAppSession(sessionId, 'codex', '/workspace/demo');
+    for (const id of [runId, 'older-run']) {
+      chatRunsDb.begin({ runId: id, sessionId, provider: 'codex', pending: null });
+      chatRunsDb.markAnchored(id);
+      const started = id === runId ? startedAt : startedAt - 120_000;
+      getConnection().prepare('UPDATE chat_runs SET started_at = ? WHERE run_id = ?').run(new Date(started).toISOString(), id);
+    }
+    chatRunsDb.finish(runId, { status: 'unknown', error });
+    chatRunsDb.finish('older-run', { status: 'failed', error: 'Сбой старого хода' });
+
+    await mkdir(liveDir);
+    const journal = path.join(liveDir, `codex-${sessionId}-${startedAt + 100}-worker.events.jsonl`);
+    const unrelated = path.join(liveDir, `codex-${sessionId}-${startedAt - 100}-old.events.jsonl`);
+    const completed = '{"type":"turn.completed"}\n{"type":"worker.completed","exitCode":0}\n';
+    await writeFile(unrelated, completed);
+    await writeFile(journal, '{"type":"worker.completed","exitCode":0}\n');
+    assert.equal(getLastRunOutcome(sessionId)?.error, error);
+
+    await writeFile(journal, completed);
+    assert.equal(getLastRunOutcome(sessionId), null);
+    assert.equal(chatRunsDb.latestFinishedForSession(sessionId)?.status, 'unknown');
+
+    await writeFile(path.join(liveDir, `codex-${sessionId}-${startedAt + 200}-other.events.jsonl`), completed);
+    assert.equal(getLastRunOutcome(sessionId)?.error, error);
   });
 });
 

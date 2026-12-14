@@ -193,7 +193,7 @@ export const chatRunsDb = {
     const row = getConnection()
       .prepare(
         `SELECT * FROM chat_runs WHERE session_id = ? AND status != 'running'
-         ORDER BY finished_at DESC, started_at DESC LIMIT 1`,
+         ORDER BY started_at DESC, rowid DESC LIMIT 1`,
       )
       .get(sessionId) as ChatRunRow | undefined;
     return row ? toStoredRun(row) : null;

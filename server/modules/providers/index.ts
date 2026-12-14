@@ -11,6 +11,7 @@ export { providerRuntimeService } from './services/provider-runtime.service.js';
 export {
   getSurvivorPhase,
   getSurvivorProvider,
+  hasCompletedCodexJournal,
   isRecordedAgentAlive,
   isSurvivorRunning,
   listSurvivors,

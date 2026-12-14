@@ -1189,6 +1189,7 @@ async function queryClaudeSDK(command, options = {}, ws, context) {
     // (см. survivor-runs.js — там проба и причина).
     sdkOptions.spawnClaudeCodeProcess = (spawnOptions) => spawnSurvivableClaude(spawnOptions, {
       appSessionId: sessionId || null,
+      appRunId: options.appRunId,
       providerSessionId: providerSessionId || null,
       configDir: sdkOptions.env?.CLAUDE_CONFIG_DIR || getClaudeConfigDir(),
     });

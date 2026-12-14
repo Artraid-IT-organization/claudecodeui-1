@@ -185,6 +185,7 @@ export function spawnSurvivableClaude(spawnOptions, context = {}) {
     registerSurvivableProcess(child.pid, {
       provider: 'claude',
       appSessionId: context.appSessionId,
+      appRunId: context.appRunId,
       providerSessionId: context.providerSessionId || null,
       configDir: context.configDir || null,
     });
@@ -703,6 +704,29 @@ function survivorTerminalOutcome(survivor) {
   return 'unknown';
 }
 
+/** Older Codex journals are named for the chat and the worker's launch time. */
+export function hasCompletedCodexJournal(appSessionId, startedAt, finishedAt) {
+  if (!/^[a-zA-Z0-9_-]{1,80}$/.test(appSessionId) || !(startedAt < finishedAt)) return false;
+  const dir = liveRunsDir();
+  let files;
+  try {
+    files = fs.readdirSync(dir);
+  } catch {
+    return false;
+  }
+
+  const prefix = `codex-${appSessionId}-`;
+  const journals = files.filter((name) => {
+    if (!name.startsWith(prefix)) return false;
+    const match = /^(\d{13})-[a-z0-9]+\.events\.jsonl$/.exec(name.slice(prefix.length));
+    if (!match) return false;
+    const launchedAt = Number(match[1]);
+    return startedAt <= launchedAt && launchedAt < finishedAt;
+  });
+  return journals.length === 1
+    && survivorTerminalOutcome({ provider: 'codex', eventPath: path.join(dir, journals[0]) }) === 'completed';
+}
+
 export function pollSurvivors({ onTranscriptChange = (_id, _provider) => {}, onPhase = (_id, _phase, _provider) => {}, onGone = (_id, _provider) => {}, onProviderSession = (_id, _providerSessionId, _provider) => {} } = {}) {
   for (const [appSessionId, survivor] of survivors) {
     if (!isAgentAlive(survivor)) {
@@ -738,36 +762,38 @@ export function isSurvivorRunning(appSessionId) {
 }
 
 /**
- * Жив ли процесс агента, записавший себя в live-runs для этого чата.
+ * Жив ли процесс агента, записавший себя в live-runs для этого хода.
  *
  * `true` — запись есть и процесс настоящий; `false` — запись есть, а
  * процесс мёртв; `null` — записи нет (провайдер не регистрируется или
  * запись уже снята при нормальном конце). Сторож ходов по этому отличает
  * «умер молча» от «записи не было». Обход дешёвый: один readdir + kill(0).
  */
-export function isRecordedAgentAlive(appSessionId) {
-  if (!appSessionId) return null;
+export function isRecordedAgentAlive(appSessionId, appRunId) {
+  if (!appSessionId || !appRunId) return null;
   const known = survivors.get(appSessionId);
-  if (known) {
-    return isAgentAlive(known);
-  }
+  const knownMatch = known?.appRunId === appRunId;
+  if (knownMatch && isAgentAlive(known)) return true;
+
   let files;
   try {
     files = fs.readdirSync(liveRunsDir()).filter((name) => name.endsWith('.json'));
   } catch {
     return null;
   }
+  let found = knownMatch;
   for (const name of files) {
     try {
       const record = JSON.parse(fs.readFileSync(path.join(liveRunsDir(), name), 'utf8'));
-      if (record?.appSessionId === appSessionId) {
-        return isAgentAlive(record);
+      if (record?.appSessionId === appSessionId && record.appRunId === appRunId) {
+        found = true;
+        if (isAgentAlive(record)) return true;
       }
     } catch {
       // битая запись — не чья-то жизнь
     }
   }
-  return null;
+  return found ? false : null;
 }
 
 /** Этап пережившего агента для ответа на подписку вкладки; null — неизвестен или не переживший. */
@@ -804,8 +830,10 @@ export function listSurvivors() {
  * провайдера (isAgentAlive — защита от переиспользованного pid). Сначала
  * SIGTERM, через 2 с страховочный SIGKILL — как в обычном abort рантайма.
  * Возвращает число процессов, которым сигнал ушёл.
+ * @param {string} appSessionId
+ * @param {string | null} [appRunId] При автоматической остановке — только этот ход.
  */
-export function stopRecordedAgents(appSessionId) {
+export function stopRecordedAgents(appSessionId, appRunId = null) {
   if (!appSessionId) return 0;
   let files = [];
   try {
@@ -821,7 +849,7 @@ export function stopRecordedAgents(appSessionId) {
     } catch {
       continue; // битая запись — не чей-то ход
     }
-    if (record?.appSessionId !== appSessionId || !record?.pid) {
+    if (record?.appSessionId !== appSessionId || !record?.pid || (appRunId && record.appRunId !== appRunId)) {
       continue;
     }
     if (!isAgentAlive(record)) {
@@ -843,7 +871,7 @@ export function stopRecordedAgents(appSessionId) {
       }
     }, 2_000);
     killer.unref?.();
-    survivors.delete(appSessionId);
+    if (survivors.get(appSessionId)?.pid === pid) survivors.delete(appSessionId);
     removeRecord(pid);
   }
   return stopped;
