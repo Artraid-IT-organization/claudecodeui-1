@@ -143,7 +143,7 @@ function useDelayedTrue(value: boolean, delayMs: number): boolean {
     const id = window.setTimeout(() => setDelayed(true), delayMs);
     return () => window.clearTimeout(id);
   }, [value, delayMs]);
-  return delayed;
+  return value && delayed;
 }
 
 /* ------------------------------------------------------------------ */
@@ -171,7 +171,7 @@ export function useChatSessionState({
   // Только для показа (заглушка над историей переливается, пока идёт порция).
   // Отдельно от isLoadingMoreMessages: тот в проверках и зависимостях ниже,
   // менять его значение посреди загрузки нельзя — пересоздаст обработчики.
-  const [isOlderPageLoading, setIsOlderPageLoading] = useState(false);
+  const [olderPageLoad, setOlderPageLoad] = useState<'auto' | 'manual' | null>(null);
   const [hasMoreMessages, setHasMoreMessages] = useState(false);
   const [totalMessages, setTotalMessages] = useState(0);
   const [isUserScrolledUp, setIsUserScrolledUp] = useState(false);
@@ -230,7 +230,6 @@ export function useChatSessionState({
   const wasNearTopRef = useRef(false);
   const [searchTarget, setSearchTarget] = useState<{ timestamp?: string; uuid?: string; snippet?: string } | null>(null);
   const searchScrollActiveRef = useRef(false);
-  const isLoadingSessionRef = useRef(false);
   const isLoadingMoreRef = useRef(false);
   const allMessagesLoadedRef = useRef(false);
   const topLoadLockRef = useRef(false);
@@ -413,7 +412,7 @@ export function useChatSessionState({
       if (document.visibilityState !== 'visible') return;
       const sessionId = activeSessionIdRef.current;
       if (!sessionId || !isActiveRef.current) return;
-      if (!sessionStore.isStale(sessionId)) return;
+      if (!sessionStore.needsLatestRefresh(sessionId)) return;
       void requestLatestMessages(sessionId, true, 'resume');
     };
     document.addEventListener('visibilitychange', onResume);
@@ -437,8 +436,11 @@ export function useChatSessionState({
     const endedAt = Date.now();
     const timer = window.setTimeout(() => {
       if (activeSessionIdRef.current !== activeSessionId || !isActiveRef.current) return;
-      const fetchedAt = sessionStore.getSessionSlot(activeSessionId)?.fetchedAt ?? 0;
-      if (fetchedAt >= endedAt) return;
+      const slot = sessionStore.getSessionSlot(activeSessionId);
+      // complete уже сверяет хвост, иногда дольше 1,5 с. Запрос старой
+      // страницы не заменяет сверку, поэтому проверяем только координатор.
+      if (slot && Math.max(slot.fetchedAt, slot.unbridgedAt) >= endedAt) return;
+      if (refreshCoordinatorRef.current?.isRefreshing(activeSessionId)) return;
       void requestLatestMessages(activeSessionId, true, 'turn-ended');
     }, 1_500);
     return () => window.clearTimeout(timer);
@@ -668,14 +670,14 @@ export function useChatSessionState({
   }, []);
 
   const loadOlderMessages = useCallback(
-    async (container: HTMLDivElement) => {
+    async (container: HTMLDivElement, manual = false) => {
       if (!isActive) return false;
       if (!container || isLoadingMoreRef.current || isLoadingMoreMessages) return false;
       if (allMessagesLoadedRef.current) return false;
       if (!hasMoreMessages || !selectedSession || !selectedProject) return false;
 
       isLoadingMoreRef.current = true;
-      setIsOlderPageLoading(true);
+      setOlderPageLoad(manual ? 'manual' : 'auto');
       const heightBefore = container.scrollHeight + getDeferredShift();
 
       try {
@@ -686,6 +688,7 @@ export function useChatSessionState({
             && activeSessionIdRef.current === selectedSession.id
           ),
         });
+        if (activeSessionIdRef.current !== selectedSession.id) return false;
         const { slot, prependedCount } = result;
         setHasMoreMessages(slot.hasMore);
         setTotalMessages(slot.total);
@@ -734,7 +737,7 @@ export function useChatSessionState({
         return true;
       } finally {
         isLoadingMoreRef.current = false;
-        setIsOlderPageLoading(false);
+        setOlderPageLoad(null);
       }
     },
     [getDeferredShift, hasMoreMessages, isActive, isLoadingMoreMessages, isTopSentinelNear, selectedProject, selectedSession, sessionStore],
@@ -776,7 +779,7 @@ export function useChatSessionState({
     const container = scrollContainerRef.current;
     if (container) {
       emptyChainRoundsRef.current = 0;
-      void loadOlderMessages(container);
+      void loadOlderMessages(container, true);
     }
   }, [loadOlderMessages]);
 
@@ -1053,25 +1056,30 @@ export function useChatSessionState({
     container.scrollTop = target;
   }, [activeSessionId, chatMessages.length, isActive, markProgrammaticScroll]);
 
+  // Событие другого чата меняет объект проекта, но не нашу подписку и историю.
+  const selectedProjectId = selectedProject?.projectId;
+  const selectedSessionId = selectedSession?.id;
+
   // Session replay/subscription remains active regardless of which main tab is
   // visible. Only persisted-history HTTP traffic is visibility-gated below.
   useEffect(() => {
-    if (!selectedSession || !selectedProject || !ws) return;
+    if (!selectedSessionId || !selectedProjectId || !ws) return;
 
-    statusCheckSentAtRef.current.set(selectedSession.id, Date.now());
+    statusCheckSentAtRef.current.set(selectedSessionId, Date.now());
     sendMessage({
       type: 'chat.subscribe',
       sessions: [{
-        sessionId: selectedSession.id,
-        lastSeq: lastSeqRef.current.get(selectedSession.id) ?? 0,
-        runStartedAt: knownRunStartedAt(selectedSession.id) ?? null,
+        sessionId: selectedSessionId,
+        lastSeq: lastSeqRef.current.get(selectedSessionId) ?? 0,
+        runStartedAt: knownRunStartedAt(selectedSessionId) ?? null,
       }],
     });
-  }, [lastSeqRef, selectedProject, selectedSession, sendMessage, statusCheckSentAtRef, ws]);
+  }, [lastSeqRef, selectedProjectId, selectedSessionId, sendMessage, statusCheckSentAtRef, ws]);
 
   // Main session loading effect — store-based
   useEffect(() => {
-    if (!selectedSession || !selectedProject) {
+    if (!selectedSessionId || !selectedProjectId) {
+      setIsLoadingSessionMessages(false);
       // A freshly created session can be mid-run before the router has a
       // canonical selectedSession (the URL effect synthesizes one on the
       // next render). Keep the active view intact instead of wiping it.
@@ -1094,8 +1102,7 @@ export function useChatSessionState({
       return;
     }
 
-    const selectedSessionId = selectedSession.id;
-    const sessionKey = `${selectedSessionId}:${selectedProject.projectId}`;
+    const sessionKey = `${selectedSessionId}:${selectedProjectId}`;
 
     const existingSlot = sessionStore.getSessionSlot(selectedSessionId);
     const isCurrentHydratedSession =
@@ -1145,6 +1152,7 @@ export function useChatSessionState({
         && activeSessionIdRef.current === selectedSessionId
       ),
     }).then(slot => {
+      if (activeSessionIdRef.current !== selectedSessionId) return;
       if (slot) {
         setHasMoreMessages(slot.hasMore);
         setTotalMessages(slot.total);
@@ -1153,28 +1161,26 @@ export function useChatSessionState({
           setTokenBudget((slot.tokenUsage as Record<string, unknown> | null) ?? null);
         }
       }
-      if (activeSessionIdRef.current === selectedSessionId) {
-        if (slot?.status === 'error') {
-          setHistoryLoadError(true);
-          setHistoryLoadErrorKind(slot.errorKind ?? null);
-        } else if (slot) {
-          historyRetryAttemptsRef.current = 0;
-          setHistoryLoadError(false);
-          setHistoryLoadErrorKind(null);
-          setTranscriptMissing(slot.transcriptMissing);
-        }
+      if (slot?.status === 'error') {
+        setHistoryLoadError(true);
+        setHistoryLoadErrorKind(slot.errorKind ?? null);
+      } else if (slot) {
+        historyRetryAttemptsRef.current = 0;
+        setHistoryLoadError(false);
+        setHistoryLoadErrorKind(null);
+        setTranscriptMissing(slot.transcriptMissing);
       }
       setIsLoadingSessionMessages(false);
     }).catch(() => {
-      setIsLoadingSessionMessages(false);
+      if (activeSessionIdRef.current === selectedSessionId) setIsLoadingSessionMessages(false);
     });
   }, [
     isActive,
     historyRetryTick,
     resetStreamingState,
     requestLatestMessages,
-    selectedProject,
-    selectedSession?.id,
+    selectedProjectId,
+    selectedSessionId,
     sessionStore,
   ]);
 
@@ -1214,50 +1220,20 @@ export function useChatSessionState({
     void refreshCoordinatorRef.current?.flushPending(activeSessionId);
   }, [activeSessionId, isActive, sessionStore]);
 
-  // External message update (e.g. WebSocket reconnect, background refresh)
+  // Счётчик общий для вкладки. Обрабатываем каждый сигнал один раз,
+  // чтобы смена чата или статуса не повторяла старый запрос.
+  const lastExternalUpdateRef = useRef(externalMessageUpdate);
   useEffect(() => {
-    if (!externalMessageUpdate || !selectedSession || !selectedProject) return;
-
-    const reloadExternalMessages = async () => {
-      try {
-        // Skip store refresh during active streaming — кроме чата, пережившего
-        // перезапуск сайта: живого потока у него нет, и без перечитывания его
-        // шаги появлялись бы разом только в конце.
-        if (!isProcessing || isDetachedRun(selectedSession.id)) {
-          // upsert-события приходят пачками (файл транскрипта пишется часто):
-          // свежий хвост (<30 с) и уже летящий запрос не перечитываем — иначе
-          // каждый upsert гнал бы REST-запрос, и индикатор истории мигал бы
-          // непрерывно.
-          if (sessionStore.needsLatestRefresh(selectedSession.id)) {
-            const shouldStickToBottom = isActiveRef.current && isNearBottom();
-            await requestLatestMessages(selectedSession.id);
-
-            // Перепроверка в момент срабатывания: за время запроса (секунды на
-            // медленной сети) человек мог уйти листать — не утаскивать его.
-            if (shouldStickToBottom) {
-              setTimeout(() => {
-                if (isUserScrolledUpRef.current || !isActiveRef.current) return;
-                scrollToBottom();
-              }, 200);
-            }
-          }
-        }
-      } catch (error) {
-        console.error('Error reloading messages from external update:', error);
-      }
-    };
-
-    reloadExternalMessages();
-  }, [
-    externalMessageUpdate,
-    isNearBottom,
-    requestLatestMessages,
-    scrollToBottom,
-    selectedProject,
-    selectedSession,
-    isProcessing,
-    sessionStore,
-  ]);
+    if (lastExternalUpdateRef.current === externalMessageUpdate) return;
+    lastExternalUpdateRef.current = externalMessageUpdate;
+    if (!externalMessageUpdate || !selectedSessionId || !selectedProjectId) return;
+    if (isProcessing && !isDetachedRun(selectedSessionId)) return;
+    if (sessionStore.needsLatestRefresh(selectedSessionId)) {
+      // Догон вниз делает эффект смены последнего сообщения. При неизменной
+      // истории не трогаем положение даже в нескольких пикселях от низа.
+      void requestLatestMessages(selectedSessionId);
+    }
+  }, [externalMessageUpdate, isProcessing, requestLatestMessages, selectedProjectId, selectedSessionId, sessionStore]);
 
   // Search navigation target
   useEffect(() => {
@@ -1482,7 +1458,7 @@ export function useChatSessionState({
         ),
       });
 
-      if (currentSessionId !== requestSessionId) return;
+      if (activeSessionIdRef.current !== requestSessionId) return;
 
       if (slot) {
         setHasMoreMessages(false);
@@ -1516,16 +1492,16 @@ export function useChatSessionState({
     setVisibleMessageCount((prev) => prev + 100);
   }, []);
 
-  /**
-   * «История сейчас догружается» — счётчик в полёте операций из стора
-   * (первая порция, догон хвоста, старшие страницы). Задержка 250 мс
-   * прячет вспышку на кэше/быстром ответе; выключается мгновенно.
-   */
-  const historySyncingRaw = Boolean(
-    activeSessionId
-      && (sessionStore.getSessionSlot(activeSessionId)?.historyInFlight ?? 0) > 0,
+  // Фоновая сверка и автоматическая подгрузка сверху проходят тихо.
+  // У старых страниц есть собственная заглушка в начале ленты.
+  const isHistorySyncing = useDelayedTrue(
+    isActive && Boolean(activeSessionId) && (
+      (isLoadingSessionMessages && chatMessages.length === 0)
+      || olderPageLoad === 'manual'
+      || isLoadingAllMessages
+    ),
+    250,
   );
-  const isHistorySyncing = useDelayedTrue(historySyncingRaw, 250);
 
   return {
     chatMessages,
@@ -1541,7 +1517,7 @@ export function useChatSessionState({
     currentSessionId,
     setCurrentSessionId,
     isLoadingSessionMessages,
-    isLoadingMoreMessages: isLoadingMoreMessages || isOlderPageLoading,
+    isLoadingMoreMessages: isLoadingMoreMessages || olderPageLoad !== null,
     hasMoreMessages,
     totalMessages,
     isUserScrolledUp,

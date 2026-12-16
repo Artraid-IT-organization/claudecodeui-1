@@ -10,6 +10,7 @@ export type MessageHistoryRefreshCoordinator = {
   flushPending: (sessionId: string) => Promise<void>;
   discardPending: (sessionId: string) => void;
   hasPending: (sessionId: string) => boolean;
+  isRefreshing: (sessionId: string) => boolean;
 };
 
 /**
@@ -106,6 +107,10 @@ export function createMessageHistoryRefreshCoordinator(
       const timer = retryTimers.get(sessionId);
       if (timer) clearTimeout(timer);
       retryTimers.delete(sessionId);
+    },
+
+    isRefreshing(sessionId: string): boolean {
+      return inFlightBySession.has(sessionId) || retryTimers.has(sessionId);
     },
 
     hasPending(sessionId: string): boolean {

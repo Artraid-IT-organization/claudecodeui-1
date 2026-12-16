@@ -181,11 +181,12 @@ export interface SessionSlot {
   /**
    * @internal Сколько операций с историей (первичная загрузка, ранние
    * порции, догон хвоста) стоит в очереди или в полёте прямо сейчас.
-   * >0 — «история догружается»: единый источник для индикатора у низа ленты.
    */
   historyInFlight: number;
   status: SessionStatus;
   fetchedAt: number;
+  /** Пауза после неудачной стыковки. Не подменяет время успешной загрузки. */
+  unbridgedAt: number;
   total: number;
   hasMore: boolean;
   offset: number;
@@ -219,6 +220,7 @@ function createEmptySlot(): SessionSlot {
     _lastRealtimeRef: EMPTY,
     status: 'idle',
     fetchedAt: 0,
+    unbridgedAt: 0,
     total: 0,
     hasMore: false,
     offset: 0,
@@ -433,6 +435,7 @@ async function refreshLatestSlotFromServer(
 
   if (!nextServerMessages) {
     console.warn(`[SessionStore] Could not bridge latest history for ${sessionId}; retaining cached suffix.`);
+    slot.unbridgedAt = Date.now();
     return { applied: false, changed, deferred: false, unbridged: true };
   }
 
@@ -497,26 +500,20 @@ export function useSessionStore() {
     return storeRef.current.has(sessionId);
   }, []);
 
-  /**
-   * Обёртка над enqueueHistoryMutation: держит счётчик historyInFlight и
-   * будит рендер просматриваемого чата на переходах 0↔1 — индикатор
-   * «история догружается» показывает реальное состояние, а не таймер.
-   */
+  // Счётчик блокирует дублирующие запросы без перерисовки всей ленты.
   const trackedHistoryMutation = useCallback(<T,>(
     sessionId: string,
     operation: () => Promise<T>,
   ): Promise<T> => {
     const slot = getSlot(sessionId);
     slot.historyInFlight += 1;
-    if (slot.historyInFlight === 1) notify(sessionId);
     const done = () => {
       slot.historyInFlight = Math.max(0, slot.historyInFlight - 1);
-      if (slot.historyInFlight === 0) notify(sessionId);
     };
     const result = enqueueHistoryMutation(slot, operation);
     result.then(done, done);
     return result;
-  }, [getSlot, notify]);
+  }, [getSlot]);
 
   /**
    * Fetch messages from the provider sessions endpoint and populate serverMessages.
@@ -765,7 +762,7 @@ export function useSessionStore() {
     const slot = storeRef.current.get(sessionId);
     if (!slot) return true;
     if (slot.historyInFlight > 0) return false;
-    return Date.now() - slot.fetchedAt > STALE_THRESHOLD_MS;
+    return Date.now() - Math.max(slot.fetchedAt, slot.unbridgedAt) > STALE_THRESHOLD_MS;
   }, []);
 
   /**

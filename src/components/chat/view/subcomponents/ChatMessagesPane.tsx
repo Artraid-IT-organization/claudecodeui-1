@@ -28,7 +28,7 @@ interface ChatMessagesPaneProps {
   /** True while ChatComposer's floating activity/stop tab is rendered above the input. */
   hasActivityIndicator?: boolean;
   /**
-   * В полёте запрос истории (первая порция, догон хвоста, старшие страницы) —
+   * Открытие пустой ленты или ручная загрузка истории —
    * у низа ленты рисуется строка «догружаю историю», отдельная от activity.
    */
   isHistorySyncing?: boolean;
@@ -278,7 +278,9 @@ function ChatMessagesPane({
       }`}
     >
       {chatMessages.length > 0 && (
-        <div className="pointer-events-none sticky right-4 top-3 z-10 mb-2 flex justify-end sm:px-4">
+        // Внешний отступ схлопывался с временным margin-top ленты при
+        // выравнивании позиции и сдвигал сообщения на 8 px за каждый перенос.
+        <div className="pointer-events-none sticky right-4 top-3 z-10 flex justify-end pb-2 sm:px-4">
           <div className="pointer-events-auto">
             <ChatExportMenu
               loadedCount={chatMessages.length}
@@ -382,11 +384,12 @@ function ChatMessagesPane({
           )}
 
           {/* Indicator showing there are more messages to load (hide when all loaded) */}
-          {hasMoreMessages && !isLoadingMoreMessages && !allMessagesLoaded && (
+          {hasMoreMessages && !allMessagesLoaded && (
             // Строка нажимается: запасной путь, если прокрутить вверх нечем
             // или неудобно (Егор, 14.09.26: «прокрутка вверх не работает»).
             <button
               type="button"
+              disabled={isLoadingMoreMessages || isLoadingAllMessages}
               onClick={onLoadOlderMessages}
               className="block w-full border-b border-gray-200 py-2 text-center text-sm text-gray-500 hover:text-gray-700 dark:border-gray-700 dark:text-gray-400 dark:hover:text-gray-200"
             >

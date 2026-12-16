@@ -221,9 +221,15 @@ export function useScrollAnchor({
       return;
     }
     const wrapper = wrapperOf(container);
+    // Между последней сверкой и таймером прогрев мог изменить высоту
+    // строк. После снятия отступа браузер может ещё и поджать scrollTop.
+    // Сохраняем прокрутку до записи, а сдвиг меряем по той же строке после.
+    const scrollTop = container.scrollTop;
+    const live = anchorRef.current?.rows.find((entry) => entry.row.isConnected);
     deferredRef.current = 0;
     if (wrapper) wrapper.style.marginTop = '';
-    writeScrollTop(container, container.scrollTop + shift);
+    const correction = live ? live.row.offsetTop - live.top : 0;
+    writeScrollTop(container, scrollTop + shift + correction);
     lastHeightRef.current = wrapper ? wrapper.offsetHeight : container.scrollHeight;
     record(container);
     onSettledRef.current?.();
@@ -282,25 +288,21 @@ export function useScrollAnchor({
       && anchor
       && live
       && lastHeightRef.current >= 0
-      && height !== lastHeightRef.current
     ) {
-      const delta = live.row.offsetTop + deferredRef.current - live.top;
+      // Когда содержимое стало короче, браузер уже мог ограничить
+      // scrollTop новым максимумом. Компенсируем только остаток сдвига.
+      const maxScrollTop = container.scrollHeight - container.clientHeight;
+      const clamped = heightChanged && container.scrollTop < anchor.scrollTop
+        && container.scrollTop >= maxScrollTop - 1;
+      const applied = clamped ? container.scrollTop - anchor.scrollTop : 0;
+      const delta = live.row.offsetTop + deferredRef.current - live.top - applied;
       if (Math.abs(delta) >= 1) {
         if (wrapper) {
           deferredRef.current += delta;
           wrapper.style.marginTop = `${-deferredRef.current}px`;
           scheduleFlush();
         } else {
-          // Лента стояла в самом низу, а выше что-то стало короче: браузер уже
-          // сам подтянул прокрутку к новому низу. Прибавлять сдвиг к ней —
-          // вернуть его дважды: лента уезжала от низа (замер 27.09.26: строка
-          // 96 → 28 px над экраном — 65 px от низа). Считаем от прокрутки,
-          // при которой опора запомнена.
-          const maxScrollTop = container.scrollHeight - container.clientHeight;
-          const clampedByBrowser = container.scrollTop < anchor.scrollTop
-            && container.scrollTop >= maxScrollTop - 1;
-          const base = clampedByBrowser ? anchor.scrollTop : container.scrollTop;
-          writeScrollTop(container, base + delta);
+          writeScrollTop(container, container.scrollTop + delta);
         }
       }
     }

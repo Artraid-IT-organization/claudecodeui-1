@@ -209,3 +209,33 @@ test('retry waits while the chat is hidden and flushes when shown', async () => 
   assert.equal(calls, 2);
   assert.equal(coordinator.hasPending('session-1'), false);
 });
+
+test('a slow completion refresh covers the turn-ended fallback for its session only', async () => {
+  let finish!: () => void;
+  const gate = new Promise<void>((resolve) => { finish = resolve; });
+  let calls = 0;
+  const coordinator = createMessageHistoryRefreshCoordinator(
+    async () => { calls += 1; await gate; },
+    () => true,
+  );
+
+  const completion = coordinator.request('open');
+  assert.equal(coordinator.isRefreshing('open'), true);
+  assert.equal(coordinator.isRefreshing('another'), false);
+  assert.equal(coordinator.hasPending('open'), false);
+  finish();
+  await completion;
+  assert.equal(coordinator.isRefreshing('open'), false);
+  assert.equal(calls, 1);
+});
+
+test('the turn-ended fallback can distinguish a scheduled retry from a discarded request', async () => {
+  const coordinator = createMessageHistoryRefreshCoordinator(
+    async () => 'failed' as const,
+    () => true,
+  );
+  await coordinator.request('open');
+  assert.equal(coordinator.isRefreshing('open'), true);
+  coordinator.discardPending('open');
+  assert.equal(coordinator.isRefreshing('open'), false);
+});
