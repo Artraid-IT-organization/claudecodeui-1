@@ -25,6 +25,13 @@ export default defineConfig(({ mode }) => {
   return {
     plugins: [
       react(),
+      {
+        name: 'web-build-time',
+        apply: 'build',
+        transformIndexHtml() {
+          return [{ tag: 'meta', attrs: { name: 'cc2-built-at', content: String(Date.now()) }, injectTo: 'head' }]
+        },
+      },
       // On the shared/OPEN_REGISTRATION instance, each user's actual "app"
       // is their personal /enter/<token> magic link, not a single fixed
       // account - so the PWA manifest's start_url (always a fixed "/", see

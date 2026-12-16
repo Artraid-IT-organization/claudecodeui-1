@@ -236,6 +236,7 @@ function ChatInterface({
     transcriptMissing,
     setTopSentinel,
     isHistorySyncing,
+    showingPreview,
   } = useChatSessionState({
     isActive,
     selectedProject,
@@ -798,7 +799,7 @@ function ChatInterface({
 
   return (
     <PermissionContext.Provider value={permissionContextValue}>
-      <div className="flex h-full min-h-0 flex-col">
+      <div className="relative flex h-full min-h-0 flex-col">
         <ChatRequestBar
           scrollContainerRef={scrollContainerRef}
           messagesRevision={chatMessages.length}
@@ -808,6 +809,11 @@ function ChatInterface({
             <span className="inline-flex items-center gap-1.5"><GitBranch size={13} /> Ветка диалога</span>
             <button type="button" onClick={() => onNavigateToSession?.(branchParent.parentId)}
               className="rounded-md px-2 py-1 font-medium text-violet-700 hover:bg-accent dark:text-violet-300">Исходный чат</button>
+          </div>
+        )}
+        {showingPreview && (
+          <div role="status" className="pointer-events-none absolute inset-x-0 top-2 z-10 mx-auto w-fit rounded-full border border-border bg-background px-3 py-1 text-xs text-muted-foreground shadow-sm">
+            Сохранённая копия · Проверяю обновления…
           </div>
         )}
         <ChatMessagesPane

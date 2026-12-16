@@ -198,7 +198,7 @@
               standalone: !!navigator.standalone,
               visible: document.visibilityState,
               online: navigator.onLine,
-              path: location.pathname.slice(0, 60),
+              path: location.pathname.replace(/\/(enter|invite)\/[^/]+/g, '/$1/[redacted]').slice(0, 60),
               mountedOnce: guard.mountedOnce,
               errors: guard.errors.slice(-6),
               ua: navigator.userAgent.slice(0, 160),
@@ -216,6 +216,21 @@
           } catch (e) {}
         }
         guard.report = report;
+        // Метка живёт ровно до следующего запуска этой вкладки. Перезагрузки
+        // браузера без метки нельзя уверенно приписывать действиям пользователя.
+        var updateAge = Date.now() - Number(load('cc2-update-requested'));
+        store('cc2-update-requested', null);
+        var recoveryAge = Date.now() - Number(load('cc2-recovery-requested'));
+        store('cc2-recovery-requested', null);
+        var navigation = performance.getEntriesByType && performance.getEntriesByType('navigation')[0];
+        if (document.wasDiscarded || (navigation && navigation.type === 'reload')) {
+          report('page-reload', {
+            reason: document.wasDiscarded ? 'browser-discard' :
+              updateAge >= 0 && updateAge < 120000 ? 'update-button' :
+              recoveryAge >= 0 && recoveryAge < 120000 ? 'boot-recovery' : 'unattributed',
+            path: '', errors: [],
+          });
+        }
 
         window.addEventListener('error', function (event) {
           var target = event.target;
@@ -303,6 +318,7 @@
           var n = attempts();
           if (storageWorks && n < MAX_AUTO_RELOADS) {
             store(ATTEMPTS_KEY, (n + 1) + ':' + Date.now());
+            store('cc2-recovery-requested', String(Date.now()));
             report('auto-reload', { reason: reason, attempt: n + 1 });
             setTimeout(function () { location.reload(); }, 300);
           } else {

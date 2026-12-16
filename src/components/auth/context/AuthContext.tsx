@@ -124,6 +124,8 @@ export function AuthProvider({ children }: AuthProviderProps) {
   // Ref для стабилизации checkAuthStatus: token меняется при refresh, но
   // полная перепроверка при этом не нужна — она демонтировала приложение
   // через isLoading (15.10.26).
+  const userRef = useRef(user);
+  userRef.current = user;
   const tokenRef = useRef(token);
   tokenRef.current = token;
   const [pendingLoginLink, setPendingLoginLink] = useState<string | null>(null);
@@ -286,12 +288,8 @@ export function AuthProvider({ children }: AuthProviderProps) {
         setError(AUTH_ERROR_MESSAGES.sessionExpired);
         return;
       }
-      // The silent re-login used to run while ProtectedRoute already showed
-      // the login screen: user=null + isLoading=false = "Вход в Claude UI"
-      // flashing for the whole exchange, and every late 401 restarted the
-      // cycle. While the re-login runs, this is a LOADING screen (26.10.26):
-      // оба маркера — isLoading и statusCheckFailedAt — потому что
-      // параллельный checkAuthStatus может снять isLoading раньше времени.
+      // Сокет остаётся отключённым. Для уже открытого чата ProtectedRoute
+      // сохраняет только представление под блокирующим диалогом.
       setIsLoading(true);
       setStatusCheckFailedAt(now);
       if (expireCycleTimesRef.current.length > 3) {
@@ -300,6 +298,8 @@ export function AuthProvider({ children }: AuthProviderProps) {
       void enterWithLoginLinkToken(rememberedLoginToken).then((outcome) => {
         setIsLoading(false);
         if (outcome === 'ok') {
+          const boot = (window as Window & { __bootGuard?: { report: (kind: string, data: object) => void } }).__bootGuard;
+          boot?.report('session-restored', { durationMs: Date.now() - now, path: '', errors: [] });
           setStatusCheckFailedAt(null);
           statusRetriesRef.current = 0;
           return;
@@ -310,9 +310,8 @@ export function AuthProvider({ children }: AuthProviderProps) {
           setError(AUTH_ERROR_MESSAGES.loginLinkInvalid);
           return;
         }
-        // 'unreachable': связь подвела — не выход. Маркер оставляем —
-        // механизм повторов (statusCheckFailedAt → checkAuthStatus)
-        // поднимет вход сам.
+        // Запускаем повторы после завершения обмена, без параллельной проверки.
+        setStatusCheckFailedAt(Date.now());
       });
     };
 
@@ -331,7 +330,7 @@ export function AuthProvider({ children }: AuthProviderProps) {
   const checkInFlightRef = useRef(false);
 
   const checkAuthStatus = useCallback(async () => {
-    if (checkInFlightRef.current) {
+    if (checkInFlightRef.current || enterInFlightRef.current.size > 0) {
       return;
     }
     checkInFlightRef.current = true;
@@ -345,7 +344,7 @@ export function AuthProvider({ children }: AuthProviderProps) {
     // refresh, visibilitychange) не должна выбивать его из рабочего
     // экрана — иначе на Mac без VPN каждая медленная проверка создаёт
     // видимый «сброс → загрузка → сброс».
-    const alreadyAuthenticated = !!user;
+    const alreadyAuthenticated = !!userRef.current;
     let failed = false;
     try {
       if (!alreadyAuthenticated) {

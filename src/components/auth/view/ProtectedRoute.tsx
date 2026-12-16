@@ -1,4 +1,6 @@
-import type { ReactNode } from 'react';
+import { useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { ViewAccount } from '../context/ViewAccount';
+import { clearChatPreview } from '../../../stores/chatPreview';
 
 import { IS_PLATFORM } from '../../../shared/utils';
 import { AUTH_ERROR_MESSAGES } from '../constants';
@@ -18,6 +20,54 @@ type ProtectedRouteProps = {
 };
 
 export default function ProtectedRoute({ children }: ProtectedRouteProps) {
+  const auth = useAuth();
+  const previous = useRef<string | null>(null);
+  const waiting = auth.isLoading || (!auth.user && auth.statusCheckFailedAt !== null);
+  const screen = gatedScreen(auth);
+  const account = auth.user?.id != null ? String(auth.user.id) : auth.user?.username ?? null;
+  const restoring = waiting && previous.current !== null && (!auth.user || account === previous.current);
+  const key = restoring ? previous.current : account;
+
+  useLayoutEffect(() => {
+    if (waiting) return;
+    const next = screen === null ? account : null;
+    if (!next || (previous.current !== next && previous.current !== null)) clearChatPreview();
+    previous.current = next;
+  }, [account, screen, waiting]);
+
+  if (!restoring && screen !== null) return screen;
+  return (
+    <ViewAccount.Provider key={key} value={key}>
+      {children}
+      {restoring && <RestoringSession />}
+    </ViewAccount.Provider>
+  );
+}
+
+// Нативный модальный диалог блокирует и клавиатуру, и клики по уже
+// нарисованному чату. Новый токен и права по-прежнему выдаёт только сервер.
+function RestoringSession() {
+  const ref = useRef<HTMLDialogElement>(null);
+  const [slow, setSlow] = useState(false);
+  useLayoutEffect(() => {
+    const dialog = ref.current!;
+    dialog.showModal();
+    const timer = window.setTimeout(() => setSlow(true), 15000);
+    return () => {
+      window.clearTimeout(timer);
+      dialog.close();
+    };
+  }, []);
+  return (
+    <dialog ref={ref} aria-label="Восстанавливаю вход" onCancel={event => event.preventDefault()}
+      className={`fixed inset-x-0 bottom-auto top-[12%] mx-auto rounded-xl border border-border bg-background px-4 py-3 text-sm text-foreground shadow-lg ${slow ? 'backdrop:bg-background' : 'backdrop:bg-black/10'}`}>
+      <p role="status">Восстанавливаю вход…</p>
+      {slow && <p className="mt-2">Сервер не отвечает. Повторю попытку автоматически.</p>}
+    </dialog>
+  );
+}
+
+function gatedScreen(auth: ReturnType<typeof useAuth>) {
   const {
     user,
     isLoading,
@@ -30,7 +80,7 @@ export default function ProtectedRoute({ children }: ProtectedRouteProps) {
     inviteStatus,
     error,
     statusCheckFailedAt,
-  } = useAuth();
+  } = auth;
 
   if (isLoading) {
     return <AuthLoadingScreen />;
@@ -50,7 +100,7 @@ export default function ProtectedRoute({ children }: ProtectedRouteProps) {
       return <Onboarding onComplete={refreshOnboardingStatus} />;
     }
 
-    return <>{children}</>;
+    return null;
   }
 
   // Shown exactly once, right after a successful registerOpen() - before the
@@ -91,7 +141,7 @@ export default function ProtectedRoute({ children }: ProtectedRouteProps) {
     // a chat. A multi-tenant visitor is in the app immediately after
     // registering; both are still reachable any time from Settings for
     // whoever actually wants them.
-    return <>{children}</>;
+    return null;
   } else {
     if (needsSetup) {
       return <SetupForm />;
@@ -106,5 +156,5 @@ export default function ProtectedRoute({ children }: ProtectedRouteProps) {
     return <Onboarding onComplete={refreshOnboardingStatus} />;
   }
 
-  return <>{children}</>;
+  return null;
 }

@@ -20,6 +20,7 @@ import type {
   ProjectSession,
 } from '../types/app';
 import { readSelectedProviderRaw } from '../utils/selectedProvider';
+import { readProjectList } from '../utils/readProjectList';
 import { readProjectsSnapshot, writeProjectsSnapshot } from '../utils/projectsSnapshot';
 
 import type { SessionActivityMap } from './useSessionProtection';
@@ -551,7 +552,7 @@ export function useProjectsState({
         setIsLoadingProjects(true);
       }
       const response = await api.projects();
-      const projectData = (await response.json()) as Project[];
+      const projectData = await readProjectList(response);
 
       setProjects((prevProjects) => {
         const projectsWithTaskMaster = mergeTaskMasterCache(projectData, prevProjects);
@@ -1102,7 +1103,7 @@ export function useProjectsState({
   const handleSidebarRefresh = useCallback(async () => {
     try {
       const response = await api.projects();
-      const freshProjects = (await response.json()) as Project[];
+      const freshProjects = await readProjectList(response);
       const projectsWithTaskMaster = mergeTaskMasterCache(freshProjects, projects);
       const mergedProjects = mergeExpandedSessionPages(projects, projectsWithTaskMaster);
 

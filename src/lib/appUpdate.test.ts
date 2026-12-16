@@ -2,36 +2,21 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 
-import { claimReloadTarget } from './appUpdate';
+import { readBuild, confirmedUpdate } from './appUpdate';
 
-test('claims a new build once and blocks a reload loop for the same build', () => {
-  const values = new Map<string, string>();
-  const storage = {
-    getItem: (key: string) => values.get(key) ?? null,
-    setItem: (key: string, value: string) => { values.set(key, value); },
-  };
-
-  assert.equal(claimReloadTarget(storage, 'reload-target', 'index-new.js'), true);
-  assert.equal(claimReloadTarget(storage, 'reload-target', 'index-new.js'), false);
-  assert.equal(claimReloadTarget(storage, 'reload-target', 'index-newer.js'), true);
-});
-
-test('does not reload when Brave or private mode blocks session storage', () => {
-  const blockedStorage = {
-    getItem: () => { throw new Error('Access denied'); },
-    setItem: () => { throw new Error('Access denied'); },
-  };
-
-  assert.equal(claimReloadTarget(blockedStorage, 'reload-target', 'index-new.js'), false);
-});
-
-test('does not reload when the guard write is silently discarded', () => {
-  const discardedStorage = {
-    getItem: () => null,
-    setItem: () => undefined,
-  };
-
-  assert.equal(claimReloadTarget(discardedStorage, 'reload-target', 'index-new.js'), false);
+test('only offers a newer, different build confirmed by both responses', () => {
+  const current = { file: 'index-current.js', builtAt: 200 };
+  const fresh = { file: 'index-next.js', builtAt: 300 };
+  const old = { file: 'index-old.js', builtAt: 100 };
+  assert.deepEqual(readBuild('<meta name="cc2-built-at" content="300"><script src="/assets/index-next.js"></script>'), fresh);
+  assert.equal(readBuild('<script src="/assets/index-old.js"></script>'), null);
+  assert.equal(confirmedUpdate(current, fresh, fresh), true);
+  for (const candidate of [current, old, { ...current, builtAt: 400 }]) {
+    assert.equal(confirmedUpdate(current, candidate, candidate), false);
+  }
+  for (const second of [null, old, current, { ...fresh, builtAt: 400 }, { ...fresh, file: 'other' }]) {
+    assert.equal(confirmedUpdate(current, fresh, second), false);
+  }
 });
 
 test('service worker reports a stale page without navigating clients', () => {
@@ -40,12 +25,4 @@ test('service worker reports a stale page without navigating clients', () => {
   assert.doesNotMatch(source, /client\.navigate\(client\.url\)/);
   assert.doesNotMatch(source, /setInterval\(/);
   assert.match(source, /postMessage\(\{ type: 'sw:stale-page' \}\)/);
-});
-
-test('no manual update UI hooks remain: no pending-banner events are exported or emitted', () => {
-  const source = readFileSync(new URL('./appUpdate.ts', import.meta.url), 'utf8');
-
-  assert.doesNotMatch(source, /update-pending/);
-  assert.doesNotMatch(source, /UPDATE_PENDING_EVENT/);
-  assert.doesNotMatch(source, /markUpdatePending/);
 });

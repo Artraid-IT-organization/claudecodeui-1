@@ -1,7 +1,9 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { isDetachedRun } from '../../../utils/detachedRuns';
 import type { MutableRefObject } from 'react';
 
+import { ViewAccount } from '../../auth/context/ViewAccount';
+import { clearChatPreview, readChatPreview, saveChatPreview } from '../../../stores/chatPreview';
 import { authenticatedFetch } from '../../../utils/api';
 import type { MarkSessionIdle, SessionActivityMap } from '../../../hooks/useSessionProtection';
 import type { Project, ProjectSession, LLMProvider } from '../../../types/app';
@@ -508,6 +510,22 @@ export function useChatSessionState({
 
   const storeMessages = activeSessionId ? sessionStore.getMessages(activeSessionId) : [];
 
+  const account = useContext(ViewAccount);
+  const slot = activeSessionId ? sessionStore.getSessionSlot(activeSessionId) : undefined;
+  const preview = useMemo(() => account && activeSessionId
+    ? readChatPreview(account, activeSessionId) : [], [account, activeSessionId]);
+  const showingPreview = !!preview.length && !slot?.fetchedAt && !slot?.errorKind
+    && !storeMessages.length && !pendingFeedMessages.length && !isProcessing;
+
+  useEffect(() => {
+    if (!isActive || !account || !activeSessionId) return;
+    if (slot?.errorKind === 'auth' || slot?.errorKind === 'denied' || slot?.errorKind === 'notfound') {
+      clearChatPreview();
+    } else if (slot?.fetchedAt && slot.serverMessages) {
+      saveChatPreview(account, activeSessionId, slot.serverMessages);
+    }
+  }, [account, activeSessionId, isActive, slot?.serverMessages, slot?.errorKind, slot?.fetchedAt]);
+
   // Reset viewHiddenCount when store messages change
   const prevStoreLenRef = useRef(0);
   if (storeMessages.length !== prevStoreLenRef.current) {
@@ -516,6 +534,7 @@ export function useChatSessionState({
   }
 
   const chatMessages = useMemo(() => {
+    if (showingPreview) return normalizedToChatMessages(preview);
     const all = normalizedToChatMessages(storeMessages);
     // Пузыри до появления сессии: ждущие свою сессию (awaitSessionId) видны на
     // экране нового чата и в своём чате — в чужом пустом чате нет; обычные
@@ -538,7 +557,7 @@ export function useChatSessionState({
     }
     if (viewHiddenCount > 0 && viewHiddenCount < all.length) return all.slice(0, -viewHiddenCount);
     return all;
-  }, [storeMessages, viewHiddenCount, pendingFeedMessages, activeSessionId]);
+  }, [storeMessages, viewHiddenCount, pendingFeedMessages, activeSessionId, showingPreview, preview]);
 
   /* ---------------------------------------------------------------- */
   /*  addMessage / clearMessages / rewindMessages                     */
@@ -1547,5 +1566,6 @@ export function useChatSessionState({
     transcriptMissing,
     setTopSentinel,
     isHistorySyncing,
+    showingPreview: useDelayedTrue(showingPreview, 800),
   };
 }

@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useContext, useEffect, useRef, useState } from 'react';
 import type { NavigateFunction } from 'react-router-dom';
 
-import { useAuth } from '../components/auth/context/AuthContext';
+import { ViewAccount } from '../components/auth/context/ViewAccount';
 import type { Project, ProjectSession } from '../types/app';
 import { api } from '../utils/api';
 import { getSessionTitle } from '../utils/pageTitle';
@@ -178,8 +178,7 @@ type UseOpenSessionTabsArgs = {
 };
 
 export function useOpenSessionTabs({ projects, activeSessionId, activeSession, navigate }: UseOpenSessionTabsArgs) {
-  const { user } = useAuth();
-  const userKey = user?.id != null ? String(user.id) : (user?.username ?? null);
+  const userKey = useContext(ViewAccount);
 
   const [tabs, setTabs] = useState<StoredTab[]>(() => readStoredTabs(userKey));
   const hasHydratedRef = useRef(false);

@@ -15,7 +15,7 @@ import { useProjectsState } from '../../hooks/useProjectsState';
 import { useOpenSessionTabs } from '../../hooks/useOpenSessionTabs';
 import { useTerminalTabs } from '../../hooks/useTerminalTabs';
 import { useBrowserUseEnabled } from '../../hooks/useBrowserUseEnabled';
-import { ensureLatestBuild, watchServiceWorkerUpdates } from '../../lib/appUpdate';
+import AppUpdateNotice from './AppUpdateNotice';
 import { api, authenticatedFetch } from '../../utils/api';
 import type { AppTab, Project } from '../../types/app';
 import { effectiveScope, useServerScope, type ServerScope } from '../sidebar/hooks/useServerScope';
@@ -349,19 +349,6 @@ function AppContentInner() {
     openSettings,
     refreshProjects: refreshProjectsSilently,
   });
-
-  // Открытая страница не должна оставаться на старой сборке (см. appUpdate).
-  // Проверка бежит и на уход в фон, и на возврат: скрытую страницу новая
-  // сборка перезагружает сама, видимую — только помечает плашкой.
-  useEffect(() => {
-    watchServiceWorkerUpdates();
-    void ensureLatestBuild();
-    const onVisibilityChange = () => {
-      void ensureLatestBuild(true);
-    };
-    document.addEventListener('visibilitychange', onVisibilityChange);
-    return () => document.removeEventListener('visibilitychange', onVisibilityChange);
-  }, []);
 
   // Пока вкладка/приложение в фоне (свёрнут телефон, PWA в спящем режиме),
   // сокет часто остаётся числиться открытым, но пуши по нему не идут - см.
@@ -740,6 +727,7 @@ function AppContentInner() {
         maxHeight: 'var(--app-max-h, max(240px, calc(100dvh - var(--keyboard-height, 0px))))',
       }}
     >
+      <AppUpdateNotice />
       {!isMobile ? (
         <div className="h-full flex-shrink-0 border-r border-border/50">
           <Sidebar

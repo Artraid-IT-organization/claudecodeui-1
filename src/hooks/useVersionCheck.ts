@@ -5,10 +5,7 @@ import { ReleaseInfo } from '../shared/types';
 export type InstallMode = 'git' | 'npm';
 
 export const useVersionCheck = () => {
-  // Плашки «Доступно обновление» больше нет вовсе (решение владельца 30.11.26):
-  // свежая сборка доезжает сама — lib/appUpdate перезагружает скрытую страницу
-  // сразу, видимую — в бездействии. Флаг держим ложным, чтобы обвязка типов
-  // не менялась; элементы сайдбара, читавшие его, удалены там же.
+  // Обновления веб-сборки показывает AppUpdateNotice отдельно от версии npm.
   const updateAvailable = false;
   const latestVersion: string | null = null;
   const releaseInfo: ReleaseInfo | null = null;
