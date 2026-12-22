@@ -230,8 +230,6 @@ export interface LiveTailLine {
   isAgentCall?: boolean;
 }
 
-const LIVE_NOTE_MAX_CHARS = 220;
-
 function isAgentCall(message: ChatMessage): boolean {
   const name = String(message.toolName ?? '');
   return Boolean(message.isToolUse) && (name === 'Agent' || name === 'Task');
@@ -292,9 +290,8 @@ export function workStretchLiveTail(
       return;
     }
     if (helper && message.type === 'assistant') {
-      const raw = String(message.content ?? '').replace(/\s+/g, ' ').trim();
-      if (!raw) return;
-      const text = raw.length > LIVE_NOTE_MAX_CHARS ? `${raw.slice(0, LIVE_NOTE_MAX_CHARS - 1)}…` : raw;
+      const text = String(message.content ?? '').trim();
+      if (!text) return;
       lines.push({ key, kind: 'note', text, helper, running: false, isError: false });
     }
   });

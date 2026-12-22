@@ -257,7 +257,7 @@ export default function WorkStretchContainer({
                   }`}
                   aria-hidden
                 />
-                <span className={`min-w-0 flex-1 ${line.kind === 'stage' ? 'line-clamp-3' : 'line-clamp-2'}`}>
+                <span className={`min-w-0 flex-1 ${line.kind === 'step' ? 'line-clamp-2' : 'whitespace-pre-wrap [overflow-wrap:anywhere]'}`}>
                   {line.helper && !sameHelperAsAbove && (
                     <span className="text-muted-foreground/70">Помощник «{line.helper}»: </span>
                   )}
@@ -305,7 +305,7 @@ export default function WorkStretchContainer({
               return (
                 <div
                   key={getMessageKey(item)}
-                  className="prose prose-sm max-w-none text-[13px] leading-[1.55] text-muted-foreground dark:prose-invert"
+                  className="prose prose-sm max-w-none [overflow-wrap:anywhere] text-[13px] leading-[1.55] text-muted-foreground dark:prose-invert"
                   data-thought-stage
                 >
                   <Markdown>{digest.textFor(item)}</Markdown>
@@ -315,7 +315,7 @@ export default function WorkStretchContainer({
             if (item.parentToolUseId) {
               // Реплика помощника — строкой хода работы, не пузырём ответа.
               return (
-                <p key={getMessageKey(item)} className="text-[12px] leading-[1.45] text-muted-foreground" data-helper-note>
+                <p key={getMessageKey(item)} className="whitespace-pre-wrap [overflow-wrap:anywhere] text-[12px] leading-[1.45] text-muted-foreground" data-helper-note>
                   <span className="text-muted-foreground/70">Помощник: </span>
                   {String(item.content ?? '')}
                 </p>

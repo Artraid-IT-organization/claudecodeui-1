@@ -102,6 +102,16 @@ const helperStep = (parent: string, description: string, done = true, isError = 
 });
 const helperNote = (parent: string, text: string): ChatMessage => ({ type: 'assistant', content: text, parentToolUseId: parent, timestamp: at(12) });
 
+test('живой ход работы сохраняет длинные комментарии Codex и помощников целиком', () => {
+  const text = `${LONG.repeat(4)}\n\nПроверяю  ${'a'.repeat(180)}. Конец комментария.`;
+  const commentary = { ...think(text, 1), isCommentary: true };
+  const note = `Итог проверки\n${text}`;
+  const stretch = groupWorkStretches([commentary, helperNote('t1', note)])[0] as Stretch;
+
+  const tail = workStretchLiveTail(stretch, (message) => message.isCommentary ? String(message.content) : null);
+  assert.deepEqual(tail.map(({ kind, text }) => [kind, text]), [['stage', text], ['note', note]]);
+});
+
 test('реплика помощника — работа, а не ответ чата; его шаги не входят в число действий', () => {
   const items = groupWorkStretches([
     user('проверь', 1), agentCall('t1', 'Проверяющий, круг 2'),
