@@ -41,10 +41,11 @@ const FALLBACK_DEFAULT_MODEL: Record<LLMProvider, string> = {
   cursor: 'gpt-5.3-codex',
   codex: 'gpt-5.6-sol',
   devin: 'swe-2-high',
+  gemini: 'auto',
   opencode: 'anthropic/claude-sonnet-4-5',
 };
 
-const PROVIDERS: LLMProvider[] = ['claude', 'cursor', 'codex', 'opencode', 'devin'];
+const PROVIDERS: LLMProvider[] = ['claude', 'cursor', 'codex', 'gemini', 'opencode', 'devin'];
 
 /** Привязанный проект «Промпты» (зеркало серверного PINNED_PROJECT_PROVIDERS). */
 const PINNED_PROMPTS_PROJECT_PATH = '/home/claude/prompts';
@@ -67,6 +68,7 @@ const FALLBACK_PERMISSION_MODES: Record<LLMProvider, PermissionMode[]> = {
   cursor: ['default', 'acceptEdits', 'bypassPermissions', 'plan'],
   codex: ['default', 'acceptEdits', 'bypassPermissions'],
   devin: ['default', 'acceptEdits', 'bypassPermissions', 'plan'],
+  gemini: ['default', 'acceptEdits', 'bypassPermissions', 'plan'],
   opencode: ['default', 'acceptEdits', 'bypassPermissions', 'plan'],
 };
 
@@ -181,6 +183,9 @@ export function useChatProviderState({ selectedSession, selectedProject: _select
   const [devinModel, setDevinModel] = useState<string>(() => {
     return localStorage.getItem('devin-model') || FALLBACK_DEFAULT_MODEL.devin;
   });
+  const [geminiModel, setGeminiModel] = useState<string>(() => {
+    return localStorage.getItem('gemini-model') || FALLBACK_DEFAULT_MODEL.gemini;
+  });
 
   /**
    * Backend-owned capability matrix keyed by provider. Drives the permission
@@ -231,6 +236,12 @@ export function useChatProviderState({ selectedSession, selectedProject: _select
     if (targetProvider === 'devin') {
       setDevinModel(model);
       localStorage.setItem('devin-model', model);
+      return;
+    }
+
+    if (targetProvider === 'gemini') {
+      setGeminiModel(model);
+      localStorage.setItem('gemini-model', model);
       return;
     }
 
@@ -430,8 +441,9 @@ export function useChatProviderState({ selectedSession, selectedProject: _select
     cursor: cursorModel,
     codex: codexModel,
     devin: devinModel,
+    gemini: geminiModel,
     opencode: opencodeModel,
-  }), [claudeModel, cursorModel, codexModel, devinModel, opencodeModel]);
+  }), [claudeModel, cursorModel, codexModel, devinModel, geminiModel, opencodeModel]);
 
   useEffect(() => {
     const claude = providerModelCatalog.claude;
@@ -497,6 +509,19 @@ export function useChatProviderState({ selectedSession, selectedProject: _select
       }
     }
   }, [providerModelCatalog.devin, devinModel]);
+
+  useEffect(() => {
+    const gemini = providerModelCatalog.gemini;
+    if (gemini) {
+      const next = pickStoredOrCurrent('gemini-model', geminiModel, gemini);
+      if (next !== geminiModel) {
+        setGeminiModel(next);
+      }
+      if (localStorage.getItem('gemini-model') !== next) {
+        localStorage.setItem('gemini-model', next);
+      }
+    }
+  }, [providerModelCatalog.gemini, geminiModel]);
 
   useEffect(() => {
     const nextEfforts: Partial<Record<LLMProvider, string>> = {};
@@ -1067,6 +1092,8 @@ export function useChatProviderState({ selectedSession, selectedProject: _select
     setCodexModel,
     devinModel,
     setDevinModel,
+    geminiModel,
+    setGeminiModel,
     currentProviderEffort,
     currentProviderEffortOptions,
     currentProviderModel,

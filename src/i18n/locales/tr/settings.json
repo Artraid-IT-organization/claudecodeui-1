@@ -324,6 +324,9 @@
       },
       "codex": {
         "description": "OpenAI Codex AI asistanı"
+      },
+      "gemini": {
+        "description": "Google Gemini AI asistanı"
       }
     },
     "connectionStatus": "Bağlantı Durumu",
@@ -418,7 +421,8 @@
     "description": {
       "claude": "Model Context Protocol sunucuları Claude'a ek araçlar ve veri kaynakları sağlar",
       "cursor": "Model Context Protocol sunucuları Cursor'a ek araçlar ve veri kaynakları sağlar",
-      "codex": "Model Context Protocol sunucuları Codex'e ek araçlar ve veri kaynakları sağlar"
+      "codex": "Model Context Protocol sunucuları Codex'e ek araçlar ve veri kaynakları sağlar",
+      "gemini": "Model Context Protocol servers provide additional tools and data sources to Gemini"
     },
     "addButton": "MCP Sunucusu Ekle",
     "empty": "Yapılandırılmış MCP sunucusu yok",

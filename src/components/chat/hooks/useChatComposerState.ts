@@ -1042,11 +1042,13 @@ export function useChatComposerState({
             ? 'cursor-tools-settings'
             : provider === 'codex'
               ? 'codex-settings'
-              : provider === 'devin'
-                ? 'devin-settings'
-                : provider === 'opencode'
-                  ? 'opencode-settings'
-                : 'claude-settings';
+              : provider === 'gemini'
+                ? 'gemini-settings'
+                : provider === 'devin'
+                  ? 'devin-settings'
+                  : provider === 'opencode'
+                    ? 'opencode-settings'
+                  : 'claude-settings';
         const savedSettings = safeLocalStorage.getItem(settingsKey);
         if (savedSettings) {
           return JSON.parse(savedSettings);

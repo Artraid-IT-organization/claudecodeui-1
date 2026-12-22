@@ -28,6 +28,10 @@ const PROVIDER_WATCH_PATHS: Array<{ provider: LLMProvider; rootPath: string }> =
     rootPath: path.join(os.homedir(), '.cursor', 'projects'),
   },
   {
+    provider: 'gemini',
+    rootPath: path.join(os.homedir(), '.gemini', 'tmp'),
+  },
+  {
     provider: 'codex',
     rootPath: path.join(os.homedir(), '.codex', 'sessions'),
   },
@@ -88,6 +92,10 @@ function isWatcherTargetFile(provider: LLMProvider, filePath: string): boolean {
   if (provider === 'devin') {
     const base = path.basename(filePath);
     return base === 'sessions.db' || base === 'sessions.db-wal';
+  }
+  if (provider === 'gemini') {
+    const base = path.basename(filePath);
+    return base.startsWith('session-') && (base.endsWith('.jsonl') || base.endsWith('.json'));
   }
 
   return filePath.endsWith('.jsonl');

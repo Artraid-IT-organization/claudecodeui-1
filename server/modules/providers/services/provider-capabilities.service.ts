@@ -93,6 +93,21 @@ const PROVIDER_CAPABILITIES: Record<LLMProvider, ProviderCapabilities> = {
     // Effort is baked into each Devin model uid (...-high/-medium/-max).
     supportsEffort: false,
   },
+  gemini: {
+    provider: 'gemini',
+    // Mapped by the runtime onto `--approval-mode`: acceptEdits→auto_edit,
+    // bypassPermissions→yolo, plan→plan, default→default. Headless runs cannot
+    // answer approval prompts, so unapproved tools are denied by the CLI.
+    permissionModes: ['default', 'acceptEdits', 'bypassPermissions', 'plan'],
+    defaultPermissionMode: 'default',
+    supportsImages: true,
+    supportsFiles: true,
+    supportsAbort: true,
+    supportsSteer: false,
+    supportsPermissionRequests: false,
+    supportsTokenUsage: false,
+    supportsEffort: false,
+  },
   opencode: {
     provider: 'opencode',
     // Mapped by the runtime onto OpenCode's controls: `--agent plan` (plan),

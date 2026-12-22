@@ -41,6 +41,7 @@
     "claude": "Claude",
     "cursor": "Cursor",
     "codex": "Codex",
+    "gemini": "Gemini",
     "opencode": "OpenCode",
     "devin": "Devin"
   },
@@ -195,6 +196,7 @@
       "codex": "Готов использовать Codex с {{model}}. Начните вводить сообщение ниже.",
       "default": "Выберите провайдера выше для начала",
       "opencode": "OpenCode готов, модель {{model}}. Пишите сообщение ниже.",
+      "gemini": "Gemini готов, модель {{model}}. Пишите сообщение ниже.",
       "devin": "Devin готов, модель {{model}}. Пишите сообщение ниже."
     },
     "pressToSearch": "Нажмите <kbd>{{shortcut}}</kbd>, чтобы искать сессии, файлы и коммиты"

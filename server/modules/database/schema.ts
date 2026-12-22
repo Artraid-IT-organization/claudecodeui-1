@@ -249,7 +249,7 @@ ON voice_transcripts(user_id, delivered_at);
 export const PROVIDER_MODELS_TABLE_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS provider_models (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    provider TEXT NOT NULL CHECK (provider IN ('claude', 'cursor', 'codex', 'opencode', 'devin')),
+    provider TEXT NOT NULL CHECK (provider IN ('claude', 'cursor', 'codex', 'gemini', 'opencode', 'devin')),
     model_id TEXT NOT NULL,
     model_name TEXT NOT NULL,
     sort_order INTEGER NOT NULL DEFAULT 0,

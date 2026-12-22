@@ -37,6 +37,7 @@ const PROVIDER_META: { id: LLMProvider; name: string }[] = [
   { id: "claude", name: "Anthropic" },
   { id: "codex", name: "OpenAI" },
   { id: "cursor", name: "Cursor" },
+  { id: "gemini", name: "Google" },
   { id: "opencode", name: "OpenCode" },
   { id: "devin", name: "Devin" },
 ];
@@ -68,6 +69,8 @@ type ProviderSelectionEmptyStateProps = {
   setCursorModel: (model: string) => void;
   codexModel: string;
   setCodexModel: (model: string) => void;
+  geminiModel: string;
+  setGeminiModel: (model: string) => void;
   opencodeModel: string;
   setOpenCodeModel: (model: string) => void;
   devinModel: string;
@@ -104,11 +107,13 @@ function getCurrentModel(
   co: string,
   o: string,
   d: string,
+  g: string,
 ) {
   if (p === "claude") return c;
   if (p === "codex") return co;
   if (p === "opencode") return o;
   if (p === "devin") return d;
+  if (p === "gemini") return g;
   return cu;
 }
 
@@ -116,6 +121,7 @@ function getProviderDisplayName(p: LLMProvider) {
   if (p === "claude") return "Claude";
   if (p === "cursor") return "Cursor";
   if (p === "codex") return "Codex";
+  if (p === "gemini") return "Gemini";
   if (p === "opencode") return "OpenCode";
   if (p === "devin") return "Devin";
   return "Claude";
@@ -134,6 +140,8 @@ export default function ProviderSelectionEmptyState({
   setCursorModel,
   codexModel,
   setCodexModel,
+  geminiModel,
+  setGeminiModel,
   opencodeModel,
   setOpenCodeModel,
   devinModel,
@@ -202,6 +210,7 @@ export default function ProviderSelectionEmptyState({
     codexModel,
     opencodeModel,
     devinModel,
+    geminiModel,
   );
 
   // Папка «Промпты»: карточка и вкладка показывают честный мозг нового чата —
@@ -252,12 +261,15 @@ export default function ProviderSelectionEmptyState({
       } else if (providerId === "devin") {
         setDevinModel(modelValue);
         localStorage.setItem("devin-model", modelValue);
+      } else if (providerId === "gemini") {
+        setGeminiModel(modelValue);
+        localStorage.setItem("gemini-model", modelValue);
       } else {
         setCursorModel(modelValue);
         localStorage.setItem("cursor-model", modelValue);
       }
     },
-    [setClaudeModel, setCursorModel, setCodexModel, setOpenCodeModel, setDevinModel],
+    [setClaudeModel, setCursorModel, setCodexModel, setGeminiModel, setOpenCodeModel, setDevinModel],
   );
 
   const handleModelSelect = useCallback(
@@ -494,6 +506,10 @@ export default function ProviderSelectionEmptyState({
                 opencode: t("providerSelection.readyPrompt.opencode", {
                   model: opencodeModel,
                   defaultValue: "Ready with OpenCode {{model}}",
+                }),
+                gemini: t("providerSelection.readyPrompt.gemini", {
+                  model: geminiModel,
+                  defaultValue: "Ready with Gemini {{model}}",
                 }),
                 devin: t("providerSelection.readyPrompt.devin", {
                   model: devinModel,

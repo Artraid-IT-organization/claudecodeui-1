@@ -28,6 +28,10 @@ const agentConfig: Record<AgentProvider, AgentConfig> = {
     name: 'Codex',
     color: 'gray',
   },
+  gemini: {
+    name: 'Gemini',
+    color: 'blue',
+  },
   opencode: {
     name: 'OpenCode',
     color: 'zinc',

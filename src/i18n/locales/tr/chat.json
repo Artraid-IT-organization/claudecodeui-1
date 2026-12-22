@@ -20,6 +20,7 @@
     "claude": "Claude",
     "cursor": "Cursor",
     "codex": "Codex",
+    "gemini": "Gemini",
     "devin": "Devin"
   },
   "tools": {
@@ -137,6 +138,7 @@
       "cursor": "Cursor'ı {{model}} ile kullanmaya hazır. Mesajını aşağıya yazmaya başla.",
       "codex": "Codex'i {{model}} ile kullanmaya hazır. Mesajını aşağıya yazmaya başla.",
       "default": "Başlamak için yukarıdan bir sağlayıcı seç",
+      "gemini": "Ready to use Gemini with {{model}}. Start typing your message below.",
       "devin": "Ready to use Devin with {{model}}. Start typing your message below."
     },
     "pressToSearch": "Oturumlarda, dosyalarda ve commit'lerde arama yapmak için <kbd>{{shortcut}}</kbd> tuşlarına bas"

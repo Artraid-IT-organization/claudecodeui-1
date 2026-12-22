@@ -148,6 +148,7 @@ const server = http.createServer(app);
 const queryClaude = providerRuntimeService.getRunner('claude');
 const queryCursor = providerRuntimeService.getRunner('cursor');
 const queryCodex = providerRuntimeService.getRunner('codex');
+const queryGemini = providerRuntimeService.getRunner('gemini');
 const queryOpenCode = providerRuntimeService.getRunner('opencode');
 const gitRoutes = createGitModule({
     queryClaude,
@@ -157,6 +158,7 @@ const agentRoutes = createAgentModule({
     queryClaude,
     queryCursor,
     queryCodex,
+    queryGemini,
     queryOpenCode,
 });
 

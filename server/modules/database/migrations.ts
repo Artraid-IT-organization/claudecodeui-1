@@ -82,7 +82,53 @@ const rebuildProviderModelsTableForDevin = (db: Database): void => {
     db.exec(`
       CREATE TABLE provider_models_new (
           id INTEGER PRIMARY KEY AUTOINCREMENT,
-          provider TEXT NOT NULL CHECK (provider IN ('claude', 'cursor', 'codex', 'opencode', 'devin')),
+          provider TEXT NOT NULL CHECK (provider IN ('claude', 'cursor', 'codex', 'opencode', 'devin', 'gemini')),
+          model_id TEXT NOT NULL,
+          model_name TEXT NOT NULL,
+          sort_order INTEGER NOT NULL DEFAULT 0,
+          created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+          updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+          UNIQUE(provider, model_id)
+      );
+
+      INSERT INTO provider_models_new (id, provider, model_id, model_name, sort_order, created_at, updated_at)
+      SELECT id, provider, model_id, model_name, sort_order, created_at, updated_at
+      FROM provider_models;
+
+      DROP TABLE provider_models;
+      ALTER TABLE provider_models_new RENAME TO provider_models;
+    `);
+    db.exec('COMMIT');
+  } catch (migrationError) {
+    db.exec('ROLLBACK');
+    throw migrationError;
+  }
+};
+
+/**
+ * Same CHECK-constraint rebuild as the Devin migration above, for databases
+ * whose provider_models table predates the Gemini provider.
+ */
+const rebuildProviderModelsTableForGemini = (db: Database): void => {
+  if (!tableExists(db, 'provider_models')) {
+    return;
+  }
+
+  const row = db
+    .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'provider_models'")
+    .get() as { sql: string | null } | undefined;
+  if (row?.sql?.includes("'gemini'")) {
+    return;
+  }
+
+  console.log('Running migration: Rebuilding provider_models to allow the gemini provider');
+  db.exec('DROP TABLE IF EXISTS provider_models_new');
+  db.exec('BEGIN TRANSACTION');
+  try {
+    db.exec(`
+      CREATE TABLE provider_models_new (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          provider TEXT NOT NULL CHECK (provider IN ('claude', 'cursor', 'codex', 'gemini', 'opencode', 'devin')),
           model_id TEXT NOT NULL,
           model_name TEXT NOT NULL,
           sort_order INTEGER NOT NULL DEFAULT 0,
@@ -796,6 +842,7 @@ export const runMigrations = (db: Database) => {
     db.exec('CREATE INDEX IF NOT EXISTS idx_notification_channel_endpoints_enabled ON notification_channel_endpoints(enabled)');
     db.exec(PROVIDER_MODELS_TABLE_SCHEMA_SQL);
     rebuildProviderModelsTableForDevin(db);
+    rebuildProviderModelsTableForGemini(db);
     db.exec(`
       CREATE INDEX IF NOT EXISTS idx_provider_models_provider_order
       ON provider_models(provider, sort_order, id)

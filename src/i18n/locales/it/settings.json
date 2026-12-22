@@ -323,6 +323,9 @@
       },
       "codex": {
         "description": "Assistente AI OpenAI Codex"
+      },
+      "gemini": {
+        "description": "Assistente AI Google Gemini"
       }
     },
     "connectionStatus": "Stato connessione",
@@ -417,7 +420,8 @@
     "description": {
       "claude": "I server Model Context Protocol forniscono strumenti e fonti dati aggiuntive a Claude",
       "cursor": "I server Model Context Protocol forniscono strumenti e fonti dati aggiuntive a Cursor",
-      "codex": "I server Model Context Protocol forniscono strumenti e fonti dati aggiuntive a Codex"
+      "codex": "I server Model Context Protocol forniscono strumenti e fonti dati aggiuntive a Codex",
+      "gemini": "Model Context Protocol servers provide additional tools and data sources to Gemini"
     },
     "addButton": "Aggiungi server MCP",
     "empty": "Nessun server MCP configurato",

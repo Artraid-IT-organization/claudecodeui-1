@@ -350,6 +350,9 @@
       "codex": {
         "description": "Asistente de IA Codex de OpenAI"
       },
+      "gemini": {
+        "description": "Asistente de IA Google Gemini"
+      },
       "opencode": {
         "description": "Asistente CLI OpenCode"
       }
@@ -447,6 +450,7 @@
       "claude": "Los servidores del Model Context Protocol proporcionan herramientas y fuentes de datos adicionales a Claude",
       "cursor": "Los servidores del Model Context Protocol proporcionan herramientas y fuentes de datos adicionales a Cursor",
       "codex": "Los servidores del Model Context Protocol proporcionan herramientas y fuentes de datos adicionales a Codex",
+      "gemini": "Los servidores Model Context Protocol proporcionan herramientas y fuentes de datos adicionales a Gemini",
       "opencode": "Los servidores del Model Context Protocol proporcionan herramientas y fuentes de datos adicionales a OpenCode"
     },
     "addButton": "Añadir servidor MCP",

@@ -4,6 +4,7 @@ export const MCP_PROVIDER_NAMES: Record<McpProvider, string> = {
   claude: 'Claude',
   cursor: 'Cursor',
   codex: 'Codex',
+  gemini: 'Gemini',
   opencode: 'OpenCode',
   devin: 'Devin',
 };
@@ -12,6 +13,7 @@ export const MCP_SUPPORTED_SCOPES: Record<McpProvider, McpScope[]> = {
   claude: ['user', 'project', 'local'],
   cursor: ['user', 'project'],
   codex: ['user', 'project'],
+  gemini: ['user', 'project'],
   opencode: ['user', 'project'],
   devin: ['user', 'project', 'local'],
 };
@@ -20,6 +22,7 @@ export const MCP_SUPPORTED_TRANSPORTS: Record<McpProvider, McpTransport[]> = {
   claude: ['stdio', 'http', 'sse'],
   cursor: ['stdio', 'http'],
   codex: ['stdio', 'http'],
+  gemini: ['stdio', 'http'],
   opencode: ['stdio', 'http'],
   devin: ['stdio', 'http', 'sse'],
 };
@@ -32,6 +35,7 @@ export const MCP_PROVIDER_BUTTON_CLASSES: Record<McpProvider, string> = {
   claude: 'bg-primary text-primary-foreground hover:bg-primary/90',
   cursor: 'bg-primary text-primary-foreground hover:bg-primary/90',
   codex: 'bg-primary text-primary-foreground hover:bg-primary/90',
+  gemini: 'bg-primary text-primary-foreground hover:bg-primary/90',
   opencode: 'bg-primary text-primary-foreground hover:bg-primary/90',
   devin: 'bg-primary text-primary-foreground hover:bg-primary/90',
 };
@@ -40,6 +44,7 @@ export const MCP_SUPPORTS_WORKING_DIRECTORY: Record<McpProvider, boolean> = {
   claude: false,
   cursor: false,
   codex: true,
+  gemini: false,
   opencode: false,
   devin: false,
 };

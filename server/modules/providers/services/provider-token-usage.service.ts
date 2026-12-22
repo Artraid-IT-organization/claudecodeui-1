@@ -637,7 +637,7 @@ export function createProviderTokenUsageService(
         };
       }
 
-      if (session.provider === 'cursor') {
+      if (session.provider === 'cursor' || session.provider === 'gemini') {
         return {
           used: 0,
           total: 0,
@@ -645,7 +645,7 @@ export function createProviderTokenUsageService(
           outputTokens: 0,
           breakdown: { input: 0, output: 0 },
           unsupported: true,
-          message: 'Token usage tracking not available for Cursor sessions',
+          message: `Token usage tracking not available for ${session.provider === 'gemini' ? 'Gemini' : 'Cursor'} sessions`,
         };
       }
 

@@ -151,6 +151,8 @@ function ChatInterface({
     setOpenCodeModel,
     devinModel,
     setDevinModel,
+    geminiModel,
+    setGeminiModel,
     permissionMode,
     pendingPermissionRequests,
     setPendingPermissionRequests,
@@ -775,11 +777,13 @@ function ChatInterface({
       ? t('messageTypes.cursor')
       : feedProvider === 'codex'
         ? t('messageTypes.codex')
-        : feedProvider === 'opencode'
-            ? t('messageTypes.opencode', { defaultValue: 'OpenCode' })
-          : feedProvider === 'devin'
-            ? t('messageTypes.devin', { defaultValue: 'Devin' })
-          : t('messageTypes.claude');
+        : feedProvider === 'gemini'
+            ? t('messageTypes.gemini', { defaultValue: 'Gemini' })
+            : feedProvider === 'opencode'
+                ? t('messageTypes.opencode', { defaultValue: 'OpenCode' })
+              : feedProvider === 'devin'
+                ? t('messageTypes.devin', { defaultValue: 'Devin' })
+              : t('messageTypes.claude');
   const selectedProviderLabel = feedProviderLabel;
 
   if (!selectedProject) {
@@ -839,6 +843,8 @@ function ChatInterface({
           setOpenCodeModel={setOpenCodeModel}
           devinModel={devinModel}
           setDevinModel={setDevinModel}
+          geminiModel={geminiModel}
+          setGeminiModel={setGeminiModel}
           providerModelCatalog={providerModelCatalog}
           providerModelActions={providerModelActions}
           providerModelsLoading={providerModelsLoading}

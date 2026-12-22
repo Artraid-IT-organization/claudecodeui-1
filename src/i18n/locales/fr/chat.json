@@ -20,6 +20,7 @@
     "claude": "Claude",
     "cursor": "Cursor",
     "codex": "Codex",
+    "gemini": "Gemini",
     "opencode": "OpenCode",
     "devin": "Devin"
   },
@@ -139,6 +140,7 @@
       "codex": "Prêt à utiliser Codex avec {{model}}. Commencez à taper votre message ci-dessous.",
       "opencode": "Prêt à utiliser OpenCode avec {{model}}. Commencez à taper votre message ci-dessous.",
       "default": "Sélectionnez un fournisseur ci-dessus pour commencer",
+      "gemini": "Ready to use Gemini with {{model}}. Start typing your message below.",
       "devin": "Ready to use Devin with {{model}}. Start typing your message below."
     },
     "pressToSearch": "Appuyez sur <kbd>{{shortcut}}</kbd> pour rechercher sessions, fichiers et commits"

@@ -30,6 +30,7 @@ export const sessionSynchronizerService = {
       codex: 0,
       devin: 0,
       cursor: 0,
+      gemini: 0,
       opencode: 0,
     };
     const failures: string[] = [];

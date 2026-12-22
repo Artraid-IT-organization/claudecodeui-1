@@ -3,6 +3,7 @@ import ClaudeLogo from './ClaudeLogo';
 import CodexLogo from './CodexLogo';
 import CursorLogo from './CursorLogo';
 import DevinLogo from './DevinLogo';
+import GeminiLogo from './GeminiLogo';
 import OpenCodeLogo from './OpenCodeLogo';
 
 type LLMProviderLogoProps = {
@@ -28,6 +29,10 @@ export default function LLMProviderLogo({
 
   if (provider === 'devin') {
     return <DevinLogo className={className} />;
+  }
+
+  if (provider === 'gemini') {
+    return <GeminiLogo className={className} />;
   }
 
   return <ClaudeLogo className={className} />;

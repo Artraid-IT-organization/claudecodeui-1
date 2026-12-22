@@ -293,11 +293,13 @@ const MessageComponent = memo(({ message, prevMessage, createDiff, onFileOpen, s
                         ? t('messageTypes.cursor')
                         : provider === 'codex'
                           ? t('messageTypes.codex')
-                          : provider === 'opencode'
-                              ? t('messageTypes.opencode', { defaultValue: 'OpenCode' })
-                              : provider === 'devin'
-                                ? t('messageTypes.devin', { defaultValue: 'Devin' })
-                                : t('messageTypes.claude'))}
+                          : provider === 'gemini'
+                              ? t('messageTypes.gemini', { defaultValue: 'Gemini' })
+                              : provider === 'opencode'
+                                ? t('messageTypes.opencode', { defaultValue: 'OpenCode' })
+                                : provider === 'devin'
+                                  ? t('messageTypes.devin', { defaultValue: 'Devin' })
+                                  : t('messageTypes.claude'))}
               </div>
             </div>
           )}

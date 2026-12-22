@@ -6,7 +6,7 @@ import type { LLMProvider } from '../types/app';
  * выбирать провайдера или иметь собственные credentials. Переопределяется
  * сборочной переменной VITE_DEFAULT_PROVIDER.
  */
-const VALID_PROVIDERS: readonly string[] = ['claude', 'cursor', 'codex', 'devin', 'opencode'];
+const VALID_PROVIDERS: readonly string[] = ['claude', 'cursor', 'codex', 'devin', 'gemini', 'opencode'];
 
 const envProvider = import.meta.env.VITE_DEFAULT_PROVIDER;
 

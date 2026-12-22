@@ -37,6 +37,7 @@ function createDependencies(
     queryClaude: unexpectedProviderCall as AgentDependencies['queryClaude'],
     queryCursor: unexpectedProviderCall as AgentDependencies['queryCursor'],
     queryCodex: unexpectedProviderCall as AgentDependencies['queryCodex'],
+    queryGemini: unexpectedProviderCall as AgentDependencies['queryGemini'],
     queryOpenCode: unexpectedProviderCall as AgentDependencies['queryOpenCode'],
     GithubClient: class {} as unknown as AgentDependencies['GithubClient'],
     ...overrides,

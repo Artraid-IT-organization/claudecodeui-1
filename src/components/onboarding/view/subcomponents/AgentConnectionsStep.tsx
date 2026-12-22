@@ -31,6 +31,13 @@ const providerCards = [
     loginButtonClassName: 'bg-gray-800 hover:bg-gray-900 dark:bg-gray-700 dark:hover:bg-gray-600',
   },
   {
+    provider: 'gemini' as const,
+    title: 'Google Gemini',
+    connectedClassName: 'bg-sky-50 dark:bg-sky-900/20 border-sky-200 dark:border-sky-800',
+    iconContainerClassName: 'bg-sky-100 dark:bg-sky-900/30',
+    loginButtonClassName: 'bg-sky-600 hover:bg-sky-700',
+  },
+  {
     provider: 'opencode' as const,
     title: 'OpenCode',
     connectedClassName: 'bg-zinc-100 dark:bg-zinc-800/50 border-zinc-300 dark:border-zinc-600',
