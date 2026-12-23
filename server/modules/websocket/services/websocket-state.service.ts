@@ -30,7 +30,7 @@ import { sessionsDb } from '@/modules/database/index.js';
 
 /**
  * Whether this connection may receive realtime events of `provider`.
- * Devin-чаты — собственность инициатора (Connection Layer): событие с
+ * Чаты общих провайдеров принадлежат инициатору: событие с
  * sessionId идёт только его сокетам (+ владельцу площадки); без sessionId
  * (наследие) — только владельцу. Остальные провайдеры видят все — как раньше.
  */
@@ -39,7 +39,7 @@ export function canReceiveProviderEvents(
   provider: string | null | undefined,
   sessionId?: string | null,
 ): boolean {
-  if ((provider !== 'devin' && provider !== 'codex') || !OPEN_REGISTRATION) {
+  if ((provider !== 'devin' && provider !== 'codex' && provider !== 'gemini') || !OPEN_REGISTRATION) {
     return true;
   }
   const userId = clientUserIds.get(client);
@@ -65,7 +65,7 @@ export function canReceiveProviderEvents(
  */
 export function broadcastRealtimeEvent(payload: string, provider?: string | null, sessionId?: string | null): void {
   let sid = sessionId ?? null;
-  if ((provider === 'devin' || provider === 'codex') && sid == null) {
+  if ((provider === 'devin' || provider === 'codex' || provider === 'gemini') && sid == null) {
     try {
       const parsed = JSON.parse(payload) as { sessionId?: unknown; newSessionId?: unknown };
       sid = typeof parsed.sessionId === 'string' ? parsed.sessionId

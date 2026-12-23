@@ -168,12 +168,12 @@ type SessionAccountVisibility = 'current' | 'shared-codex' | 'hide-codex' | 'all
 /**
  * Builds the account boundary used by session-list queries.
  *
- * Claude histories remain tied to the selected Claude account. Codex and
+ * Claude histories remain tied to the selected Claude account. Codex, Gemini and
  * Devin rows are visible by AUTHORSHIP, not by account: the corporate Devin
  * layer serves every web user, and a row belongs to whoever initiated it
  * (`initiated_by_user_id`), or to the host when nobody did (CLI runs).
  * Owner-facing lists (`shared-codex`) therefore include only own and
- * host-level Codex/Devin rows - before 30.11.26 they included every row,
+ * host-level Codex/Gemini/Devin rows - before 30.11.26 they included every row,
  * so the owner's sidebar filled up with employee chats. Guests (`hide-codex`)
  * see rows they initiated regardless of `account_dir`: the Devin
  * synchronizer used to stamp the owner's account dir onto web-authored rows
@@ -191,6 +191,17 @@ function accountVisibilitySql(
   if (visibility === 'all') {
     return '';
   }
+  // Old Gemini CLI imports can outlive the temporary file. Suppress only
+  // auto-titled, unowned CLI placeholders, before both pagination and COUNT.
+  const skipGeminiSetup = ` AND NOT (
+    ${prefix}provider = 'gemini'
+    AND ${prefix}provider_session_id IS NOT NULL
+    AND ${prefix}session_id = ${prefix}provider_session_id
+    AND ${prefix}initiated_by_user_id IS NULL AND ${prefix}account_dir IS NULL
+    AND ${prefix}title_source = 'naive'
+    AND COALESCE(${prefix}custom_name, '') IN ('<session_context>', '<hook_context>')
+  )`;
+  const sharedProviders = "('codex', 'devin', 'gemini')";
   const initiatedBy = Number(getRequestRuntimeContext()?.userId);
   const hasUser = Number.isFinite(initiatedBy);
 
@@ -198,11 +209,11 @@ function accountVisibilitySql(
     if (!hasUser) {
       // Внутренний вызов без человека (синхронизация, классификатор) — широкий
       // хостовый обзор, как прежде: платформа видит всё, человек — нет.
-      return ` AND (${prefix}provider IN ('codex', 'devin') OR ${currentAccount})`;
+      return `${skipGeminiSetup} AND (${prefix}provider IN ${sharedProviders} OR ${currentAccount})`;
     }
-    // Владелец/привилегированный: свои Codex/Devin-чаты + безавторские строки
+    // Владелец/привилегированный: свои Codex/Gemini/Devin-чаты + безавторские строки
     // хоста (CLI). Чужие чаты сотрудников в его ленту больше не попадают.
-    return ` AND ((${prefix}provider IN ('codex', 'devin') AND (${prefix}initiated_by_user_id IS NULL OR ${prefix}initiated_by_user_id = ${initiatedBy})) OR (${prefix}provider NOT IN ('codex', 'devin') AND ${currentAccount}))`;
+    return `${skipGeminiSetup} AND ((${prefix}provider IN ${sharedProviders} AND (${prefix}initiated_by_user_id IS NULL OR ${prefix}initiated_by_user_id = ${initiatedBy})) OR (${prefix}provider NOT IN ${sharedProviders} AND ${currentAccount}))`;
   }
   if (visibility === 'hide-codex') {
     // Гость видит свои же чаты любого помощника по авторству
@@ -212,9 +223,9 @@ function accountVisibilitySql(
     const ownInitiated = hasUser
       ? `${prefix}initiated_by_user_id = ${initiatedBy} OR `
       : '';
-    return ` AND (${ownInitiated}(${prefix}provider NOT IN ('codex', 'devin') AND ${currentAccount}))`;
+    return ` AND (${ownInitiated}(${prefix}provider NOT IN ${sharedProviders} AND ${currentAccount}))`;
   }
-  return ` AND ${currentAccount}`;
+  return `${skipGeminiSetup} AND ${currentAccount}`;
 }
 
 /**

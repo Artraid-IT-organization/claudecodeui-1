@@ -21,6 +21,7 @@ type GeminiMessageRecord = {
   timestamp?: string;
   type?: string;
   content?: unknown;
+  displayContent?: unknown;
   toolCalls?: Array<{
     id?: string;
     name?: string;
@@ -54,6 +55,12 @@ function partListToText(content: unknown): string {
     })
     .filter(Boolean)
     .join('\n');
+}
+
+/** Gemini CLI records its environment and hook setup with the same role as a human prompt. */
+export function geminiUserText(record: GeminiMessageRecord): string {
+  const text = partListToText(record.displayContent).trim() || partListToText(record.content).trim();
+  return text.startsWith('<session_context>') || text.startsWith('<hook_context>') ? '' : text;
 }
 
 /**
@@ -96,9 +103,10 @@ async function findGeminiSessionFile(sessionId: string): Promise<string | null> 
           const stream = fs.createReadStream(filePath, { encoding: 'utf8' });
           const reader = readline.createInterface({ input: stream, crlfDelay: Infinity });
           reader.once('line', (line) => {
+            // close() emits 'close' synchronously. Resolve the header before the EOF fallback.
+            resolve(line);
             reader.close();
             stream.close();
-            resolve(line);
           });
           reader.once('close', () => resolve(''));
           stream.once('error', () => resolve(''));
@@ -260,7 +268,8 @@ export class GeminiSessionsProvider implements IProviderSessions {
       const timestamp = typeof record.timestamp === 'string' ? record.timestamp : new Date().toISOString();
 
       if (record.type === 'user') {
-        const rawText = partListToText(record.content);
+        const rawText = geminiUserText(record);
+        if (!rawText) continue;
         const parsedImages = parseImagesInputTag(rawText);
         const parsedFiles = parseFilesInputTag(parsedImages.text);
         const text = parsedFiles.text.trim();

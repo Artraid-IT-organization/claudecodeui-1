@@ -375,10 +375,9 @@ const assertSessionRowAllowed = (sessionId: string): void => {
 };
 
 /**
- * Своя ли devin-строка для ленты активности: по account_dir или по автору.
- * Чужие devin-чаты в общем списке «выполняется сейчас» не светятся.
+ * Видимость чата в списке «выполняется сейчас».
  */
-const isDevinSessionRowVisible = (row: { account_dir?: string | null; initiated_by_user_id?: number | null } | null | undefined): boolean => {
+const isRunningSessionVisible = (row: { account_dir?: string | null; initiated_by_user_id?: number | null } | null | undefined): boolean => {
   if (!OPEN_REGISTRATION) {
     return true;
   }
@@ -987,11 +986,9 @@ router.get(
   '/sessions/running',
   asyncHandler(async (_req: Request, res: Response) => {
     let sessions = sessionsService.listRunningSessions();
-    // Devin-строки в общей ленте — только свои: чужой sessionId не должен
-    // подсвечиваться гостю (по нему можно было бы подписаться на поток).
     sessions = sessions.filter((session) =>
-      session.provider !== 'devin'
-      || isDevinSessionRowVisible(sessionsDb.getSessionById(session.sessionId)));
+      (session.provider !== 'devin' && session.provider !== 'gemini')
+      || isRunningSessionVisible(sessionsDb.getSessionById(session.sessionId)));
     res.json(createApiSuccessResponse({ sessions }));
   }),
 );

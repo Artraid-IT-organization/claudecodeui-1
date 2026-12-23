@@ -11,6 +11,7 @@ import {
   readFileTimestamps,
 } from '@/shared/utils.js';
 import type { IProviderSessionSynchronizer } from '@/shared/interfaces.js';
+import { geminiUserText } from './gemini-sessions.provider.js';
 
 type ParsedSession = {
   sessionId: string;
@@ -108,18 +109,9 @@ async function processSessionFile(filePath: string): Promise<ParsedSession | nul
       }
 
       if (record.type === 'user') {
-        const content = record.content;
-        const text = typeof content === 'string'
-          ? content
-          : Array.isArray(content)
-            ? content
-              .map((part: unknown) => (part && typeof part === 'object'
-                ? String((part as Record<string, unknown>).text ?? '')
-                : typeof part === 'string' ? part : ''))
-              .filter(Boolean)
-              .join('\n')
-            : '';
-        const firstLine = text.trim().split('\n')[0];
+        const text = geminiUserText(record);
+        if (!text) continue;
+        const firstLine = text.split('\n')[0];
         sessionName = normalizeSessionName(firstLine, 'Untitled Gemini Session');
         break;
       }
@@ -129,7 +121,8 @@ async function processSessionFile(filePath: string): Promise<ParsedSession | nul
     fileStream.close();
   }
 
-  if (!sessionId) {
+  // Revisit the file on the next change, once it contains a human prompt.
+  if (!sessionId || !sessionName) {
     return null;
   }
 

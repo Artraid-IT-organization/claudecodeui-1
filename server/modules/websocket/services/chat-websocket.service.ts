@@ -946,7 +946,7 @@ function isSharedAgentSessionForbiddenForUser(
     return false;
   }
   const session = sessionsDb.getSessionById(sessionId);
-  if (session?.provider !== 'devin' && session?.provider !== 'codex') {
+  if (session?.provider !== 'devin' && session?.provider !== 'codex' && session?.provider !== 'gemini') {
     return false;
   }
   const numericUserId = userId === null || userId === undefined ? NaN : Number(userId);
