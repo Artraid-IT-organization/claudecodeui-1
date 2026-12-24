@@ -41,7 +41,7 @@ const FALLBACK_DEFAULT_MODEL: Record<LLMProvider, string> = {
   cursor: 'gpt-5.3-codex',
   codex: 'gpt-5.6-sol',
   devin: 'swe-2-high',
-  gemini: 'auto',
+  gemini: 'gemini-4-neon-high',
   opencode: 'anthropic/claude-sonnet-4-5',
 };
 

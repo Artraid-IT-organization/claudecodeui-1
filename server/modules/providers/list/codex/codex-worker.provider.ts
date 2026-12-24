@@ -1,4 +1,6 @@
 import { execFile, spawn } from 'node:child_process';
+import { StringDecoder } from 'node:string_decoder';
+import { journalError } from '@/shared/storage-status.js';
 import { promisify } from 'node:util';
 import { appendFile, mkdir, mkdtemp, open, writeFile } from 'node:fs/promises';
 import fs from 'node:fs';
@@ -263,6 +265,18 @@ export async function* followCodexWorkerEvents(
   const file = await open(handle.eventPath, 'r');
   let offset = 0;
   let pending = '';
+  const decoder = new StringDecoder('utf8');
+  let malformed = false;
+  const parse = (line: string) => {
+    try {
+      const value = JSON.parse(line);
+      if (typeof value?.type === 'string') return value as ThreadEvent | CodexWorkerControlEvent;
+    } catch {
+      // Keep following a live worker. Losing the reader must not start a second turn.
+    }
+    malformed = true;
+    return null;
+  };
   try {
     while (true) {
       const stat = await file.stat();
@@ -271,12 +285,18 @@ export async function* followCodexWorkerEvents(
         const buffer = Buffer.alloc(length);
         const { bytesRead } = await file.read(buffer, 0, length, offset);
         offset += bytesRead;
-        pending += buffer.subarray(0, bytesRead).toString('utf8');
+        pending += decoder.write(buffer.subarray(0, bytesRead));
         const lines = pending.split('\n');
         pending = lines.pop() || '';
         for (const line of lines) {
           if (!line) continue;
-          yield JSON.parse(line) as ThreadEvent | CodexWorkerControlEvent;
+          const event = parse(line);
+          if (!event) continue;
+          if (malformed && event.type === 'worker.completed') {
+            malformed = false;
+            yield { type: 'worker.error', message: await journalError(handle.eventPath) };
+          }
+          yield event;
         }
       }
 
@@ -284,10 +304,10 @@ export async function* followCodexWorkerEvents(
         // One last pass catches bytes flushed immediately before process exit.
         const finalStat = await file.stat();
         if (finalStat.size > offset) continue;
-        if (pending.trim()) {
-          yield JSON.parse(pending) as ThreadEvent | CodexWorkerControlEvent;
-          pending = '';
-        }
+        pending += decoder.end();
+        const last = pending.trim() ? parse(pending) : null;
+        if (malformed) yield { type: 'worker.error', message: await journalError(handle.eventPath) };
+        if (last) yield last;
         return;
       }
       await sleep(POLL_MS);

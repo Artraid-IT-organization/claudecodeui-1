@@ -7,6 +7,7 @@ import { useTasksSettings } from '../../../contexts/TasksSettingsContext';
 import { useWebSocket } from '../../../contexts/WebSocketContext';
 import PermissionContext from '../../../contexts/PermissionContext';
 import type { ChatInterfaceProps, ChatMessage, PermissionMode, Provider  } from '../types/types';
+import { useDiskWarning } from '../hooks/useDiskWarning';
 import { useCodexContext } from '../hooks/useCodexContext';
 import { useChatProviderState } from '../hooks/useChatProviderState';
 import { useChatSessionState, chatMessageToNormalized } from '../hooks/useChatSessionState';
@@ -775,6 +776,7 @@ function ChatInterface({
   const { plan, poll } = useMemo(() => currentRunTools(chatMessages), [chatMessages]);
   const conversationId = selectedSession?.id || currentSessionId || null;
   const sameConversation = conversationId && (!currentSessionId || currentSessionId === conversationId) && !showingPreview;
+  const disk = useDiskWarning(isActive);
   const contextActions = useCodexContext(
     feedProvider === 'codex' && sameConversation && selectedProject ? conversationId : null,
     isProcessing || !isConnected, tokenBudget, setTokenBudget,
@@ -925,7 +927,22 @@ function ChatInterface({
           />
         )}
 
-        {runOutcome && <RunOutcomeBanner outcome={runOutcome} />}
+        {disk && (
+          <div role={disk.critical ? 'alert' : 'status'} data-storage-warning
+            className={`mx-auto mb-1 w-full max-w-[54.25rem] rounded-lg border px-3 py-2 text-xs leading-relaxed ${disk.critical
+              ? 'border-red-500/40 bg-red-500/10 text-red-800 dark:text-red-300'
+              : 'border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-300'}`}>
+            {disk.text}
+          </div>
+        )}
+        {runOutcome && <RunOutcomeBanner outcome={runOutcome} codex={feedProvider === 'codex'}
+          blocked={disk?.critical ? 'Дождитесь освобождения места.'
+            : queuedDrafts.length ? 'Проверьте очередь сообщений.'
+            : input || attachedFiles.length ? 'В поле ввода уже есть черновик.' : undefined}
+          onPrepare={sameConversation && conversationId === outcomeSessionId ? () => {
+            setInput('Продолжи прерванную задачу. Сначала проверь, что уже выполнено и что сохранилось. Не повторяй выполненные действия. Если результат операции неизвестен, проверь его до повторного запуска. Соблюдай ранее согласованные ограничения.');
+            requestAnimationFrame(() => textareaRef.current?.focus());
+          } : undefined} />}
 
         <div className="relative flex-shrink-0">
           {isUserScrolledUp && chatMessages.length > 0 && (

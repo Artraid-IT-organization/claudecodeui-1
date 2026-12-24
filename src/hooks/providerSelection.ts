@@ -12,7 +12,7 @@ export const SELECT_PROVIDER_EVENT = 'ccui:select-provider';
 export const CONTINUE_IN_PROVIDER_EVENT = 'ccui:continue-in-provider';
 
 /** Выбор помощника человеком в меню аккаунтов: запомнить и открыть его список. */
-export type ChatProviderChoice = 'claude' | 'codex' | 'devin';
+export type ChatProviderChoice = 'claude' | 'codex' | 'devin' | 'gemini';
 
 /**
  * localStorage-ключ подписки, выбранной в пикере; уходит серверу с каждым

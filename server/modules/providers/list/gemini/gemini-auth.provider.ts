@@ -1,11 +1,12 @@
 import os from 'node:os';
 import path from 'node:path';
 import { access } from 'node:fs/promises';
+import { execFile } from 'node:child_process';
+
 import spawn from 'cross-spawn';
 
 import type { IProviderAuth } from '@/shared/interfaces.js';
 import type { ProviderAuthStatus } from '@/shared/types.js';
-import { readJsonConfig, readObjectRecord, readOptionalString } from '@/shared/utils.js';
 
 type GeminiLoginStatus = {
   authenticated: boolean;
@@ -24,26 +25,29 @@ const fileExists = async (filePath: string): Promise<boolean> => {
 };
 
 /**
- * Gemini CLI keeps its home under GEMINI_CLI_HOME when set, otherwise ~/.gemini.
+ * Antigravity CLI (`agy`) keeps its home under ~/.gemini/antigravity-cli.
+ * GEMINI_CLI_HOME relocates the ~/.gemini base for managed installs.
  */
-const geminiHome = (): string =>
-  process.env.GEMINI_CLI_HOME?.trim() || path.join(os.homedir(), '.gemini');
+const antigravityHome = (): string =>
+  path.join(process.env.GEMINI_CLI_HOME?.trim() || path.join(os.homedir(), '.gemini'), 'antigravity-cli');
+
+const oauthTokenPath = (): string => path.join(antigravityHome(), 'antigravity-oauth-token-unified');
 
 export class GeminiProviderAuth implements IProviderAuth {
   /**
-   * Checks whether the gemini CLI is available on this host.
+   * Checks whether the agy CLI is available on this host.
    */
   private checkInstalled(): boolean {
     try {
-      spawn.sync('gemini', ['--version'], { stdio: 'ignore', timeout: 5000 });
-      return true;
+      const result = spawn.sync('agy', ['--version'], { stdio: 'ignore', timeout: 15000 });
+      return !result.error;
     } catch {
       return false;
     }
   }
 
   /**
-   * Returns Gemini CLI installation and login status.
+   * Returns agy installation and login status.
    */
   async getStatus(): Promise<ProviderAuthStatus> {
     const installed = this.checkInstalled();
@@ -55,11 +59,11 @@ export class GeminiProviderAuth implements IProviderAuth {
         authenticated: false,
         email: null,
         method: null,
-        error: 'Gemini CLI is not installed',
+        error: 'Antigravity CLI (agy) is not installed',
       };
     }
 
-    const login = await this.checkGeminiLogin();
+    const login = await this.checkAgyLogin();
 
     return {
       installed,
@@ -72,37 +76,40 @@ export class GeminiProviderAuth implements IProviderAuth {
   }
 
   /**
-   * Gemini CLI has no `auth status` subcommand; authentication state lives on
-   * disk (OAuth creds cached after "Sign in with Google") or in env vars
-   * (GEMINI_API_KEY, Vertex/GCA switches).
+   * `agy login --status` is authoritative (exit 0 when signed in and prints
+   * "Signed in as <email> (<method>)."). API-key mode is configured via
+   * GEMINI_API_KEY / settings.json, OAuth tokens live on disk after
+   * `agy login`.
    */
-  private async checkGeminiLogin(): Promise<GeminiLoginStatus> {
+  private async checkAgyLogin(): Promise<GeminiLoginStatus> {
     if (process.env.GEMINI_API_KEY?.trim()) {
       return { authenticated: true, email: null, method: 'api-key' };
     }
 
-    if (process.env.GOOGLE_GENAI_USE_VERTEXAI?.trim() === 'true') {
-      return { authenticated: true, email: null, method: 'vertex-ai' };
+    const statusResult = await new Promise<{ code: number | null; stdout: string }>((resolve) => {
+      execFile('agy', ['login', '--status'], { timeout: 30000 }, (error, stdout) => {
+        resolve({
+          code: error && typeof error.code === 'number' ? error.code : error ? 1 : 0,
+          stdout: typeof stdout === 'string' ? stdout : '',
+        });
+      });
+    });
+
+    if (statusResult.code === 0) {
+      const match = /Signed in as (\S+?)(?:\s*\(([^)]*)\))?\.?\s*$/m.exec(statusResult.stdout);
+      return {
+        authenticated: true,
+        email: match?.[1] ?? null,
+        method: match?.[2] || 'oauth-personal',
+      };
     }
 
-    if (process.env.GOOGLE_GENAI_USE_GCA?.trim() === 'true') {
-      return { authenticated: true, email: null, method: 'gca' };
+    // The status probe failed (e.g. no D-Bus keyring on a headless host) —
+    // a token file on disk still means a completed `agy login`.
+    if (await fileExists(oauthTokenPath())) {
+      return { authenticated: true, email: null, method: 'oauth-personal' };
     }
 
-    const home = geminiHome();
-    const hasOAuthCreds = await fileExists(path.join(home, 'oauth_creds.json'));
-    if (!hasOAuthCreds) {
-      return { authenticated: false, email: null, method: null, error: 'Not logged in' };
-    }
-
-    // google_accounts.json caches the account chosen during OAuth sign-in.
-    const accounts = readObjectRecord(await readJsonConfig(path.join(home, 'google_accounts.json')));
-    const active = readObjectRecord(accounts?.active);
-    const email = readOptionalString(active?.email)
-      ?? readOptionalString(accounts?.active)
-      ?? readOptionalString(accounts?.email)
-      ?? null;
-
-    return { authenticated: true, email, method: 'oauth-personal' };
+    return { authenticated: false, email: null, method: null, error: 'Not logged in' };
   }
 }

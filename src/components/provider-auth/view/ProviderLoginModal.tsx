@@ -61,7 +61,7 @@ const getProviderCommand = ({
   }
 
   if (provider === 'gemini') {
-    return 'gemini';
+    return 'agy login';
   }
 
   if (provider === 'opencode') {
@@ -75,7 +75,7 @@ const getProviderTitle = (provider: LLMProvider) => {
   if (provider === 'claude') return 'Claude CLI Login';
   if (provider === 'cursor') return 'Cursor CLI Login';
   if (provider === 'codex') return 'Codex CLI Login';
-  if (provider === 'gemini') return 'Gemini CLI Login';
+  if (provider === 'gemini') return 'Antigravity CLI Login';
   if (provider === 'opencode') return 'OpenCode CLI Login';
   return 'Claude CLI Login';
 };

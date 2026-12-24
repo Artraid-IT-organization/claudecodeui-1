@@ -1,11 +1,25 @@
 /**
- * Google Gemini CLI Integration
- * =============================
+ * Google Antigravity CLI Integration
+ * ==================================
  *
- * Headless adapter for the `gemini` CLI (`-p` + `--output-format stream-json`).
- * Mirrors the Cursor runtime adapter: one spawned process per turn, session
- * resume via `--resume <session-uuid>`, approval modes mapped onto
- * `--approval-mode`.
+ * Headless adapter for the `agy` CLI (`--print` + `--output-format
+ * stream-json`). Mirrors the Cursor runtime adapter: one spawned process per
+ * turn, session resume via `--conversation <id>`, permission modes mapped
+ * onto `--mode` / `--dangerously-skip-permissions`.
+ *
+ * Provider id stays 'gemini': Google AI Pro accounts reach Gemini models
+ * through Antigravity — the old `gemini` npm CLI is server-side blocked for
+ * personal accounts.
+ *
+ * ## Stream events
+ *
+ * agy emits NDJSON records of the form `{ event, <event>: {...} }`:
+ * - `init`         — { conversation_id, init: { cwd, tools } }
+ * - `step_update`  — { step_update: { step_index, state: ACTIVE|DONE,
+ *                    step_type: user_input|agent_response|tool|error_message,
+ *                    text_delta?, tool_name?, tool_info?, usage? } }
+ * - `result`       — { result: { status: SUCCESS|ERROR, response, error?,
+ *                    num_turns, usage } }
  *
  * ## Usage
  *
@@ -33,21 +47,19 @@ const spawnFunction = crossSpawn;
 let activeGeminiProcesses = new Map(); // Track active processes by session ID
 
 /**
- * App permission modes onto Gemini CLI approval modes. Headless runs cannot
- * answer prompts, so 'default' means the CLI itself decides which calls need
- * approval (unapproved ones are denied); 'yolo' auto-approves everything.
+ * App permission modes onto agy flags. Headless runs cannot answer prompts:
+ * 'default' leaves the CLI's own policy (unapproved calls are denied),
+ * 'bypassPermissions' auto-approves everything.
  */
-function mapPermissionModeToApprovalMode(permissionMode) {
+function permissionModeArgs(permissionMode) {
   switch (permissionMode) {
     case 'acceptEdits':
-      return 'auto_edit';
-    case 'bypassPermissions':
-      return 'yolo';
+      return ['--mode', 'accept-edits'];
     case 'plan':
-      return 'plan';
+      return ['--mode', 'plan'];
     case 'default':
     default:
-      return 'default';
+      return [];
   }
 }
 
@@ -73,8 +85,8 @@ async function spawnGemini(command, options = {}, ws, context) {
     let sessionCreatedSent = false; // Track if we've already sent session-created event
     let settled = false;
     // The unified lifecycle contract requires exactly one terminal `complete`
-    // per run. Gemini surfaces completion twice (the `result` JSON line and
-    // the process close), so the first emission wins.
+    // per run. agy surfaces completion twice (the `result` record and the
+    // process close), so the first emission wins.
     let completeSent = false;
 
     // Use tools settings passed from frontend, or defaults
@@ -83,12 +95,12 @@ async function spawnGemini(command, options = {}, ws, context) {
       skipPermissions: false
     };
 
-    // Build Gemini CLI command
+    // Build agy command
     const baseArgs = [];
 
-    // Resume an existing Gemini session by its provider-native UUID.
+    // Resume an existing conversation by its provider-native UUID.
     if (providerSessionId) {
-      baseArgs.push('--resume', providerSessionId);
+      baseArgs.push('--conversation', providerSessionId);
     }
 
     const hasAttachments =
@@ -102,27 +114,24 @@ async function spawnGemini(command, options = {}, ws, context) {
         appendImagesInputTag(command || '', images),
         files
       );
-      baseArgs.push('-p', flattenPromptForWindowsShell(promptWithAttachments));
+      baseArgs.push('--print', flattenPromptForWindowsShell(promptWithAttachments));
 
       // Model overrides are applied to both new and resumed sessions so a
       // session-scoped change request can take effect on the next turn.
       if (resolvedModel) {
-        baseArgs.push('-m', resolvedModel);
+        baseArgs.push('--model', resolvedModel);
       }
 
       // Request streaming JSON when we are providing a prompt
-      baseArgs.push('-o', 'stream-json');
+      baseArgs.push('--output-format', 'stream-json');
     }
 
     // Permission mode: explicit skip beats the mapped permission mode.
-    const approvalMode = (skipPermissions || settings.skipPermissions)
-      ? 'yolo'
-      : mapPermissionModeToApprovalMode(permissionMode);
-    baseArgs.push('--approval-mode', approvalMode);
-
-    // Headless runs cannot answer the workspace-trust prompt; trust the cwd
-    // for this run so tools are not silently disabled.
-    baseArgs.push('--skip-trust');
+    if (skipPermissions || settings.skipPermissions) {
+      baseArgs.push('--dangerously-skip-permissions');
+    } else {
+      baseArgs.push(...permissionModeArgs(permissionMode));
+    }
 
     // Use cwd (actual project directory) instead of projectPath
     const workingDir = cwd || projectPath || process.cwd();
@@ -170,12 +179,12 @@ async function spawnGemini(command, options = {}, ws, context) {
           provider: 'gemini',
           sessionId: finalSessionId,
           sessionName: sessionSummary,
-          error: error || `Gemini CLI exited with code ${code}`
+          error: error || `Antigravity CLI exited with code ${code}`
         });
       };
 
       // Своя комната (agent-rooms): агент не делит потолок памяти с сайтом.
-      const room = wrapInAgentRoom('gemini', args, process.env, processKey);
+      const room = wrapInAgentRoom('agy', args, process.env, processKey);
       const geminiProcess = spawnFunction(room.command, room.args, {
         cwd: workingDir,
         stdio: ['pipe', 'pipe', 'pipe'],
@@ -183,6 +192,66 @@ async function spawnGemini(command, options = {}, ws, context) {
       });
 
       activeGeminiProcesses.set(processKey, geminiProcess);
+
+      const emitError = (content) => {
+        if (!content) return;
+        ws.send(createNormalizedMessage({
+          kind: 'error',
+          content,
+          sessionId: capturedSessionId || sessionId || null,
+          provider: 'gemini'
+        }));
+      };
+
+      const processStepUpdate = (step) => {
+        if (!step || typeof step !== 'object') {
+          return;
+        }
+        const sid = capturedSessionId || sessionId || null;
+
+        switch (step.step_type) {
+          case 'user_input':
+            // User messages are not displayed in the UI — the composer
+            // already rendered what the human sent.
+            break;
+
+          case 'agent_response':
+            if (typeof step.text_delta === 'string' && step.text_delta) {
+              ws.send(createNormalizedMessage({
+                kind: 'stream_delta',
+                content: step.text_delta,
+                sessionId: sid,
+                provider: 'gemini'
+              }));
+            }
+            break;
+
+          case 'tool':
+            // Tool steps fire ACTIVE then DONE; the DONE record adds only
+            // duration — the call itself is emitted once on ACTIVE.
+            if (step.state === 'ACTIVE') {
+              const info = step.tool_info && typeof step.tool_info === 'object' ? step.tool_info : {};
+              ws.send(createNormalizedMessage({
+                kind: 'tool_use',
+                toolName: step.tool_name || info.name || 'Unknown Tool',
+                toolId: `step-${step.step_index}`,
+                toolInput: info.parameters ?? {},
+                sessionId: sid,
+                provider: 'gemini'
+              }));
+            }
+            break;
+
+          case 'error_message':
+            emitError(typeof step.content === 'string' && step.content
+              ? step.content
+              : 'Antigravity CLI reported an error');
+            break;
+
+          default:
+            // plan/thinking and unknown step types — ignore.
+        }
+      };
 
       const processGeminiOutputLine = (line) => {
         if (!line || !line.trim()) {
@@ -192,12 +261,12 @@ async function spawnGemini(command, options = {}, ws, context) {
         try {
           const response = JSON.parse(line);
 
-          // Handle stream-json event types
-          switch (response.type) {
-            case 'init':
-              // Capture session ID
-              if (response.session_id && !capturedSessionId) {
-                capturedSessionId = response.session_id;
+          // agy stream-json records are { event: <kind>, <kind>: {...} }
+          switch (response.event) {
+            case 'init': {
+              const conversationId = response.conversation_id || response.init?.conversation_id;
+              if (conversationId && !capturedSessionId) {
+                capturedSessionId = conversationId;
 
                 // Legacy/direct callers without an app session id re-key the
                 // process under the provider-native id once it is known.
@@ -214,57 +283,23 @@ async function spawnGemini(command, options = {}, ws, context) {
                 // Send session-created event only once for sessions with nothing to resume
                 if (!providerSessionId && !sessionCreatedSent) {
                   sessionCreatedSent = true;
-                  ws.send(createNormalizedMessage({ kind: 'session_created', newSessionId: capturedSessionId, model: response.model, sessionId: capturedSessionId, provider: 'gemini' }));
+                  ws.send(createNormalizedMessage({ kind: 'session_created', newSessionId: capturedSessionId, sessionId: capturedSessionId, provider: 'gemini' }));
                 }
               }
               break;
+            }
 
-            case 'message':
-              if (response.role === 'user') {
-                // User messages are not displayed in the UI — the composer
-                // already rendered what the human sent.
-                break;
-              }
-              if (response.role === 'assistant' && typeof response.content === 'string' && response.content) {
-                const normalized = context.normalizeMessage(response, capturedSessionId || sessionId || null);
-                for (const msg of normalized) ws.send(msg);
-              }
-              break;
-
-            case 'tool_use':
-              ws.send(createNormalizedMessage({
-                kind: 'tool_use',
-                toolName: response.tool_name || 'Unknown Tool',
-                toolId: response.tool_id || null,
-                toolInput: response.parameters ?? {},
-                sessionId: capturedSessionId || sessionId || null,
-                provider: 'gemini'
-              }));
-              break;
-
-            case 'tool_result':
-              ws.send(createNormalizedMessage({
-                kind: 'tool_result',
-                toolId: response.tool_id || null,
-                content: typeof response.output === 'string' ? response.output : (response.error?.message || ''),
-                isError: response.status === 'error' || Boolean(response.error),
-                sessionId: capturedSessionId || sessionId || null,
-                provider: 'gemini'
-              }));
-              break;
-
-            case 'error':
-              ws.send(createNormalizedMessage({
-                kind: response.severity === 'warning' ? 'status' : 'error',
-                content: response.message || 'Gemini CLI error',
-                sessionId: capturedSessionId || sessionId || null,
-                provider: 'gemini'
-              }));
+            case 'step_update':
+              processStepUpdate(response.step_update);
               break;
 
             case 'result': {
               sawResultEvent = true;
-              resultSucceeded = response.status !== 'error';
+              const result = response.result || {};
+              resultSucceeded = result.status !== 'ERROR';
+              if (!resultSucceeded && result.error) {
+                emitError(result.error);
+              }
               // Session complete — terminal lifecycle event for this run
               if (!completeSent) {
                 completeSent = true;
@@ -278,7 +313,7 @@ async function spawnGemini(command, options = {}, ws, context) {
             }
 
             default:
-              // Unknown message types — ignore.
+              // Unknown event kinds — ignore.
           }
         } catch (parseError) {
           // If not JSON, send as stream delta via adapter
@@ -301,12 +336,13 @@ async function spawnGemini(command, options = {}, ws, context) {
         });
       });
 
-      // Handle stderr
+      // Handle stderr — agy logs go here (keyring warnings etc.); surface them
+      // as status, not errors, so routine noise doesn't paint the chat red.
       geminiProcess.stderr.on('data', (data) => {
         const stderrText = data.toString();
-        console.error('Gemini CLI stderr:', stderrText);
+        console.error('Antigravity CLI stderr:', stderrText);
 
-        ws.send(createNormalizedMessage({ kind: 'error', content: stderrText, sessionId: capturedSessionId || sessionId || null, provider: 'gemini' }));
+        ws.send(createNormalizedMessage({ kind: 'status', content: stderrText.trim(), sessionId: capturedSessionId || sessionId || null, provider: 'gemini' }));
       });
 
       // Handle process completion
@@ -322,8 +358,8 @@ async function spawnGemini(command, options = {}, ws, context) {
           stdoutLineBuffer = '';
         }
 
-        // Terminal complete — unless the `result` line already sent it, or the
-        // run was aborted (abort-session sent the aborted complete).
+        // Terminal complete — unless the `result` record already sent it, or
+        // the run was aborted (abort-session sent the aborted complete).
         if (!completeSent && !geminiProcess.aborted) {
           completeSent = true;
           const effectiveCode = sawResultEvent ? (resultSucceeded ? 0 : 1) : code;
@@ -335,22 +371,22 @@ async function spawnGemini(command, options = {}, ws, context) {
           settleOnce(() => resolve());
         } else {
           notifyTerminalState({ code });
-          settleOnce(() => reject(new Error(`Gemini CLI exited with code ${code}`)));
+          settleOnce(() => reject(new Error(`Antigravity CLI exited with code ${code}`)));
         }
       });
 
       // Handle process errors
       geminiProcess.on('error', async (error) => {
-        console.error('Gemini CLI process error:', error);
+        console.error('Antigravity CLI process error:', error);
 
         // Clean up process reference on error
         const finalSessionId = sessionId || capturedSessionId || processKey;
         activeGeminiProcesses.delete(finalSessionId);
 
-        // Check if Gemini CLI is installed for a clearer error message
+        // Check if agy is installed for a clearer error message
         const installed = await context.isProviderInstalled();
         const errorContent = !installed
-          ? 'Gemini CLI is not installed. Please install it with: npm install -g @google/gemini-cli'
+          ? 'Antigravity CLI (agy) is not installed. Install it from https://antigravity.google and make sure `agy` is on PATH.'
           : error.message;
 
         ws.send(createNormalizedMessage({ kind: 'error', content: errorContent, sessionId: capturedSessionId || sessionId || null, provider: 'gemini' }));
@@ -363,7 +399,7 @@ async function spawnGemini(command, options = {}, ws, context) {
         settleOnce(() => reject(error));
       });
 
-      // Close stdin since Gemini doesn't need interactive input in headless mode
+      // Close stdin since agy doesn't need interactive input in headless mode
       geminiProcess.stdin.end();
     };
 

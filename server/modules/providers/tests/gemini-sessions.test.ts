@@ -18,8 +18,7 @@ const { sessionsService } = await import('@/modules/providers/services/sessions.
 const { clientUserIds, canReceiveProviderEvents, broadcastRealtimeEvent, connectedClients } =
   await import('@/modules/websocket/services/websocket-state.service.js');
 
-const chats = path.join(home, '.gemini/tmp/project/chats');
-await mkdir(chats, { recursive: true });
+const brain = path.join(home, '.gemini/antigravity-cli/brain');
 await initializeDatabase();
 test.after(async () => {
   closeConnection();
@@ -32,25 +31,51 @@ function asUser<T>(userId: number, fn: () => T) {
   }, fn);
 }
 
-const jsonl = (...records: unknown[]) => records.map((record) => JSON.stringify(record) + '\n').join('');
-const context = { id: 'env', type: 'user', content: [{ text: '  <session_context>\nInitial context\n</session_context>' }] };
-const hook = { id: 'hook', type: 'user', content: '<hook_context>\nSystem hook\n</hook_context>' };
+const transcriptPath = (conversationId: string) =>
+  path.join(brain, conversationId, '.system_generated', 'logs', 'transcript.jsonl');
+
+const writeTranscript = async (conversationId: string, records: unknown[]) => {
+  const file = transcriptPath(conversationId);
+  await mkdir(path.dirname(file), { recursive: true });
+  await writeFile(file, records.map((record) => JSON.stringify(record) + '\n').join(''));
+  return file;
+};
+
+const userInput = (step: number, request: string, extra = '') => ({
+  step_index: step,
+  source: 'USER_EXPLICIT',
+  type: 'USER_INPUT',
+  status: 'DONE',
+  created_at: '2026-12-24T09:00:00Z',
+  content: `<USER_REQUEST>\n${request}\n</USER_REQUEST>${extra}`,
+});
+
+const plannerResponse = (step: number, content: string) => ({
+  step_index: step,
+  source: 'MODEL',
+  type: 'PLANNER_RESPONSE',
+  status: 'DONE',
+  created_at: '2026-12-24T09:00:01Z',
+  model: 'gemini-4-neon-high',
+  content,
+});
 
 test('Gemini waits for a real user prompt in both indexers and omits context from history', async () => {
   const sync = new GeminiSessionSynchronizer();
-  const sessionId = 'a1234567-test';
-  const file = path.join(chats, 'session-test-a1234567.jsonl');
-  await writeFile(file, jsonl({ sessionId }));
+  const sessionId = 'a1234567-0000-4000-8000-000000000001';
+  const file = await writeTranscript(sessionId, []);
   assert.equal(await sync.synchronizeFile(file), null);
-  await appendFile(file, jsonl(context, hook, { id: 'empty', type: 'user', content: '  ' }));
+  await appendFile(file, JSON.stringify({
+    step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE',
+    created_at: '2026-12-24T09:00:00Z',
+    content: '<USER_REQUEST>\n  <session_context>\nInitial context\n</session_context>\n</USER_REQUEST>',
+  }) + '\n');
   assert.equal(await sync.synchronize(), 0);
   assert.equal(await sync.synchronizeFile(file), null);
   assert.equal(sessionsDb.getSessionById(sessionId), null);
 
-  await appendFile(file, jsonl(
-    { id: 'q', type: 'user', content: [{ text: 'Проверь расчёт\nДоставка' }] },
-    { id: 'a', type: 'gemini', content: 'Готово' },
-  ));
+  await appendFile(file, JSON.stringify(userInput(1, 'Проверь расчёт\nДоставка')) + '\n');
+  await appendFile(file, JSON.stringify(plannerResponse(2, 'Готово')) + '\n');
   assert.equal(await sync.synchronizeFile(file), sessionId);
   assert.equal(await sync.synchronize(), 1);
   assert.equal(sessionsDb.getSessionById(sessionId)?.custom_name, 'Проверь расчёт');
@@ -102,17 +127,40 @@ test('Gemini updates go to the initiating user and never to an unrelated guest',
 });
 
 test('Gemini reindexing preserves a web chat and reads its visible prompt', async () => {
-  const native = 'b1234567-test';
-  const file = path.join(chats, 'session-test-b1234567.jsonl');
+  const native = 'b1234567-0000-4000-8000-000000000002';
   asUser(109, () => sessionsDb.createAppSession('bound', 'gemini', home, 'Custom title'));
   sessionsDb.assignProviderSessionId('bound', native);
-  await writeFile(file, jsonl(
-    { sessionId: native }, context,
-    { id: 'q', type: 'user', displayContent: ['Visible prompt'], content: 'Expanded prompt' },
-  ));
+  const file = await writeTranscript(native, [
+    userInput(0, 'Visible prompt', '\n<ADDITIONAL_METADATA>\nThe current local time is now.\n</ADDITIONAL_METADATA>'),
+    plannerResponse(1, 'Answer'),
+  ]);
   assert.equal(await new GeminiSessionSynchronizer().synchronizeFile(file), 'bound');
   assert.equal(sessionsDb.getSessionById(native), null);
   assert.equal(sessionsDb.getSessionById('bound')?.custom_name, 'Custom title');
   const history = await new GeminiSessionsProvider().fetchHistory('bound', { providerSessionId: native });
-  assert.deepEqual(history.messages.map((m) => m.content), ['Visible prompt']);
+  assert.deepEqual(history.messages.map((m) => m.content), ['Visible prompt', 'Answer']);
+});
+
+test('Gemini history renders thinking, tool calls and their results', async () => {
+  const native = 'c1234567-0000-4000-8000-000000000003';
+  await writeTranscript(native, [
+    userInput(0, 'Создай файл'),
+    {
+      step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE',
+      created_at: '2026-12-24T09:00:01Z', model: 'gemini-4-neon-high',
+      thinking: 'Need to create the file.',
+      tool_calls: [{ name: 'write_file', args: { Path: '/tmp/x.txt' } }],
+    },
+    {
+      step_index: 2, source: 'MODEL', type: 'GENERIC', status: 'DONE',
+      created_at: '2026-12-24T09:00:02Z', content: 'Created file.',
+    },
+    plannerResponse(3, 'Готово'),
+  ]);
+  const history = await new GeminiSessionsProvider().fetchHistory('web', { providerSessionId: native });
+  const kinds = history.messages.map((m) => m.kind);
+  assert.deepEqual(kinds, ['text', 'thinking', 'tool_use', 'text']);
+  const toolUse = history.messages.find((m) => m.kind === 'tool_use');
+  assert.equal(toolUse?.toolName, 'write_file');
+  assert.equal(toolUse?.toolResult?.content, 'Created file.');
 });

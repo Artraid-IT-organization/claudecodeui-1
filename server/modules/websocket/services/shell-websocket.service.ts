@@ -261,9 +261,9 @@ function buildShellCommand(
 
   if (provider === 'gemini') {
     if (resumeSessionId) {
-      return `gemini --resume "${resumeSessionId}"`;
+      return `agy --resume "${resumeSessionId}"`;
     }
-    return 'gemini';
+    return 'agy';
   }
 
   if (provider === 'opencode') {

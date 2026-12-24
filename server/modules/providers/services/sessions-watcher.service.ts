@@ -29,7 +29,8 @@ const PROVIDER_WATCH_PATHS: Array<{ provider: LLMProvider; rootPath: string }> =
   },
   {
     provider: 'gemini',
-    rootPath: path.join(os.homedir(), '.gemini', 'tmp'),
+    // agy keeps one transcript per conversation under brain/<id>/.system_generated/logs/.
+    rootPath: path.join(os.homedir(), '.gemini', 'antigravity-cli', 'brain'),
   },
   {
     provider: 'codex',
@@ -94,8 +95,7 @@ function isWatcherTargetFile(provider: LLMProvider, filePath: string): boolean {
     return base === 'sessions.db' || base === 'sessions.db-wal';
   }
   if (provider === 'gemini') {
-    const base = path.basename(filePath);
-    return base.startsWith('session-') && (base.endsWith('.jsonl') || base.endsWith('.json'));
+    return path.basename(filePath) === 'transcript.jsonl';
   }
 
   return filePath.endsWith('.jsonl');

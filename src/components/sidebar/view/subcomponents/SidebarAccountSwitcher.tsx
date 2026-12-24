@@ -13,8 +13,10 @@ type Props = {
   sessionProvider: string | null;
 };
 
-type Account = { key: UsageAccountKey; provider: 'Codex' | 'Devin'; title: string; limited?: boolean; blocked?: boolean };
+type Account = { key: UsageAccountKey | 'gemini'; provider: 'Codex' | 'Devin' | 'Gemini'; title: string; limited?: boolean; blocked?: boolean; ready?: boolean };
 type Load = { data?: AccountUsage; pending?: boolean; error?: string; checkedAt?: number };
+
+type GeminiAuth = { authenticated: boolean; email: string | null };
 
 const accountStateLabel = { ready: 'Доступен', limited: 'С ограничениями', blocked: 'Недоступен', unknown: 'Статус неизвестен' };
 
@@ -36,6 +38,7 @@ export default function SidebarAccountSwitcher({ sessionId, sessionProvider }: P
   const [fromList, setFromList] = useState(false);
   const [confirming, setConfirming] = useState(false);
   const [loads, setLoads] = useState<Partial<Record<UsageAccountKey, Load>>>({});
+  const [geminiAuth, setGeminiAuth] = useState<GeminiAuth | null>(null);
   const loadRef = useRef(loads);
   const root = useRef<HTMLDivElement>(null);
   const portal = useRef<HTMLDivElement>(null);
@@ -67,6 +70,23 @@ export default function SidebarAccountSwitcher({ sessionId, sessionProvider }: P
   useEffect(() => {
     void load('codex');
   }, [load]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    const sync = async () => {
+      try {
+        const response = await authenticatedFetch('/api/providers/gemini/auth/status', { signal: controller.signal });
+        if (!response.ok || controller.signal.aborted) return;
+        const { data } = await response.json() as { data?: GeminiAuth };
+        if (!controller.signal.aborted && data) setGeminiAuth({ authenticated: Boolean(data.authenticated), email: data.email ?? null });
+      } catch {
+        // Статус Gemini не критичен: строка просто не появится.
+      }
+    };
+    void sync();
+    const timer = window.setInterval(() => void sync(), 60_000);
+    return () => { controller.abort(); window.clearInterval(timer); };
+  }, []);
 
   useEffect(() => {
     if (sessionProvider !== 'devin' || !sessionId) return;
@@ -106,12 +126,16 @@ export default function SidebarAccountSwitcher({ sessionId, sessionProvider }: P
   if (codex?.account || (codex && codex.availability !== 'blocked') || sessionProvider === 'codex' || selectedProvider === 'codex') {
     accounts.unshift({ key: 'codex', provider: 'Codex', title: codex?.account ?? 'Общий аккаунт' });
   }
+  if (geminiAuth?.authenticated || sessionProvider === 'gemini' || selectedProvider === 'gemini') {
+    accounts.unshift({ key: 'gemini', provider: 'Gemini', title: geminiAuth?.email ?? 'Google аккаунт', ready: Boolean(geminiAuth?.authenticated) });
+  }
 
   const shownProvider = sessionProvider ?? selectedProvider;
   const effectiveDevin = sessionProvider === 'devin' && actual?.sessionId === sessionId ? actual.id : null;
   const configuredKey = `devin:${selectedDevin ?? 0}`;
   const effectiveKey = `devin:${effectiveDevin ?? selectedDevin ?? 0}`;
   const active = shownProvider === 'codex' ? accounts.find(({ key }) => key === 'codex')
+    : shownProvider === 'gemini' ? accounts.find(({ key }) => key === 'gemini')
     : shownProvider === 'devin' ? accounts.find(({ key }) => key === effectiveKey) ??
         (effectiveDevin ? { key: effectiveKey as UsageAccountKey, provider: 'Devin' as const, title: 'Последний использованный аккаунт' }
           : { key: 'devin:0' as const, provider: 'Devin' as const, title: 'Автовыбор аккаунта' })
@@ -119,7 +143,7 @@ export default function SidebarAccountSwitcher({ sessionId, sessionProvider }: P
   const activeKey = active?.key;
 
   useEffect(() => {
-    if (activeKey) void load(activeKey);
+    if (activeKey && activeKey !== 'gemini') void load(activeKey);
     if (!panel || panel === 'accounts') return;
     void load(panel);
     const reloadVisible = () => { if (document.visibilityState === 'visible') void load(panel); };
@@ -188,13 +212,14 @@ export default function SidebarAccountSwitcher({ sessionId, sessionProvider }: P
 
   function select(account: Account) {
     if (account.key === 'codex') switchChatProvider('codex');
+    else if (account.key === 'gemini') switchChatProvider('gemini');
     else selectDevinConnection(Number(account.key.slice(6)));
     close(true);
   }
 
   const preview = accounts.find(({ key }) => key === panel) ?? (active?.key === panel ? active : undefined);
-  const activeUsage = activeKey ? loads[activeKey]?.data : undefined;
-  const activeState = activeUsage?.availability ?? (active?.blocked ? 'blocked' : active?.limited ? 'limited' : 'unknown');
+  const activeUsage = activeKey && activeKey !== 'gemini' ? loads[activeKey]?.data : undefined;
+  const activeState = activeUsage?.availability ?? (active?.blocked ? 'blocked' : active?.limited ? 'limited' : active?.ready ? 'ready' : 'unknown');
 
   async function reset(confirmation: string) {
     try {
@@ -225,7 +250,7 @@ export default function SidebarAccountSwitcher({ sessionId, sessionProvider }: P
         </span>
         <ChevronsUpDown size={13} className="shrink-0 text-muted-foreground" />
       </button>
-      {activeKey && (
+      {activeKey && activeKey !== 'gemini' && (
         <button type="button" onClick={(event) => open(activeKey, event.currentTarget)}
           aria-haspopup="dialog" aria-expanded={Boolean(panel && panel !== 'accounts')}
           className="relative flex shrink-0 items-center gap-1.5 rounded-lg border border-border/60 px-2 text-[11px] font-semibold hover:bg-accent">
@@ -245,9 +270,11 @@ export default function SidebarAccountSwitcher({ sessionId, sessionProvider }: P
               </header>
               <ul className="space-y-0.5 p-2">
                 {accounts.map((account) => {
-                  const accountUsage = loads[account.key]?.data;
-                  const state = accountUsage?.availability ?? (account.blocked ? 'blocked' : account.limited ? 'limited' : 'unknown');
+                  const accountKey = account.key;
+                  const accountUsage = accountKey !== 'gemini' ? loads[accountKey]?.data : undefined;
+                  const state = accountUsage?.availability ?? (account.blocked ? 'blocked' : account.limited ? 'limited' : account.ready ? 'ready' : 'unknown');
                   const chosen = account.key === 'codex' ? selectedProvider === 'codex'
+                    : account.key === 'gemini' ? selectedProvider === 'gemini'
                     : selectedProvider === 'devin' && account.key === configuredKey;
                   const used = Boolean(effectiveDevin && account.key === effectiveKey);
                   return (
@@ -261,8 +288,10 @@ export default function SidebarAccountSwitcher({ sessionId, sessionProvider }: P
                         </span>
                         {chosen && <Check size={15} className="shrink-0 text-emerald-600 dark:text-emerald-400" />}
                       </button>
-                      <button type="button" onClick={() => open(account.key)} aria-label={`Usage ${account.provider} · ${account.title}`}
-                        className="my-1 mr-1 rounded-md px-2 text-xs font-medium text-violet-700 hover:bg-violet-500/10 dark:text-violet-300">Usage</button>
+                      {accountKey !== 'gemini' && (
+                        <button type="button" onClick={() => open(accountKey)} aria-label={`Usage ${account.provider} · ${account.title}`}
+                          className="my-1 mr-1 rounded-md px-2 text-xs font-medium text-violet-700 hover:bg-violet-500/10 dark:text-violet-300">Usage</button>
+                      )}
                     </li>
                   );
                 })}

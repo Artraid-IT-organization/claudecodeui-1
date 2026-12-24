@@ -95,9 +95,10 @@ const PROVIDER_CAPABILITIES: Record<LLMProvider, ProviderCapabilities> = {
   },
   gemini: {
     provider: 'gemini',
-    // Mapped by the runtime onto `--approval-mode`: acceptEdits→auto_edit,
-    // bypassPermissions→yolo, plan→plan, default→default. Headless runs cannot
-    // answer approval prompts, so unapproved tools are denied by the CLI.
+    // Mapped by the runtime onto agy flags: acceptEdits→`--mode accept-edits`,
+    // plan→`--mode plan`, bypassPermissions→`--dangerously-skip-permissions`,
+    // default→CLI policy. Headless runs cannot answer approval prompts, so
+    // unapproved tools are denied by the CLI.
     permissionModes: ['default', 'acceptEdits', 'bypassPermissions', 'plan'],
     defaultPermissionMode: 'default',
     supportsImages: true,

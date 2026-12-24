@@ -1,3 +1,4 @@
+import { storageFailure } from '../../../../shared/storage-status.js';
 import path from 'node:path';
 
 import { chatGroupsDb, chatMessageQueueDb, chatMessagesDb, chatRunsDb, projectsDb, sessionsDb } from '@/modules/database/index.js';
@@ -241,7 +242,9 @@ function decorateAndRecordEvent(run: ChatRun, message: NormalizedMessage): Norma
   // оборвётся. mid-run «error» без complete не финален: статус останется
   // 'completed', и записанная причина просто не покажется.
   if (message.kind === 'error' && typeof message.content === 'string' && message.content.trim()) {
-    run.lastErrorText = message.content.slice(0, 2000);
+    const friendly = storageFailure(message.content, false);
+    if (friendly) message = { ...message, content: friendly };
+    run.lastErrorText = String(message.content).slice(0, 2000);
   }
 
   const outbound: NormalizedMessage = {
@@ -778,7 +781,7 @@ export const chatRunRegistry = {
    */
   noteRunFailure(run: ChatRun, errorText: string): void {
     if (runs.get(run.appSessionId) === run && run.status === 'running') {
-      run.lastErrorText = errorText.slice(0, 2000);
+      run.lastErrorText = (storageFailure(errorText, false) ?? errorText).slice(0, 2000);
     }
   },
 

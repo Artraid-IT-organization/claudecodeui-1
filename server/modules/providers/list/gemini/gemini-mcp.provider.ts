@@ -14,13 +14,13 @@ import {
 } from '@/shared/utils.js';
 
 /**
- * Gemini CLI keeps MCP servers in the `mcpServers` key of settings.json —
- * user scope at ~/.gemini/settings.json, project scope at
+ * Antigravity CLI keeps MCP servers in the `mcpServers` key of settings.json —
+ * user scope at ~/.gemini/antigravity-cli/settings.json, project scope at
  * <workspace>/.gemini/settings.json.
  */
 const settingsPathFor = (scope: McpScope, workspacePath: string): string =>
   scope === 'user'
-    ? path.join(os.homedir(), '.gemini', 'settings.json')
+    ? path.join(process.env.GEMINI_CLI_HOME?.trim() || path.join(os.homedir(), '.gemini'), 'antigravity-cli', 'settings.json')
     : path.join(workspacePath, '.gemini', 'settings.json');
 
 export class GeminiMcpProvider extends McpProvider {

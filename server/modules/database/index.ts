@@ -1,3 +1,4 @@
+export { scheduleBackupMaintenance } from './backup-maintenance.js';
 export { initializeDatabase } from '@/modules/database/init-db.js';
 export { closeConnection, getConnection, getDatabasePath } from '@/modules/database/connection.js';
 export { apiKeysDb } from '@/modules/database/repositories/api-keys.js';

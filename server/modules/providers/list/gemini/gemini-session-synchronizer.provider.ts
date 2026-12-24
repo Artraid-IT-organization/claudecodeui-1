@@ -1,8 +1,9 @@
 import fs from 'node:fs';
-import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
+
+import Database from 'better-sqlite3';
 
 import { sessionsDb } from '@/modules/database/index.js';
 import {
@@ -11,6 +12,7 @@ import {
   readFileTimestamps,
 } from '@/shared/utils.js';
 import type { IProviderSessionSynchronizer } from '@/shared/interfaces.js';
+
 import { geminiUserText } from './gemini-sessions.provider.js';
 
 type ParsedSession = {
@@ -19,75 +21,83 @@ type ParsedSession = {
   sessionName?: string;
 };
 
-const GEMINI_TMP_ROOT = path.join(os.homedir(), '.gemini', 'tmp');
-const GEMINI_PROJECTS_JSON = path.join(os.homedir(), '.gemini', 'projects.json');
+const antigravityHome = (): string =>
+  path.join(process.env.GEMINI_CLI_HOME?.trim() || path.join(os.homedir(), '.gemini'), 'antigravity-cli');
+
+const brainRoot = (): string => path.join(antigravityHome(), 'brain');
+const summariesDbPath = (): string => path.join(antigravityHome(), 'conversation_summaries.db');
+
+const fileUriToPath = (uri: string): string | null => {
+  if (!uri.startsWith('file://')) {
+    return null;
+  }
+  try {
+    const decoded = decodeURIComponent(uri.slice('file://'.length));
+    return decoded.startsWith('/') ? decoded : null;
+  } catch {
+    return null;
+  }
+};
 
 /**
- * Reads ~/.gemini/projects.json: maps each project slug under tmp/ back to the
- * real workspace path. Format is defensive-parsed — keys/values vary by version
- * (slug→path map or list of {root|path|name} entries).
+ * workspace_uris is a JSON array of file:// URIs; the first one is the
+ * conversation's working directory.
  */
-async function loadProjectPathMap(): Promise<Map<string, string>> {
-  const map = new Map<string, string>();
+function workspaceUrisToPath(raw: unknown): string | null {
+  let uris: unknown = raw;
+  if (typeof raw === 'string') {
+    try {
+      uris = JSON.parse(raw);
+    } catch {
+      return null;
+    }
+  }
+  if (!Array.isArray(uris)) {
+    return null;
+  }
+  for (const uri of uris) {
+    const parsed = typeof uri === 'string' ? fileUriToPath(uri) : null;
+    if (parsed) {
+      return parsed;
+    }
+  }
+  return null;
+}
+
+/**
+ * conversation_summaries.db indexes every agy conversation: id, title and
+ * workspace URIs. It is owned by the running CLI — open readonly and treat
+ * any failure as "no index".
+ */
+function loadConversationIndex(): Map<string, { title: string; projectPath: string }> {
+  const map = new Map<string, { title: string; projectPath: string }>();
+  let db: InstanceType<typeof Database> | null = null;
   try {
-    const raw = JSON.parse(await fsp.readFile(GEMINI_PROJECTS_JSON, 'utf8'));
-    if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
-      for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
-        if (typeof value === 'string' && value.startsWith('/')) {
-          map.set(key, value);
-        } else if (value && typeof value === 'object') {
-          const entry = value as Record<string, unknown>;
-          const root = typeof entry.root === 'string' ? entry.root
-            : typeof entry.path === 'string' ? entry.path : null;
-          if (root?.startsWith('/')) {
-            map.set(key, root);
-          }
-        }
-      }
-    } else if (Array.isArray(raw)) {
-      for (const entry of raw) {
-        if (!entry || typeof entry !== 'object') {
-          continue;
-        }
-        const record = entry as Record<string, unknown>;
-        const name = typeof record.name === 'string' ? record.name
-          : typeof record.slug === 'string' ? record.slug : null;
-        const root = typeof record.root === 'string' ? record.root
-          : typeof record.path === 'string' ? record.path : null;
-        if (name && root?.startsWith('/')) {
-          map.set(name, root);
-        }
-      }
+    db = new Database(summariesDbPath(), { readonly: true, fileMustExist: true });
+    const rows = db.prepare(
+      'SELECT conversation_id, title, workspace_uris FROM conversation_summaries',
+    ).all() as Array<{ conversation_id: string; title: string; workspace_uris: string }>;
+    for (const row of rows) {
+      map.set(row.conversation_id, {
+        title: typeof row.title === 'string' ? row.title : '',
+        projectPath: workspaceUrisToPath(row.workspace_uris) ?? '',
+      });
     }
   } catch {
-    // Missing registry — fall back to .project_root per directory.
+    // Missing or locked index — synchronizer still works off transcripts.
+  } finally {
+    try { db?.close(); } catch { /* ignore */ }
   }
   return map;
 }
 
 /**
- * Fallback: each tmp/<project>/ folder carries a .project_root file with the
- * real workspace path.
+ * Reads the first user prompt from a transcript file — the session title
+ * when the summaries index has none.
  */
-async function readProjectRootFile(projectDir: string): Promise<string | null> {
-  try {
-    const content = await fsp.readFile(path.join(projectDir, '.project_root'), 'utf8');
-    const trimmed = content.trim();
-    return trimmed.startsWith('/') ? trimmed : null;
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Reads the metadata header plus the first user message from a session file.
- */
-async function processSessionFile(filePath: string): Promise<ParsedSession | null> {
+async function readFirstUserText(filePath: string): Promise<string | null> {
   const fileStream = fs.createReadStream(filePath, { encoding: 'utf8' });
   const lineReader = readline.createInterface({ input: fileStream, crlfDelay: Infinity });
-
-  let sessionId: string | null = null;
-  let sessionName: string | undefined;
 
   try {
     for await (const line of lineReader) {
@@ -101,19 +111,11 @@ async function processSessionFile(filePath: string): Promise<ParsedSession | nul
       } catch {
         continue;
       }
-
-      // Metadata header record.
-      if (!sessionId && typeof record.sessionId === 'string') {
-        sessionId = record.sessionId;
-        continue;
-      }
-
-      if (record.type === 'user') {
+      if (record.type === 'USER_INPUT') {
         const text = geminiUserText(record);
-        if (!text) continue;
-        const firstLine = text.split('\n')[0];
-        sessionName = normalizeSessionName(firstLine, 'Untitled Gemini Session');
-        break;
+        if (text) {
+          return text;
+        }
       }
     }
   } finally {
@@ -121,44 +123,42 @@ async function processSessionFile(filePath: string): Promise<ParsedSession | nul
     fileStream.close();
   }
 
-  // Revisit the file on the next change, once it contains a human prompt.
-  if (!sessionId || !sessionName) {
-    return null;
-  }
-
-  return { sessionId, projectPath: '', sessionName };
+  return null;
 }
 
+const conversationIdFromTranscript = (filePath: string): string | null => {
+  // brain/<id>/.system_generated/logs/transcript.jsonl → <id>
+  const rel = path.relative(brainRoot(), filePath);
+  const first = rel.split(path.sep)[0];
+  return first && first !== '..' && first !== '.' ? first : null;
+};
+
 /**
- * Session indexer for Gemini CLI transcript artifacts.
+ * Session indexer for Antigravity transcript artifacts.
  */
 export class GeminiSessionSynchronizer implements IProviderSessionSynchronizer {
   private readonly provider = 'gemini' as const;
 
   /**
-   * Scans Gemini chats and upserts discovered sessions into DB.
+   * Scans agy transcripts and upserts discovered sessions into DB.
    */
   async synchronize(since?: Date): Promise<number> {
-    const projectPaths = await loadProjectPathMap();
+    const index = loadConversationIndex();
     let processed = 0;
 
-    const files = await findFilesRecursivelyCreatedAfter(GEMINI_TMP_ROOT, '.jsonl', since ?? null);
+    const files = await findFilesRecursivelyCreatedAfter(brainRoot(), 'transcript.jsonl', since ?? null);
 
     for (const filePath of files) {
-      const parsed = await processSessionFile(filePath);
+      const parsed = await this.parseTranscript(filePath, index);
       if (!parsed) {
         continue;
       }
 
-      const projectDir = path.dirname(path.dirname(filePath));
-      const projectPath = projectPaths.get(path.basename(projectDir))
-        ?? await readProjectRootFile(projectDir)
-        ?? projectDir;
       const timestamps = await readFileTimestamps(filePath);
       sessionsDb.createSession(
         parsed.sessionId,
         this.provider,
-        projectPath,
+        parsed.projectPath,
         parsed.sessionName,
         timestamps.createdAt,
         timestamps.updatedAt,
@@ -171,33 +171,55 @@ export class GeminiSessionSynchronizer implements IProviderSessionSynchronizer {
   }
 
   /**
-   * Parses and upserts one Gemini session file.
+   * Parses and upserts one agy transcript file.
    */
   async synchronizeFile(filePath: string): Promise<string | null> {
-    if (!(filePath.endsWith('.jsonl') || filePath.endsWith('.json'))) {
+    if (path.basename(filePath) !== 'transcript.jsonl') {
       return null;
     }
 
-    const parsed = await processSessionFile(filePath);
+    const parsed = await this.parseTranscript(filePath, loadConversationIndex());
     if (!parsed) {
       return null;
     }
 
-    const projectDir = path.dirname(path.dirname(filePath));
-    const projectPaths = await loadProjectPathMap();
-    const projectPath = projectPaths.get(path.basename(projectDir))
-      ?? await readProjectRootFile(projectDir)
-      ?? projectDir;
     const timestamps = await readFileTimestamps(filePath);
     return sessionsDb.createSession(
       parsed.sessionId,
       this.provider,
-      projectPath,
+      parsed.projectPath,
       parsed.sessionName,
       timestamps.createdAt,
       timestamps.updatedAt,
       filePath
     );
   }
-}
 
+  private async parseTranscript(
+    filePath: string,
+    index: Map<string, { title: string; projectPath: string }>,
+  ): Promise<ParsedSession | null> {
+    const sessionId = conversationIdFromTranscript(filePath);
+    if (!sessionId) {
+      return null;
+    }
+
+    const indexed = index.get(sessionId);
+    const projectPath = indexed?.projectPath || '';
+
+    let sessionName = indexed?.title?.trim() || undefined;
+    if (!sessionName) {
+      const firstText = await readFirstUserText(filePath);
+      sessionName = firstText
+        ? normalizeSessionName(firstText.split('\n')[0], 'Untitled Gemini Session')
+        : undefined;
+    }
+
+    // Revisit the file on the next change, once it contains a human prompt.
+    if (!sessionName) {
+      return null;
+    }
+
+    return { sessionId, projectPath, sessionName };
+  }
+}

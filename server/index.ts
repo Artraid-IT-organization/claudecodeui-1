@@ -26,7 +26,7 @@ import {
     startSessionActivitySync,
     stopSessionActivitySync,
 } from '@/modules/providers/index.js';
-import { userDb, initializeDatabase, sessionsDb, chatRunsDb, chatMessageQueueDb, devinConnectionsDb  } from '@/modules/database/index.js';
+import { userDb, initializeDatabase, scheduleBackupMaintenance, getDatabasePath, sessionsDb, chatRunsDb, chatMessageQueueDb, devinConnectionsDb  } from '@/modules/database/index.js';
 import { chatRunRegistry, createWebSocketServer, dispatchChatQueues, reconcilePersistedRuns, startRunWatchdog } from '@/modules/websocket/index.js';
 
 import { getConnectableHost } from '../shared/networkHosts.js';
@@ -547,6 +547,7 @@ async function startServer() {
 
             // Start monitoring MacBook SOCKS tunnel (127.0.0.1:1080 by default).
             macStatusService.start();
+            scheduleBackupMaintenance(getDatabasePath());
 
             // Start watching the projects folder for changes. Skipped on
             // OPEN_REGISTRATION: with no fixed CLAUDE_CONFIG_DIR for this

@@ -1,6 +1,5 @@
 import os from 'node:os';
 import path from 'node:path';
-import { readdir } from 'node:fs/promises';
 import readline from 'node:readline';
 import fs from 'node:fs';
 
@@ -14,95 +13,51 @@ import {
   sanitizeLeafDirectoryName,
 } from '@/shared/utils.js';
 
-/** Curated Gemini catalog shipped as immutable CloudCLI defaults. */
+/** Curated Antigravity catalog shipped as immutable CloudCLI defaults. */
 export const GEMINI_PREDEFINED_MODELS: ProviderModelsDefinition = {
   OPTIONS: [
-    { value: 'auto', label: 'Auto', description: 'Let Gemini CLI choose the best model for the task.' },
     {
-      value: 'gemini-3.1-pro-preview',
-      label: 'Gemini 3.1 Pro Preview',
-      description: 'Strongest reasoning model; available with Google AI Pro/Ultra access.',
+      value: 'gemini-4-neon-high',
+      label: 'Gemini Neon (High)',
+      description: 'Flagship Gemini model in Antigravity; best all-round coding quality.',
     },
-    { value: 'gemini-2.5-pro', label: 'Gemini 2.5 Pro' },
-    { value: 'gemini-3.5-flash', label: 'Gemini 3.5 Flash' },
-    { value: 'gemini-3.1-flash-lite', label: 'Gemini 3.1 Flash Lite' },
+    { value: 'gemini-4-neon-xhigh', label: 'Gemini Neon (XHigh)' },
+    { value: 'gemini-4-neon-medium', label: 'Gemini Neon (Medium)' },
+    { value: 'gemini-4-neon-low', label: 'Gemini Neon (Low)' },
+    { value: 'gemini-4-carbon-high', label: 'Gemini Carbon (High)' },
+    { value: 'gemini-4-carbon-medium', label: 'Gemini Carbon (Medium)' },
+    { value: 'gemini-4-carbon-low', label: 'Gemini Carbon (Low)' },
+    { value: 'gemini-helium-xhigh', label: 'Gemini Helium (XHigh)' },
+    { value: 'gemini-helium-high', label: 'Gemini Helium (High)' },
+    { value: 'gemini-helium-medium', label: 'Gemini Helium (Medium)' },
+    { value: 'gemini-helium-low', label: 'Gemini Helium (Low)' },
+    { value: 'gemini-4-hydrogen-xhigh', label: 'Gemini Hydrogen (XHigh)' },
+    { value: 'gemini-4-hydrogen-high', label: 'Gemini Hydrogen (High)' },
+    { value: 'gemini-4-hydrogen-medium', label: 'Gemini Hydrogen (Medium)' },
+    { value: 'gemini-4-hydrogen-low', label: 'Gemini Hydrogen (Low)' },
+    { value: 'gemini-pro-orchestrator-neon', label: 'Orchestrator (Neon)' },
+    { value: 'gemini-pro-orchestrator', label: 'Orchestrator (Carbon)' },
+    { value: 'claude-opus-5-5-high', label: 'Claude Opus 5.5 (High)' },
+    { value: 'claude-opus-5-5-medium', label: 'Claude Opus 5.5 (Medium)' },
+    { value: 'claude-opus-5-5-low', label: 'Claude Opus 5.5 (Low)' },
+    { value: 'claude-sonnet-5-5-high', label: 'Claude Sonnet 5.5 (High)' },
+    { value: 'claude-sonnet-5-5-medium', label: 'Claude Sonnet 5.5 (Medium)' },
+    { value: 'claude-sonnet-5-5-low', label: 'Claude Sonnet 5.5 (Low)' },
   ],
-  DEFAULT: 'auto',
+  DEFAULT: 'gemini-4-neon-high',
 };
 
-const GEMINI_TMP_ROOT = path.join(os.homedir(), '.gemini', 'tmp');
+const antigravityHome = (): string =>
+  path.join(process.env.GEMINI_CLI_HOME?.trim() || path.join(os.homedir(), '.gemini'), 'antigravity-cli');
 
 /**
- * Gemini session files live at ~/.gemini/tmp/<project>/chats/session-<ts>-<id8>.jsonl;
- * the filename only carries the first 8 chars of the session id, so the match
- * is confirmed by the metadata record inside the file.
+ * agy writes a human-readable transcript per conversation at
+ * brain/<conversation-id>/.system_generated/logs/transcript.jsonl.
  */
-const findGeminiSessionFile = async (sessionId: string): Promise<string | null> => {
-  const idPrefix = sessionId.slice(0, 8);
-  if (!idPrefix || idPrefix.includes('/') || idPrefix.includes('\\')) {
-    return null;
-  }
+const transcriptPathFor = (conversationId: string): string =>
+  path.join(antigravityHome(), 'brain', conversationId, '.system_generated', 'logs', 'transcript.jsonl');
 
-  try {
-    const projectDirs = await readdir(GEMINI_TMP_ROOT, { withFileTypes: true });
-    for (const projectDir of projectDirs) {
-      if (!projectDir.isDirectory()) {
-        continue;
-      }
-      const chatsDir = path.join(GEMINI_TMP_ROOT, projectDir.name, 'chats');
-      let files: string[] = [];
-      try {
-        files = await readdir(chatsDir);
-      } catch {
-        continue;
-      }
-      const candidate = files.find(
-        (name) => name.startsWith('session-') && name.includes(idPrefix)
-          && (name.endsWith('.jsonl') || name.endsWith('.json')),
-      );
-      if (!candidate) {
-        continue;
-      }
-      const filePath = path.join(chatsDir, candidate);
-
-      // Confirm by the metadata record's sessionId — the 8-char filename
-      // prefix can collide across projects.
-      const confirmed = await new Promise<boolean>((resolve) => {
-        const stream = fs.createReadStream(filePath, { encoding: 'utf8' });
-        const reader = readline.createInterface({ input: stream, crlfDelay: Infinity });
-        let settled = false;
-        const done = (value: boolean) => {
-          if (settled) return;
-          settled = true;
-          reader.close();
-          stream.close();
-          resolve(value);
-        };
-        reader.on('line', (line) => {
-          try {
-            const record = JSON.parse(line);
-            if (typeof record?.sessionId === 'string') {
-              done(record.sessionId === sessionId);
-            }
-          } catch {
-            // Keep scanning lines until a parseable metadata record appears.
-          }
-        });
-        reader.on('close', () => done(false));
-        stream.on('error', () => done(false));
-      });
-      if (confirmed) {
-        return filePath;
-      }
-    }
-  } catch {
-    return null;
-  }
-
-  return null;
-};
-
-/** Provider registry model adapter for Gemini predefined models and session metadata. */
+/** Provider registry model adapter for Antigravity models and session metadata. */
 export class GeminiProviderModels implements IProviderModels {
   async getSupportedModels(): Promise<ProviderModelsDefinition> {
     return GEMINI_PREDEFINED_MODELS;
@@ -115,12 +70,9 @@ export class GeminiProviderModels implements IProviderModels {
 
     try {
       const safeSessionId = sanitizeLeafDirectoryName(sessionId, 'gemini session id');
-      const filePath = await findGeminiSessionFile(safeSessionId);
-      if (!filePath) {
-        return buildDefaultProviderCurrentActiveModel(GEMINI_PREDEFINED_MODELS);
-      }
+      const filePath = transcriptPathFor(safeSessionId);
 
-      // Last 'gemini' message record carries the model that produced it.
+      // The last PLANNER_RESPONSE record carries the model that produced it.
       const model = await new Promise<string | null>((resolve) => {
         let lastModel: string | null = null;
         const stream = fs.createReadStream(filePath, { encoding: 'utf8' });
@@ -128,7 +80,7 @@ export class GeminiProviderModels implements IProviderModels {
         reader.on('line', (line) => {
           try {
             const record = JSON.parse(line);
-            if (record?.type === 'gemini' && typeof record.model === 'string' && record.model.trim()) {
+            if (record?.type === 'PLANNER_RESPONSE' && typeof record.model === 'string' && record.model.trim()) {
               lastModel = record.model.trim();
             }
           } catch {
