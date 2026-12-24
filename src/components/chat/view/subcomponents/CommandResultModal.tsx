@@ -35,7 +35,10 @@ import type {
 
 import ModelLibraryPanel from './ModelLibraryPanel';
 
+import type { ContextActions } from '../../hooks/useCodexContext';
+
 type CommandResultModalProps = {
+  contextActions?: ContextActions;
   payload: CommandModalPayload | null;
   onClose: () => void;
   providerModelCatalog: Partial<Record<LLMProvider, ProviderModelsDefinition>>;
@@ -456,10 +459,11 @@ function Bar({ percent }: { percent: number }) {
  * теми же окнами, что в боковой панели (5 часов, неделя), ниже — этот чат
  * словами: память, сколько прочитано и почему, сколько написано.
  */
-function CostContent({ data }: { data: CostCommandData }) {
+function CostContent({ data, actions }: { data: CostCommandData; actions?: ContextActions }) {
   const [limits, setLimits] = useState<SubscriptionLimit[] | null>(null);
   useEffect(() => {
     let cancelled = false;
+    if (data.provider === 'codex') { setLimits([]); return; }
     api.user.usageLimits()
       .then((response: Response) => (response.ok ? response.json() : null))
       .then((payload: { limits?: SubscriptionLimit[] } | null) => {
@@ -467,11 +471,11 @@ function CostContent({ data }: { data: CostCommandData }) {
       })
       .catch(() => { if (!cancelled) setLimits([]); });
     return () => { cancelled = true; };
-  }, []);
+  }, [data.provider]);
 
-  const contextWindow = Number(data.tokenUsage?.total ?? 0);
-  const contextUsed = Number(data.tokenUsage?.contextUsed ?? 0);
-  const contextPercent = Math.round(Number(data.tokenUsage?.contextPercent ?? (contextWindow ? (contextUsed / contextWindow) * 100 : 0)));
+  const contextWindow = actions?.total || Number(data.tokenUsage?.total ?? 0);
+  const contextUsed = actions?.used || Number(data.tokenUsage?.contextUsed ?? 0);
+  const contextPercent = actions && contextWindow > 0 ? Math.min(100, Math.round(contextUsed * 100 / contextWindow)) : Math.round(Number(data.tokenUsage?.contextPercent ?? (contextWindow ? (contextUsed / contextWindow) * 100 : 0)));
   const read = Number(data.tokenBreakdown?.input ?? 0);
   const written = Number(data.tokenBreakdown?.output ?? 0);
   const repeated = Number(data.tokenBreakdown?.cacheRead ?? 0);
@@ -496,7 +500,7 @@ function CostContent({ data }: { data: CostCommandData }) {
         {limits === null ? (
           <p className="mt-2 text-sm text-muted-foreground">Узнаю…</p>
         ) : limits.length === 0 ? (
-          <p className="mt-2 text-sm leading-relaxed text-muted-foreground">Появится после следующего ответа Claude — его присылает сама подписка.</p>
+          <p className="mt-2 text-sm leading-relaxed text-muted-foreground">{data.provider === 'codex' ? 'Лимиты Codex доступны в разделе Usage.' : 'Появится после следующего ответа ' + agent + '.'}</p>
         ) : (
           <div className="mt-1 space-y-3">
             {limits.map((limit) => {
@@ -529,7 +533,24 @@ function CostContent({ data }: { data: CostCommandData }) {
               <Bar percent={contextPercent} />
               <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
                 {formatTokensRu(contextUsed)} из {formatTokensRu(contextWindow)} — столько разговора {agent} держит в голове сейчас.
-                {contextPercent >= 50 ? ' Разговор длинный: каждый шаг обходится дороже — лучше «Сжать в этом чате» или новый чат.' : ''}
+                {contextPercent >= 80 && ' Осталось мало места для новых сообщений.'}
+              </p>
+            </div>
+          )}
+          {actions && (
+            <div className="space-y-2 rounded-xl border border-border/70 bg-muted/30 p-3">
+              <div className="flex flex-wrap gap-2">
+                <Button type="button" size="sm" disabled={actions.running || actions.busy}
+                  onClick={() => actions.start('compact')}>Сжать контекст</Button>
+                <Button type="button" variant="outline" size="sm" disabled={actions.running || actions.busy}
+                  onClick={() => actions.start('handoff')}>Продолжить в новом чате</Button>
+              </div>
+              <p className="text-xs leading-relaxed text-muted-foreground">
+                Сжатие сохраняет переписку, но модель может упустить детали. В новый чат выжимка переносится как черновик. Оба действия расходуют лимит.
+              </p>
+              {actions.running && <div className="h-1 animate-pulse rounded-full bg-primary/60" />}
+              <p role="status" className={actions.failed ? 'text-sm text-destructive' : 'text-sm font-medium text-primary'}>
+                {actions.notice || (actions.busy ? 'Дождитесь подключения и завершения текущего ответа.' : '')}
               </p>
             </div>
           )}
@@ -558,7 +579,7 @@ function CostContent({ data }: { data: CostCommandData }) {
 
       <div className="rounded-2xl border border-border/70 bg-muted/20 p-4 text-sm leading-relaxed text-muted-foreground">
         <p className="font-medium text-foreground">Как тратить меньше</p>
-        <p className="mt-1">Одна задача — один чат. Разговор разросся — «Сжать в этом чате» или новый чат: главное перенесётся, а перечитывать придётся меньше.</p>
+        <p className="mt-1">Начинайте отдельный чат для новой задачи. Перед сжатием сохраните важные детали в файле.</p>
         {model && <p className="mt-2 text-xs">Модель: <span className="font-mono">{model}</span>{contextWindow > 0 ? ` · память до ${formatTokensRu(contextWindow)}` : ''}</p>}
       </div>
     </div>
@@ -604,6 +625,7 @@ function StatusContent({ data }: { data: StatusCommandData }) {
 }
 
 export default function CommandResultModal({
+  contextActions,
   payload,
   onClose,
   providerModelCatalog,
@@ -690,7 +712,7 @@ export default function CommandResultModal({
           </Button>
         </div>
 
-        <div className="settings-content-enter min-h-0 flex-1 overflow-hidden px-4 py-4 sm:px-6 sm:py-5">
+        <div className="settings-content-enter min-h-0 flex-1 overflow-y-auto px-4 py-4 sm:px-6 sm:py-5">
           {payload?.kind === 'help' && <HelpContent data={payload.data as HelpCommandData} />}
           {payload?.kind === 'models' && (
             <ModelsContent
@@ -703,7 +725,7 @@ export default function CommandResultModal({
               onSelectProviderModel={onSelectProviderModel}
             />
           )}
-          {payload?.kind === 'cost' && <CostContent data={payload.data as CostCommandData} />}
+          {payload?.kind === 'cost' && <CostContent actions={contextActions} data={payload.data as CostCommandData} />}
           {payload?.kind === 'status' && <StatusContent data={payload.data as StatusCommandData} />}
         </div>
 

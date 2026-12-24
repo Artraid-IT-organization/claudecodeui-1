@@ -1078,7 +1078,7 @@ export function useChatComposerState({
       ...((pinnedBrainProvider ?? provider) === 'devin' ? { devinConnectionId: readSelectedDevinConnectionId() } : {}),
       model: currentProviderModel,
       effort: currentProviderEffort,
-      ...(provider === 'codex' ? { codexInteractive: true, ...(fastMode ? { serviceTier: 'priority' } : {}) } : {}),
+      ...((pinnedBrainProvider ?? sessionCreateProvider ?? provider) === 'codex' ? { codexInteractive: true, ...(fastMode ? { serviceTier: 'priority' } : {}) } : {}),
       permissionMode: resolvePermissionModeForProvider(provider, permissionMode),
       toolsSettings,
       skipPermissions: toolsSettings?.skipPermissions || false,
@@ -1091,6 +1091,7 @@ export function useChatComposerState({
   }, [
     activePreset,
     fastMode,
+    sessionCreateProvider,
     currentProviderEffort,
     currentProviderModel,
     permissionMode,

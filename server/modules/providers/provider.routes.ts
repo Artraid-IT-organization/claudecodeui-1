@@ -15,6 +15,7 @@ import { providerTokenUsageService } from '@/modules/providers/services/provider
 import { providerSkillsService } from '@/modules/providers/services/skills.service.js';
 import { sessionConversationsSearchService } from '@/modules/providers/services/session-conversations-search.service.js';
 import { sessionsService } from '@/modules/providers/services/sessions.service.js';
+import { contextJob, startContextJob } from './services/codex-context.service.js';
 import { branchCodexHistory } from './services/codex-history-branch.service.js';
 import { sessionRewindService } from '@/modules/providers/services/session-rewind.service.js';
 import { getRequestRuntimeContext } from '@/shared/request-context.js';
@@ -1119,6 +1120,22 @@ router.post(
     res.json(createApiSuccessResponse(result));
   }),
 );
+
+router.get('/sessions/:sessionId/codex-context', asyncHandler(async (req: Request, res: Response) => {
+  const sessionId = parseSessionId(req.params.sessionId);
+  assertSessionRowAllowed(sessionId);
+  res.set('Cache-Control', 'no-store').json(createApiSuccessResponse(contextJob(sessionId)));
+}));
+
+router.post('/sessions/:sessionId/codex-context', asyncHandler(async (req: Request, res: Response) => {
+  const sessionId = parseSessionId(req.params.sessionId);
+  assertSessionRowAllowed(sessionId);
+  const { action, requestId } = req.body ?? {};
+  if (!['compact', 'handoff'].includes(action) || typeof requestId !== 'string' || !/^[a-f0-9-]{36}$/i.test(requestId)) {
+    throw new AppError('Проверьте действие с контекстом.', { statusCode: 400 });
+  }
+  res.json(createApiSuccessResponse(startContextJob(sessionId, action, requestId)));
+}));
 
 router.get(
   '/sessions/:sessionId/history-branch',

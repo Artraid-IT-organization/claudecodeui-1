@@ -102,6 +102,7 @@ const PROMPT_ANCHOR_GRACE_MS = 120_000;
  * path all consult it instead of asking each provider runtime individually.
  */
 const runs = new Map<string, ChatRun>();
+const contextLocks = new Set<string>();
 
 /**
  * A deliberate server restart first closes this gate. Claude, Codex and Devin
@@ -395,6 +396,17 @@ function recordProviderSessionId(run: ChatRun, providerSessionId: string): void 
  * regardless of which provider runtime produced them.
  */
 export const chatRunRegistry = {
+  // Keep messages queued during native compaction without advertising a stoppable chat turn.
+  reserveContext(sessionId: string) {
+    if (!acceptingNewRuns || this.isProcessing(sessionId) || contextLocks.has(sessionId)) return null;
+    contextLocks.add(sessionId);
+    return () => contextLocks.delete(sessionId);
+  },
+
+  contextBusy(sessionId: string) {
+    return contextLocks.has(sessionId);
+  },
+
   /**
    * Starts tracking a run and returns it, or `null` when a run is already in
    * progress for the session (callers must reject the duplicate send).
@@ -407,7 +419,7 @@ export const chatRunRegistry = {
     userId: string | number | null;
     pendingMessage?: PendingUserMessage;
   }): ChatRun | null {
-    if (!acceptingNewRuns) {
+    if (!acceptingNewRuns || contextLocks.has(input.appSessionId)) {
       return null;
     }
     if (!isRestartSafeProvider(input.provider) && isPreRestartDrainActive()) {

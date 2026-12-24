@@ -7,6 +7,7 @@ import { useTasksSettings } from '../../../contexts/TasksSettingsContext';
 import { useWebSocket } from '../../../contexts/WebSocketContext';
 import PermissionContext from '../../../contexts/PermissionContext';
 import type { ChatInterfaceProps, ChatMessage, PermissionMode, Provider  } from '../types/types';
+import { useCodexContext } from '../hooks/useCodexContext';
 import { useChatProviderState } from '../hooks/useChatProviderState';
 import { useChatSessionState, chatMessageToNormalized } from '../hooks/useChatSessionState';
 import { useChatRealtimeHandlers } from '../hooks/useChatRealtimeHandlers';
@@ -15,7 +16,7 @@ import { useChatComposerState } from '../hooks/useChatComposerState';
 import { useSessionStore } from '../../../stores/useSessionStore';
 import { authenticatedFetch } from '../../../utils/api';
 import { registerVoiceDispatcher } from '../../../lib/voiceDelivery';
-import { draftScopeFor, writeDraftInput } from '../utils/chatStorage';
+import { draftScopeFor, readDraftInput, writeDraftInput } from '../utils/chatStorage';
 
 import ChatMessagesPane from './subcomponents/ChatMessagesPane';
 import ChatRequestBar from './subcomponents/ChatRequestBar';
@@ -774,6 +775,18 @@ function ChatInterface({
   const { plan, poll } = useMemo(() => currentRunTools(chatMessages), [chatMessages]);
   const conversationId = selectedSession?.id || currentSessionId || null;
   const sameConversation = conversationId && (!currentSessionId || currentSessionId === conversationId) && !showingPreview;
+  const contextActions = useCodexContext(
+    feedProvider === 'codex' && sameConversation && selectedProject ? conversationId : null,
+    isProcessing || !isConnected, tokenBudget, setTokenBudget,
+    (id, title, draft) => {
+      if (!selectedProject) return;
+      const scope = draftScopeFor(selectedProject.projectId, id);
+      if (!readDraftInput(scope)) writeDraftInput(scope, draft);
+      closeCommandModal();
+      handleSessionEstablished(id, { provider: 'codex', project: selectedProject, summary: title,
+        activate: isActive && visibleSessionRef.current === conversationId });
+    },
+  );
   const showPoll = feedProvider === 'codex' && sameConversation && poll && poll.key !== answeredPoll;
   // Mirrors ChatComposer's own visibility check so the message pane can
   // reserve enough bottom space to keep the floating status tab from
@@ -930,6 +943,7 @@ function ChatInterface({
           )}
 
           <ChatComposer
+          contextHint={contextActions?.running ? contextActions.notice : contextActions?.warning}
           modesKey={modeKey}
           fast={fastMode}
           onToggleFast={canFast ? () => setFastFor(fastMode ? null : modeKey) : undefined}
@@ -1016,6 +1030,7 @@ function ChatInterface({
       </div>
 
       <CommandResultModal
+        contextActions={contextActions}
         payload={commandModalPayload}
         onClose={closeCommandModal}
         providerModelCatalog={providerModelCatalog}

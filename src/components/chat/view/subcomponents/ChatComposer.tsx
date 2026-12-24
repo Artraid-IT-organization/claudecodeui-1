@@ -67,6 +67,7 @@ interface ChatComposerProps {
   handleGrantToolPermission: (suggestion: { entry: string; toolName: string }) => { success: boolean };
   activity: SessionActivity | null;
   modesKey: string;
+  contextHint?: string;
   fast: boolean;
   onToggleFast?: () => void;
   runPanel: ReactNode;
@@ -146,6 +147,7 @@ export default function ChatComposer({
   handleGrantToolPermission,
   activity,
   modesKey,
+  contextHint,
   fast,
   onToggleFast,
   runPanel,
@@ -337,6 +339,8 @@ export default function ChatComposer({
   const hasPendingPermissions = pendingPermissionRequests.length > 0;
   const hasActivityIndicator = Boolean(activity && !hasPendingPermissions);
 
+  const [changedDuringTurn, setChangedDuringTurn] = useState(false);
+  useEffect(() => { setChangedDuringTurn(false); }, [modesKey, isLoading]);
   const hasPersistent = availableEffortOptions.some(({ value }) => value === 'persistent');
   const persistent = hasPersistent && effort === 'persistent';
   const previousEfforts = useRef(new Map<string, string>());
@@ -437,6 +441,10 @@ export default function ChatComposer({
       )}
 
       {runPanel}
+      {contextHint && <button type="button" onClick={onShowTokenUsage}
+        className="mx-auto mb-1 flex w-full max-w-[54.25rem] items-center justify-between gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-1.5 text-xs text-amber-800 dark:text-amber-300">
+        <span role="status">{contextHint}</span><span>Управление →</span>
+      </button>}
       {deliveryText && <div role="status" className="mx-auto max-w-[54.25rem] px-2 py-1 text-xs text-muted-foreground">{deliveryText}</div>}
       <MessageQueueDock
         items={queuedDrafts.map((draft) => ({
@@ -572,14 +580,20 @@ export default function ChatComposer({
               </button>
             )}
             {onToggleFast && (
-              <button type="button" aria-pressed={fast} onClick={onToggleFast}
+              <button type="button" aria-pressed={fast} onClick={() => {
+                  if (isLoading) setChangedDuringTurn((changed) => !changed);
+                  onToggleFast();
+                }}
                 title="Быстрые ответы. Повышенный расход лимита"
                 className="inline-flex min-h-8 items-center gap-1 rounded-lg border border-border/70 px-2 hover:bg-muted aria-pressed:border-primary/50 aria-pressed:bg-primary/10 aria-pressed:text-primary">
                 <Zap className="h-3.5 w-3.5" /> Fast
               </button>
             )}
             {(fast || persistent) && <span className="text-[11px] text-amber-700 dark:text-amber-400">
-              {persistent ? 'Долгая задача · ' : ''}Повышенный расход{isLoading ? ' · для следующего запуска' : ''}
+              {persistent ? 'Долгая задача · ' : ''}Повышенный расход
+            </span>}
+            {isLoading && changedDuringTurn && <span className="text-[11px] text-muted-foreground">
+              Fast {fast ? 'включится' : 'выключится'} для нового запроса
             </span>}
             {canQueueDraft && (
               <div className="ml-auto flex items-center gap-1.5">

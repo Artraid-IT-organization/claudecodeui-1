@@ -82,6 +82,8 @@ type RateLimitSnapshotPayload = {
 };
 
 type JsonRpcMessage = {
+  method?: string;
+  params?: Record<string, unknown>;
   id?: number;
   result?: Record<string, unknown>;
   error?: { message?: string };
@@ -146,6 +148,11 @@ function toUsageWindow(window: RateLimitWindowPayload | null | undefined, now: n
 export async function withCodexAppServer<T>(
   purpose: string,
   action: (call: (method: string, params?: Record<string, unknown>) => Promise<Record<string, unknown>>) => Promise<T>,
+  options?: {
+    timeoutMs: number;
+    onNote: (method: string, params: Record<string, unknown>) => void;
+    onFailure: (error: Error) => void;
+  },
 ): Promise<T> {
   const room = wrapInAgentRoom(resolveCodexBinary(), ['app-server'], {
     ...process.env, CODEX_HOME: codexHome(),
@@ -160,16 +167,22 @@ export async function withCodexAppServer<T>(
   let failure: Error | null = null;
   const fail = (error: Error) => {
     failure = error;
+    options?.onFailure(error);
     for (const request of pending.values()) request.reject(error);
     pending.clear();
   };
   child.on('error', fail);
   child.stdin.on('error', fail);
   child.on('exit', () => fail(new Error('Codex завершил соединение.')));
-  const timer = setTimeout(() => fail(new Error('Codex не ответил вовремя.')), REQUEST_TIMEOUT_MS);
+  const timer = setTimeout(() => fail(new Error('Codex не ответил вовремя.')), options?.timeoutMs ?? REQUEST_TIMEOUT_MS);
   lines.on('line', (line) => {
     let message: JsonRpcMessage;
     try { message = JSON.parse(line) as JsonRpcMessage; } catch { return; }
+    if (message.method) {
+      if (message.id == null) options?.onNote(message.method, message.params ?? {});
+      else send({ id: message.id, error: { code: -32601, message: 'Unsupported request' } });
+      return;
+    }
     if (typeof message.id !== 'number') return;
     const request = pending.get(message.id);
     if (!request) return;
@@ -189,7 +202,7 @@ export async function withCodexAppServer<T>(
   });
 
   try {
-    await call('initialize', { clientInfo: { name: 'cloudcli', version: '1' } });
+    await call('initialize', { clientInfo: { name: 'cloudcli', version: '1' }, ...(options && { capabilities: { experimentalApi: true } }) });
     send({ method: 'initialized' });
     return await action(call);
   } finally {

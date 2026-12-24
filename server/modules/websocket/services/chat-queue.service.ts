@@ -226,7 +226,7 @@ async function dispatchSession(sessionId: string): Promise<void> {
   }
   // Пока чат занят — ничего не снимаем. `isProcessing` учитывает и агентов,
   // переживших перезапуск сайта: их ход ещё идёт, хотя запуска в памяти нет.
-  if (chatRunRegistry.isProcessing(sessionId)) {
+  if (chatRunRegistry.isProcessing(sessionId) || chatRunRegistry.contextBusy(sessionId)) {
     return;
   }
 
