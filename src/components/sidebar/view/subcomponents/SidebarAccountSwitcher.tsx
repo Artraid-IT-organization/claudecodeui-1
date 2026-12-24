@@ -13,7 +13,7 @@ type Props = {
   sessionProvider: string | null;
 };
 
-type Account = { key: UsageAccountKey | 'gemini'; provider: 'Codex' | 'Devin' | 'Gemini'; title: string; limited?: boolean; blocked?: boolean; ready?: boolean };
+type Account = { key: UsageAccountKey; provider: 'Codex' | 'Devin' | 'Gemini'; title: string; limited?: boolean; blocked?: boolean; ready?: boolean };
 type Load = { data?: AccountUsage; pending?: boolean; error?: string; checkedAt?: number };
 
 type GeminiAuth = { authenticated: boolean; email: string | null };
@@ -143,7 +143,7 @@ export default function SidebarAccountSwitcher({ sessionId, sessionProvider }: P
   const activeKey = active?.key;
 
   useEffect(() => {
-    if (activeKey && activeKey !== 'gemini') void load(activeKey);
+    if (activeKey) void load(activeKey);
     if (!panel || panel === 'accounts') return;
     void load(panel);
     const reloadVisible = () => { if (document.visibilityState === 'visible') void load(panel); };
@@ -207,6 +207,7 @@ export default function SidebarAccountSwitcher({ sessionId, sessionProvider }: P
     if (next === 'accounts') {
       void reload();
       void load('codex');
+      if (geminiAuth?.authenticated) void load('gemini');
     }
   }
 
@@ -218,7 +219,7 @@ export default function SidebarAccountSwitcher({ sessionId, sessionProvider }: P
   }
 
   const preview = accounts.find(({ key }) => key === panel) ?? (active?.key === panel ? active : undefined);
-  const activeUsage = activeKey && activeKey !== 'gemini' ? loads[activeKey]?.data : undefined;
+  const activeUsage = activeKey ? loads[activeKey]?.data : undefined;
   const activeState = activeUsage?.availability ?? (active?.blocked ? 'blocked' : active?.limited ? 'limited' : active?.ready ? 'ready' : 'unknown');
 
   async function reset(confirmation: string) {
@@ -250,7 +251,7 @@ export default function SidebarAccountSwitcher({ sessionId, sessionProvider }: P
         </span>
         <ChevronsUpDown size={13} className="shrink-0 text-muted-foreground" />
       </button>
-      {activeKey && activeKey !== 'gemini' && (
+      {activeKey && (
         <button type="button" onClick={(event) => open(activeKey, event.currentTarget)}
           aria-haspopup="dialog" aria-expanded={Boolean(panel && panel !== 'accounts')}
           className="relative flex shrink-0 items-center gap-1.5 rounded-lg border border-border/60 px-2 text-[11px] font-semibold hover:bg-accent">
@@ -270,8 +271,7 @@ export default function SidebarAccountSwitcher({ sessionId, sessionProvider }: P
               </header>
               <ul className="space-y-0.5 p-2">
                 {accounts.map((account) => {
-                  const accountKey = account.key;
-                  const accountUsage = accountKey !== 'gemini' ? loads[accountKey]?.data : undefined;
+                  const accountUsage = loads[account.key]?.data;
                   const state = accountUsage?.availability ?? (account.blocked ? 'blocked' : account.limited ? 'limited' : account.ready ? 'ready' : 'unknown');
                   const chosen = account.key === 'codex' ? selectedProvider === 'codex'
                     : account.key === 'gemini' ? selectedProvider === 'gemini'
@@ -288,10 +288,8 @@ export default function SidebarAccountSwitcher({ sessionId, sessionProvider }: P
                         </span>
                         {chosen && <Check size={15} className="shrink-0 text-emerald-600 dark:text-emerald-400" />}
                       </button>
-                      {accountKey !== 'gemini' && (
-                        <button type="button" onClick={() => open(accountKey)} aria-label={`Usage ${account.provider} · ${account.title}`}
-                          className="my-1 mr-1 rounded-md px-2 text-xs font-medium text-violet-700 hover:bg-violet-500/10 dark:text-violet-300">Usage</button>
-                      )}
+                      <button type="button" onClick={() => open(account.key)} aria-label={`Usage ${account.provider} · ${account.title}`}
+                        className="my-1 mr-1 rounded-md px-2 text-xs font-medium text-violet-700 hover:bg-violet-500/10 dark:text-violet-300">Usage</button>
                     </li>
                   );
                 })}

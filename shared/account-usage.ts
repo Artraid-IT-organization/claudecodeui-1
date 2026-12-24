@@ -1,4 +1,4 @@
-export type UsageAccountKey = 'codex' | `devin:${number}`;
+export type UsageAccountKey = 'codex' | 'gemini' | `devin:${number}`;
 
 export type UsageLimit = {
   id: string;
@@ -13,7 +13,7 @@ export type UsageLimit = {
 
 export type AccountUsage = {
   key: UsageAccountKey;
-  provider: 'codex' | 'devin';
+  provider: 'codex' | 'devin' | 'gemini';
   account: string | null;
   plan: string | null;
   availability: 'ready' | 'limited' | 'blocked' | 'unknown';

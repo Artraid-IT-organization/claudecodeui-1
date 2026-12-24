@@ -3,10 +3,12 @@ import { devinConnectionsDb } from '@/modules/database/index.js';
 import { AppError, OPEN_REGISTRATION, isCodexAllowedForWebUser, isPlatformOwnerWebUser } from '@/shared/utils.js';
 import { codexResetConfirmation, readCodexAccountLimits, redeemCodexReset } from './codex-account-limits.service.js';
 import { readDevinAccountLimits } from './devin-account-limits.service.js';
+import { readGeminiAccountLimits } from './gemini-account-limits.service.js';
 import { devinConnectionsService } from './devin-connections.service.js';
 
 const CODEX_SETTINGS = 'https://chatgpt.com/codex/settings/usage';
 const DEVIN_SETTINGS = 'https://app.devin.ai/settings/usage';
+const GEMINI_SETTINGS = 'https://one.google.com/';
 
 const CODEX_PLANS: Record<string, string> = {
   free: 'Free', go: 'Go', plus: 'Plus', pro: 'Pro', prolite: 'Pro 100', promax: 'Pro 200',
@@ -122,8 +124,46 @@ async function devinUsage(key: `devin:${number}`, refresh: boolean): Promise<Acc
   };
 }
 
+async function geminiUsage(): Promise<AccountUsage> {
+  const data = await readGeminiAccountLimits(false);
+  const limits: UsageLimit[] = data.groups.flatMap((group, i) =>
+    group.buckets.filter((bucket) => !bucket.disabled).map((bucket, j) => ({
+      id: `gemini-${i}-${j}`, scope: group.name || null,
+      label: bucket.window === 'weekly' ? 'Недельный лимит'
+        : bucket.window === '5h' ? 'Пятичасовой лимит'
+        : bucket.name || 'Лимит подписки',
+      unit: 'percent',
+      used: Math.round((1 - bucket.remainingFraction) * 100),
+      remaining: Math.round(bucket.remainingFraction * 100),
+      total: 100, resetsAt: bucket.resetsAt,
+    })));
+  const exhausted = limits.filter((limit) => limit.remaining === 0);
+  const soonestReset = exhausted.map((limit) => limit.resetsAt).filter(Boolean).sort()[0] ?? null;
+  const availability: AccountUsage['availability'] = data.error ? 'unknown'
+    : !data.available ? 'blocked'
+    : exhausted.length ? 'limited' : 'ready';
+  const retryAt = soonestReset
+    ? new Intl.DateTimeFormat('ru', { dateStyle: 'medium', timeStyle: 'short', timeZone: 'UTC' }).format(Date.parse(soonestReset))
+    : null;
+  const reason = data.error ?? (!data.available ? 'Требуется вход в Antigravity CLI (agy login).'
+    : exhausted.length ? `Включённая квота исчерпана.${retryAt ? ` Сброс: ${retryAt} UTC.` : ''}` : null);
+  return {
+    key: 'gemini', provider: 'gemini', account: data.email,
+    plan: null, availability, reason,
+    detail: data.error ? 'Antigravity CLI не вернул данные о расходе.' : null,
+    limits,
+    resources: data.groups.map((group) => ({
+      label: group.name || 'Группа моделей',
+      value: group.description.replace(/^Models within this group:\s*/i, '') || 'Нет данных',
+    })),
+    fetchedAt: data.fetchedAtMs, stale: Boolean(data.error && data.fetchedAtMs),
+    settingsUrl: GEMINI_SETTINGS, reset: null,
+  };
+}
+
 /** The user module uses this read for a single account selected in the sidebar. */
 export function readAccountUsage(userId: number, key: UsageAccountKey, refresh: boolean): Promise<AccountUsage> {
+  if (key === 'gemini') return geminiUsage();
   return key === 'codex' ? codexUsage(userId, refresh) : devinUsage(key, refresh);
 }
 

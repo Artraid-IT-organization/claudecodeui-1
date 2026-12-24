@@ -126,7 +126,7 @@ export function createUserRouter(service: ReturnType<typeof createUserService>):
 
   router.get('/account-usage/:account', async (req, res, next) => {
     const key = req.params.account;
-    if (key !== 'codex' && !/^devin:(0|[1-9]\d{0,9})$/.test(key)) {
+    if (key !== 'codex' && key !== 'gemini' && !/^devin:(0|[1-9]\d{0,9})$/.test(key)) {
       res.status(400).json({ success: false });
       return;
     }
