@@ -60,11 +60,11 @@ function legacyQuestion(note: string): PollQuestion[] {
   return title && options.length > 1 ? [{ title, options }] : [];
 }
 
-export function currentRunTools(messages: ChatMessage[]) {
+export function currentRunTools(messages: ChatMessage[], end = messages.length) {
   let plan: PlanStep[] = [];
   let poll: RunPoll | null = null;
   let note = '';
-  for (let i = messages.length - 1; i >= 0; i--) {
+  for (let i = end - 1; i >= 0; i--) {
     const message = messages[i];
     if (message.type === 'user') break;
     if (message.parentToolUseId) continue;

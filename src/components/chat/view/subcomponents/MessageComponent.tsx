@@ -1,4 +1,4 @@
-import { Mail, PencilLine, Undo2 } from 'lucide-react';
+import { Check, Mail, MessageCircleQuestion, PencilLine, Undo2 } from 'lucide-react';
 import { memo, useMemo, useRef, useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
 
@@ -15,6 +15,7 @@ import { ToolRenderer, ToolErrorDisplay, shouldHideToolResult } from '../../tool
 import { Reasoning, ReasoningTrigger, ReasoningContent, Shimmer } from '../../../../shared/view/ui';
 import { isEmptyThinking } from '../../utils/toolGrouping';
 import { getIntrinsicMessageKey } from '../../utils/messageKeys';
+import { formatPollReply, pollReplyLabel, type PollReply } from '../../utils/pollReply';
 import { peekRowHeight } from '../../utils/rowHeightCache';
 
 import ChatMessageImages from './ChatMessageImages';
@@ -33,6 +34,7 @@ type DiffLine = {
 
 type MessageComponentProps = {
   message: ChatMessage;
+  pollReply?: PollReply;
   prevMessage: ChatMessage | null;
   createDiff: (oldStr: string, newStr: string) => DiffLine[];
   onFileOpen?: (filePath: string, diffInfo?: unknown) => void;
@@ -74,7 +76,29 @@ function toRequestLabel(content: string): string | undefined {
   return cleaned ? cleaned.slice(0, 300) : undefined;
 }
 
-const MessageComponent = memo(({ message, prevMessage, createDiff, onFileOpen, showRawParameters, showThinking, onCodexHistory, onRewindToMessage, selectedProject, provider, sessionId }: MessageComponentProps) => {
+function PollReplyContent({ reply }: { reply: PollReply }) {
+  return (
+    <div data-poll-reply className="space-y-2 py-1 [overflow-wrap:anywhere]">
+      <div className="flex items-center gap-1.5 text-xs font-medium text-primary">
+        <MessageCircleQuestion className="h-4 w-4 shrink-0" aria-hidden />
+        Ответ на опрос
+      </div>
+      {reply.map(({ question, answer }, index) => (
+        <div key={index} className={index ? 'space-y-2 border-t border-border/70 pt-2' : 'space-y-2'}>
+          <blockquote dir="auto" className="whitespace-pre-wrap border-l-2 border-primary/40 pl-2.5 text-xs leading-relaxed text-muted-foreground">
+            <span className="sr-only">Вопрос Codex. </span>{question}
+          </blockquote>
+          <div className="flex items-start gap-1.5 font-medium">
+            <Check className="mt-0.5 h-4 w-4 shrink-0 text-primary" aria-hidden />
+            <span dir="auto" className="min-w-0 whitespace-pre-wrap"><span className="sr-only">Ваш ответ. </span>{answer}</span>
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+const MessageComponent = memo(({ message, pollReply, prevMessage, createDiff, onFileOpen, showRawParameters, showThinking, onCodexHistory, onRewindToMessage, selectedProject, provider, sessionId }: MessageComponentProps) => {
   const { t } = useTranslation('chat');
 
   /*
@@ -118,7 +142,7 @@ const MessageComponent = memo(({ message, prevMessage, createDiff, onFileOpen, s
       (prevMessage.type === 'tool') ||
       (prevMessage.type === 'error'));
   const messageRef = useRef<HTMLDivElement | null>(null);
-  const userCopyContent = String(message.content || '');
+  const userCopyContent = pollReply ? formatPollReply(pollReply) : String(message.content || '');
   const formattedMessageContent = useMemo(
     () => {
       const content = formatUsageLimitText(String(message.content || ''));
@@ -185,7 +209,7 @@ const MessageComponent = memo(({ message, prevMessage, createDiff, onFileOpen, s
       // scroll position, without the message list re-rendering on every scroll.
       // Truncated here because the bar only ever shows one clipped line.
       data-user-request={
-        message.type === 'user' ? toRequestLabel(userCopyContent) : undefined
+        message.type === 'user' ? toRequestLabel(pollReply ? pollReplyLabel(pollReply) : userCopyContent) : undefined
       }
       className={`chat-message ${message.type} ${isGrouped ? 'grouped' : ''} ${message.type === 'user' ? 'flex justify-end px-3 sm:px-0' : 'px-3 sm:px-0'}`}
     >
@@ -212,12 +236,14 @@ const MessageComponent = memo(({ message, prevMessage, createDiff, onFileOpen, s
             {userCopyContent.trim().length > 0 || (!message.images?.length && !message.files?.length) ? (
               <div className="group max-w-full rounded-2xl rounded-br-md border border-border/60 bg-muted/60 px-3 py-2 text-foreground shadow-sm dark:bg-gray-800/60 sm:px-4">
                 <div dir="auto" className="break-words text-[13px] leading-[1.55]">
-                  <Markdown
-                    breaks
-                    className="prose prose-sm max-w-none text-[13px] leading-[1.55] [&_h2]:mt-5 [&_li]:my-0 dark:prose-invert"
-                  >
-                    {message.content}
-                  </Markdown>
+                  {pollReply ? <PollReplyContent reply={pollReply} /> : (
+                    <Markdown
+                      breaks
+                      className="prose prose-sm max-w-none text-[13px] leading-[1.55] [&_h2]:mt-5 [&_li]:my-0 dark:prose-invert"
+                    >
+                      {message.content}
+                    </Markdown>
+                  )}
                 </div>
                 <div className="mt-1 flex items-center justify-end gap-1 text-xs text-muted-foreground">
                   {codexActions}

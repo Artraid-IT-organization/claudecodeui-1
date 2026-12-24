@@ -11,6 +11,7 @@ import type {
   ProviderModelsDefinition,
 } from '../../../../types/app';
 import { getIntrinsicMessageKey } from '../../utils/messageKeys';
+import { indexPollReplies } from '../../utils/pollReply';
 import { groupWorkStretches, isWorkStretchItem } from '../../utils/workStretch';
 
 import MessageComponent from './MessageComponent';
@@ -168,6 +169,11 @@ function ChatMessagesPane({
   selectedProject,
 }: ChatMessagesPaneProps) {
   const { t } = useTranslation('chat');
+  const pollReplies = useMemo(
+    () => provider === 'codex' ? indexPollReplies(chatMessages) : null,
+    [chatMessages, provider],
+  );
+
   // Вся работа между сообщением и ответом — одной свёрнутой строкой «Ход работы»,
   // как в Claude Code для VS Code; внутри — ключевые мысли и сделанные шаги.
   // Егор 13.09.26: «должно быть только то, что мне нужно знать в размышлениях и
@@ -463,6 +469,7 @@ function ChatMessagesPane({
                 <div className={rowClassName} key={getMessageKey(item)}>
                 <MessageComponent
                   message={item}
+                  pollReply={pollReplies?.get(item)}
                   prevMessage={messagePrevMessage}
                   createDiff={createDiff}
                   onFileOpen={onFileOpen}

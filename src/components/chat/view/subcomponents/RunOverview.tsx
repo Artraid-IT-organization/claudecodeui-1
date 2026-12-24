@@ -1,6 +1,7 @@
 import { useRef, useState } from 'react';
 import { Check, ChevronDown, Circle, CircleDot, ListChecks, MessageCircleQuestion } from 'lucide-react';
 import type { PlanStep, RunPoll } from '../../utils/runTools';
+import { formatPollReply } from '../../utils/pollReply';
 
 export function RunPlan({ steps }: { steps: PlanStep[] }) {
   const [open, setOpen] = useState(false);
@@ -70,7 +71,8 @@ export function RunQuestion({ poll, onSubmit, pending }: {
             onClick={() => {
               if (pending || !complete || submitting.current) return;
               submitting.current = true;
-              onSubmit(poll.questions.map(({ title }, i) => title + '\n' + answers[i].value.trim()).join('\n\n'), poll.key);
+              const reply = poll.questions.map(({ title }, i) => ({ question: title, answer: answers[i].value.trim() }));
+              onSubmit(formatPollReply(reply), poll.key);
               queueMicrotask(() => { submitting.current = false; });
             }}>{pending ? 'Отправляем…' : 'Отправить ответ'}</button>
         </div>

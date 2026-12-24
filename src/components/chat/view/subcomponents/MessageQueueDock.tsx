@@ -3,6 +3,7 @@ import { useTranslation } from 'react-i18next';
 import { ChevronDownIcon, ChevronUpIcon, PencilIcon, SendHorizontalIcon, XIcon } from 'lucide-react';
 
 import { safeLocalStorage } from '../../utils/chatStorage';
+import { parsePollReply, pollReplyLabel } from '../../utils/pollReply';
 
 export interface QueuedMessageView {
   id: string;
@@ -154,6 +155,7 @@ export default function MessageQueueDock({
         <ul className="max-h-[42vh] overflow-y-auto overscroll-contain">
           {items.map((item, index) => {
             const isExpanded = expandedIds.has(item.id);
+            const reply = !isExpanded && !item.attachmentCount && parsePollReply(item.content);
             const isFirst = index === 0;
             const isLast = index === items.length - 1;
 
@@ -188,7 +190,7 @@ export default function MessageQueueDock({
                         isExpanded ? 'whitespace-pre-wrap' : isFirst ? 'line-clamp-2' : 'line-clamp-1'
                       }`}
                     >
-                      {item.content}
+                      {reply ? pollReplyLabel(reply) : item.content}
                     </p>
                     {item.attachmentCount > 0 && (
                       <span className="mt-0.5 block text-xs text-muted-foreground">
