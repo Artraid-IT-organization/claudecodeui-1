@@ -1022,7 +1022,7 @@ export class CodexSessionsProvider implements IProviderSessions {
       return [];
     }
 
-    if (raw.message?.role) {
+    if (raw.message?.role || raw.type === 'tool_use') {
       return this.normalizeHistoryEntry(raw, sessionId);
     }
 
@@ -1155,7 +1155,7 @@ export class CodexSessionsProvider implements IProviderSessions {
             provider: PROVIDER,
             kind: 'tool_use',
             toolName: 'TodoList',
-            toolInput: { items: raw.items },
+            toolInput: { items: raw.items, description: 'План задачи обновлён' },
             toolId: baseId,
           })];
         case 'error': {

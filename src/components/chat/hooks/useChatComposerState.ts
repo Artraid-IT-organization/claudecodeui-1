@@ -16,6 +16,7 @@ import { authenticatedFetch, getStoredAuthToken } from '../../../utils/api';
 import type { MarkSessionProcessing, SessionActivityMap } from '../../../hooks/useSessionProtection';
 import { readSelectedDevinConnectionId } from '../../../hooks/useDevinConnectionPicker';
 import { grantClaudeToolPermission } from '../utils/chatPermissions';
+import { useRunDelivery } from './useRunDelivery';
 import { useSessionMessageQueue } from './useSessionMessageQueue';
 import {
   safeLocalStorage,
@@ -138,6 +139,7 @@ interface UseChatComposerStateArgs {
    */
   currentProviderModel: string;
   currentProviderEffort: string;
+  fastMode?: boolean;
   isLoading: boolean;
   processingSessions?: SessionActivityMap;
   canAbortSession: boolean;
@@ -446,6 +448,7 @@ export function useChatComposerState({
   resolvePermissionModeForProvider,
   currentProviderModel,
   currentProviderEffort,
+  fastMode,
   isLoading,
   processingSessions,
   canAbortSession,
@@ -540,6 +543,7 @@ export function useChatComposerState({
   // to currentSessionId for a just-established session that hasn't been
   // handed back to the parent's `selectedSession` prop yet.
   const sessionKey = selectedSession?.id || currentSessionId || null;
+  const { watch, delivery, answeredPoll } = useRunDelivery(sessionKey, addMessage);
   const sessionKeyRef = useRef(sessionKey);
   const processingSessionsRef = useRef<SessionActivityMap | undefined>(processingSessions);
   sessionKeyRef.current = sessionKey;
@@ -1074,6 +1078,7 @@ export function useChatComposerState({
       ...((pinnedBrainProvider ?? provider) === 'devin' ? { devinConnectionId: readSelectedDevinConnectionId() } : {}),
       model: currentProviderModel,
       effort: currentProviderEffort,
+      ...(provider === 'codex' ? { codexInteractive: true, ...(fastMode ? { serviceTier: 'priority' } : {}) } : {}),
       permissionMode: resolvePermissionModeForProvider(provider, permissionMode),
       toolsSettings,
       skipPermissions: toolsSettings?.skipPermissions || false,
@@ -1085,6 +1090,7 @@ export function useChatComposerState({
     };
   }, [
     activePreset,
+    fastMode,
     currentProviderEffort,
     currentProviderModel,
     permissionMode,
@@ -1366,14 +1372,30 @@ export function useChatComposerState({
     deliverPendingSessionSends,
   ]);
 
+  const answerQuestion = useCallback((content: string, poll: string) => {
+    // Polls must not consume the user's draft or attachments.
+    if (!sessionKey || sessionKey !== sessionKeyRef.current || !content.trim()) return;
+    const id = newDraftId();
+    if (!watch(sessionKey, id, poll, content)) return;
+    if (!isLoading) {
+      addMessage({ type: 'user', content, timestamp: new Date(), clientMessageId: id });
+      onSessionProcessing?.(sessionKey, { statusText: null, phase: 'starting', detail: null, canInterrupt: true });
+    }
+    sendMessage({
+      type: 'chat.send', sessionId: sessionKey, clientMessageId: id, content,
+      sendNow: Boolean(isLoading && supportsSteer), options: buildSendOptions(content),
+    });
+  }, [sessionKey, isLoading, supportsSteer, buildSendOptions, watch, sendMessage, addMessage, onSessionProcessing]);
+
   const handleSubmit = useCallback(
     async (
       event: FormEvent<HTMLFormElement> | MouseEvent | TouchEvent | KeyboardEvent<HTMLTextAreaElement>,
+      immediate = false,
     ) => {
       event.preventDefault();
       // Снимаем сразу: признак относится только к этому нажатию, даже если
       // отправка ниже не состоится (пустое поле).
-      const sendNow = sendNowRequestedRef.current;
+      const sendNow = (immediate || sendNowRequestedRef.current) && supportsSteer;
       sendNowRequestedRef.current = false;
       const currentInput = inputValueRef.current;
       // Черновик какого чата отправляется: пока грузятся вложения, человек может
@@ -1448,6 +1470,7 @@ export function useChatComposerState({
         // по нему вкладка узнаёт свои File-объекты при правке.
         const queuedMessageId = newDraftId();
         queuedFilesRef.current.set(queuedMessageId, currentAttachments);
+        watch(queuedSessionKey, queuedMessageId);
         // Ctrl/Cmd+Enter — «отправить сейчас»: сервер передаст сообщение в
         // идущий ход; не выйдет — положит в очередь, как обычное.
         sendMessage({
@@ -1700,6 +1723,8 @@ export function useChatComposerState({
       setIsUserScrolledUp,
       slashCommands,
       queuePendingSessionSend,
+      watch,
+      supportsSteer,
       releaseSubmitLock,
     ],
   );
@@ -2356,6 +2381,9 @@ export function useChatComposerState({
     isDragActive,
     openAttachmentPicker: open,
     handleSubmit,
+    answerQuestion,
+    delivery,
+    answeredPoll,
     queuedDrafts,
     editQueuedDraft,
     deleteQueuedDraft,

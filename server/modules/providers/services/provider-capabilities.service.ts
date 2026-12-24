@@ -170,11 +170,12 @@ function withResolvedDefault(capabilities: ProviderCapabilities): ProviderCapabi
     : capabilities.permissionModes;
   const requestedDefault = resolveDefaultPermissionMode(capabilities);
   const nativeCodex = capabilities.provider === 'codex' && process.env.CLOUDUI_CODEX_TRANSPORT === 'app-server';
+  const interactiveCodex = nativeCodex || (capabilities.provider === 'codex' && !process.env.CLOUDUI_CODEX_TRANSPORT);
   return {
     ...capabilities,
     permissionModes: nativeCodex ? [...permissionModes, 'plan'] : permissionModes,
-    supportsSteer: nativeCodex || capabilities.supportsSteer,
-    supportsPermissionRequests: (nativeCodex && !scoped) || capabilities.supportsPermissionRequests,
+    supportsSteer: interactiveCodex || capabilities.supportsSteer,
+    supportsPermissionRequests: (interactiveCodex && !scoped) || capabilities.supportsPermissionRequests,
     defaultPermissionMode: permissionModes.includes(requestedDefault) ? requestedDefault : capabilities.defaultPermissionMode,
   };
 }

@@ -528,7 +528,7 @@ async function acceptChatSend(
       if (clientMessageId) {
         rememberAcceptedSend(sessionId, clientMessageId);
         recordAcceptedUserMessage({ clientMessageId, sessionId, provider, userId, content: command, options: clientOptions });
-        sendJson(ws, { kind: 'chat_send_ack', sessionId, clientMessageId, timestamp: new Date().toISOString() });
+        sendJson(ws, { kind: 'chat_send_ack', sessionId, clientMessageId, unconfirmed: true, timestamp: new Date().toISOString() });
       }
       return;
     }
@@ -537,7 +537,7 @@ async function acceptChatSend(
       if (clientMessageId) {
         rememberAcceptedSend(sessionId, clientMessageId);
         recordAcceptedUserMessage({ clientMessageId, sessionId, provider, userId, content: command, options: clientOptions });
-        sendJson(ws, { kind: 'chat_send_ack', sessionId, clientMessageId, timestamp: new Date().toISOString() });
+        sendJson(ws, { kind: 'chat_send_ack', sessionId, clientMessageId, steered: true, timestamp: new Date().toISOString() });
       }
       return;
     }

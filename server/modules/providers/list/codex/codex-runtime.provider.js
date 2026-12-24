@@ -117,6 +117,10 @@ function transformCodexEvent(event) {
       // Transform based on item type
       switch (item.type) {
         case 'agent_message':
+          if (Array.isArray(item.questions) && item.questions.length > 0) {
+            return { type: 'tool_use', toolName: 'request_user_input_async',
+              toolInput: { questions: item.questions, description: 'Вопрос к вам' }, toolCallId: item.id };
+          }
           return {
             type: 'item',
             itemType: 'agent_message',
@@ -129,6 +133,10 @@ function transformCodexEvent(event) {
               content: item.text
             }
           };
+
+        case 'plan':
+          return { type: 'item', itemType: 'agent_message', phase: 'commentary',
+            message: { role: 'assistant', content: item.text } };
 
         case 'reasoning':
           return {
@@ -305,6 +313,12 @@ export async function queryCodex(command, options = {}, ws, context) {
     ? effort
     : undefined;
 
+  const interactive = options.codexInteractive === true;
+  const fast = options.serviceTier === 'priority';
+  if (fast && (!selectedModel?.serviceTiers?.includes('priority') ||
+      !(process.env.CLOUDUI_CODEX_TRANSPORT === 'app-server' || (!process.env.CLOUDUI_CODEX_TRANSPORT && interactive)))) {
+    throw new Error('Fast недоступен для этой модели или подключения. Выключите Fast и отправьте снова.');
+  }
   let workerHandle = null;
   let control = null;
   let workerFinished = false;
@@ -367,6 +381,8 @@ export async function queryCodex(command, options = {}, ws, context) {
       allowEscalatingApprovals: !options.actorWorkspaceRoot
         || isBypassAllowedWebUser(ws?.userId ?? options.userId),
       planMode: permissionMode === 'plan',
+      interactive,
+      serviceTier: fast ? 'priority' : undefined,
       providerSessionId,
       sessionSummary,
       workingDirectory,
@@ -410,6 +426,7 @@ export async function queryCodex(command, options = {}, ws, context) {
           input_tokens: snapshot.inputTokens,
           output_tokens: snapshot.outputTokens,
           cached_input_tokens: snapshot.cachedInputTokens,
+          total_tokens: snapshot.totalTokens,
         });
         const tokenBudget = readCodexContextTokenUsage({
           model_context_window: event.usage?.modelContextWindow,
@@ -483,6 +500,8 @@ export async function queryCodex(command, options = {}, ws, context) {
         }
       }
 
+      // The original user prompt already exists in Cloud UI. It isn't a tool action.
+      if (event.item?.type === 'userMessage') continue;
       if (event.type === 'item.started' || event.type === 'item.updated') {
         // The next tool has started, so the pending agent message is certainly
         // progress commentary. Emit it now instead of waiting for the tool to
@@ -491,7 +510,7 @@ export async function queryCodex(command, options = {}, ws, context) {
           emitTransformed({ ...pendingAgentMessage, phase: 'commentary' });
           pendingAgentMessage = null;
         }
-        continue;
+        if (event.item?.type !== 'todo_list') continue;
       }
 
       const transformed = transformCodexEvent(event);
@@ -500,7 +519,12 @@ export async function queryCodex(command, options = {}, ws, context) {
         if (pendingAgentMessage) {
           emitTransformed({ ...pendingAgentMessage, phase: 'commentary' });
         }
-        pendingAgentMessage = transformed;
+        if (transformed.phase === 'commentary') {
+          pendingAgentMessage = null;
+          emitTransformed(transformed);
+        } else {
+          pendingAgentMessage = transformed;
+        }
         continue;
       }
 
@@ -512,8 +536,8 @@ export async function queryCodex(command, options = {}, ws, context) {
         pendingAgentMessage = null;
       }
 
-      // Normalize the transformed event into NormalizedMessage(s) via adapter.
-      emitTransformed(transformed);
+      // The authoritative completion with the final worker status is emitted below.
+      if (event.type !== 'turn.completed') emitTransformed(transformed);
 
       if (event.type === 'turn.failed' && !terminalFailure) {
         terminalFailure = event.error || new Error('Turn failed');

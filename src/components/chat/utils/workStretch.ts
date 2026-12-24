@@ -43,6 +43,7 @@ export interface WorkStretchItem {
  */
 export function isReadableThought(message: ChatMessage): boolean {
   if (!message.isThinking || isEmptyThinking(message)) return false;
+  if (message.isCommentary) return true;
   const letters = String(message.content ?? '').match(/\p{L}/gu) ?? [];
   return letters.length >= 20;
 }
@@ -191,19 +192,27 @@ export function describeWorkStretch(item: {
     parts.push(`${item.actionCount} ${pluralRu(item.actionCount, 'действие', 'действия', 'действий')}`);
   }
   const errors = item.errorCount ?? 0;
-  if (errors > 0) parts.push(`${errors} ${pluralRu(errors, 'ошибка', 'ошибки', 'ошибок')}`);
+  if (errors > 0) parts.push(describeErrors(errors));
   return parts.join(' · ');
 }
 
-/**
- * Что показать внутри раскрытого «Хода работы»: показываемые мысли и шаги по
- * порядку, подряд идущие одинаковые действия — одной строкой.
- *
- * Мысли передаются в склейку как ВИДИМЫЕ. Первая версия звала склейку с
- * «размышления скрыты», и та пропускала мысли между действиями как невидимые:
- * подпись обещала «19 мыслей», а раскрытая свёртка показывала одни действия
- * (снимок живой страницы 13.09.26).
- */
+export function describeErrors(count: number) {
+  return `${count} ${pluralRu(count, 'ошибка', 'ошибки', 'ошибок')}`;
+}
+
+export type JournalFilter = 'all' | 'comments' | 'actions' | 'errors';
+
+export function filterWorkEvents(messages: ChatMessage[], filter: JournalFilter) {
+  if (filter === 'all') return messages;
+  return messages.filter((message) => {
+    if (filter === 'comments') return message.isCommentary
+      || (isHelperMessage(message) && !message.isToolUse && !message.isThinking);
+    if (filter === 'errors') return message.isToolUse && message.toolResult?.isError && !isHelperMessage(message);
+    return message.isToolUse;
+  });
+}
+
+/** Filter before grouping so hidden events do not consume a row. */
 export function workStretchRows(
   stretch: Pick<WorkStretchItem, 'messages'>,
   shownThoughts: ReadonlySet<ChatMessage>,
@@ -295,5 +304,10 @@ export function workStretchLiveTail(
       lines.push({ key, kind: 'note', text, helper, running: false, isError: false });
     }
   });
-  return lines.slice(-limit);
+  const tail = lines.slice(-limit);
+  if (limit > 1 && !tail.some((line) => line.kind === 'stage')) {
+    const last = lines.slice(0, -limit).reverse().find((line) => line.kind === 'stage');
+    if (last) tail[0] = last;
+  }
+  return tail;
 }

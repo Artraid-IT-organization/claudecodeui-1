@@ -332,7 +332,7 @@ Custom commands can be created in:
       };
     }
 
-    const tokenUsage = context?.tokenUsage || {};
+    const tokenUsage = (provider === "codex" && fresh?.used > 0 ? fresh : context?.tokenUsage) || {};
 
     const reportedUsed =
       Number(
@@ -393,7 +393,10 @@ Custom commands can be created in:
       data: {
         tokenUsage: {
           used,
-          total,
+          total: tokenUsage.contextEstimated ? 0 : total,
+          ...(provider === "codex" && !tokenUsage.contextEstimated && total > 0
+            ? { contextUsed: reportedUsed, contextPercent: Math.min(100, (reportedUsed / total) * 100) }
+            : {}),
         },
         ...(hasTokenBreakdown
           ? {

@@ -144,6 +144,7 @@ test('Codex token usage keeps older transcripts working when no current-context 
     total_token_usage: { input_tokens: 30, output_tokens: 5, total_tokens: 35 },
     model_context_window: 200_000,
   }), {
+    contextEstimated: true,
     used: 35,
     total: 200_000,
     inputTokens: 30,

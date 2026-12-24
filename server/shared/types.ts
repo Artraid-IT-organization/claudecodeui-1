@@ -78,6 +78,7 @@ export type LLMProvider = 'claude' | 'codex' | 'cursor' | 'devin' | 'gemini' | '
  * One selectable model row in a provider model catalog.
  */
 export type ProviderModelOption = {
+  serviceTiers?: string[];
   value: string;
   label: string;
   description?: string;

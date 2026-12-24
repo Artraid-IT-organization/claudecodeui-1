@@ -42,3 +42,15 @@ test('Codex distinguishes omitted effort metadata from no supported levels', () 
   assert.equal(parseCodexModelList([{ id: 'private', hidden: true }]), null);
   assert.equal(parseCodexModelList(null), null);
 });
+
+test('only offer Fast for an advertised priority tier or the legacy fast speed', () => {
+  assert.deepEqual(parseCodexModelList([
+    { id: 'astra', serviceTiers: [{ id: 'priority', name: 'Fast' }] },
+    { id: 'older', additionalSpeedTiers: ['fast'] },
+    { id: 'standard', serviceTiers: [], additionalSpeedTiers: ['fast'] },
+  ])?.models, [
+    { value: 'astra', serviceTiers: ['priority'] },
+    { value: 'older', serviceTiers: ['priority'] },
+    { value: 'standard' },
+  ]);
+});

@@ -7,6 +7,7 @@ export type LLMProvider = 'claude' | 'cursor' | 'codex' | 'devin' | 'gemini' | '
 export type ServerScope = 'main' | 'second';
 
 export type ProviderModelOption = {
+  serviceTiers?: string[];
   value: string;
   label: string;
   description?: string;

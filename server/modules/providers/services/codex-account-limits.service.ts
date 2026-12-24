@@ -272,7 +272,7 @@ async function queryAppServer(): Promise<CodexAccountLimits> {
 }
 
 type CodexModelList = {
-  models: Pick<ProviderModelOption, 'value' | 'effort'>[];
+  models: Pick<ProviderModelOption, 'value' | 'effort' | 'serviceTiers'>[];
   defaultId: string;
 };
 
@@ -301,6 +301,12 @@ export function parseCodexModelList(data: unknown): CodexModelList | null {
       }
       const preferred = readOptionalString(model.defaultReasoningEffort);
       option.effort = values.some((v) => v.value === preferred) ? { values, default: preferred } : { values };
+    }
+    const fast = Array.isArray(model.serviceTiers)
+      ? model.serviceTiers.some((tier) => (readObjectRecord(tier)?.id ?? tier) === 'priority')
+      : Array.isArray(model.additionalSpeedTiers) && model.additionalSpeedTiers.includes('fast');
+    if (fast) {
+      option.serviceTiers = ['priority'];
     }
     models.push(option);
   }

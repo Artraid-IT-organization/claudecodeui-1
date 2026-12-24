@@ -10,7 +10,7 @@ import type {
   RefObject,
   TouchEvent,
 } from 'react';
-import { PaperclipIcon, Loader2, ArrowUpIcon, MessageSquareShare, Minimize2 } from 'lucide-react';
+import { PaperclipIcon, Loader2, ArrowUpIcon, MessageSquareShare, Minimize2, Infinity as InfinityIcon, Zap, ListPlus } from 'lucide-react';
 
 import { useVoiceInput } from '../../hooks/useVoiceInput';
 import { isTouchKeyboard } from '../../../../utils/touchKeyboard';
@@ -66,6 +66,11 @@ interface ChatComposerProps {
   ) => void;
   handleGrantToolPermission: (suggestion: { entry: string; toolName: string }) => { success: boolean };
   activity: SessionActivity | null;
+  modesKey: string;
+  fast: boolean;
+  onToggleFast?: () => void;
+  runPanel: ReactNode;
+  deliveryText?: string;
   isLoading: boolean;
   onAbortSession: () => void;
   permissionMode: PermissionMode | string;
@@ -87,7 +92,7 @@ interface ChatComposerProps {
   onStartHandoff?: () => void;
   /** «Сжать в этом чате» — встроенное сжатие Claude в том же чате. */
   onCompactHere?: () => void;
-  onSubmit: (event: FormEvent<HTMLFormElement> | MouseEvent<HTMLButtonElement> | TouchEvent<HTMLButtonElement>) => void;
+  onSubmit: (event: FormEvent<HTMLFormElement> | MouseEvent<HTMLButtonElement> | TouchEvent<HTMLButtonElement>, immediate?: boolean) => void;
   isDragActive: boolean;
   queuedDrafts: QueuedDraft[];
   onEditQueuedDraft: (id: string) => void;
@@ -140,6 +145,11 @@ export default function ChatComposer({
   handlePermissionDecision,
   handleGrantToolPermission,
   activity,
+  modesKey,
+  fast,
+  onToggleFast,
+  runPanel,
+  deliveryText,
   isLoading,
   onAbortSession,
   permissionMode,
@@ -327,6 +337,18 @@ export default function ChatComposer({
   const hasPendingPermissions = pendingPermissionRequests.length > 0;
   const hasActivityIndicator = Boolean(activity && !hasPendingPermissions);
 
+  const hasPersistent = availableEffortOptions.some(({ value }) => value === 'persistent');
+  const persistent = hasPersistent && effort === 'persistent';
+  const previousEfforts = useRef(new Map<string, string>());
+  const togglePersistent = () => {
+    if (!persistent) {
+      previousEfforts.current.set(modesKey, effort);
+      onSelectEffort('persistent');
+    } else {
+      const previous = previousEfforts.current.get(modesKey);
+      onSelectEffort(availableEffortOptions.find((option) => option.value === previous)?.value ?? 'default');
+    }
+  };
   const hasQueuedDraft = queuedDrafts.length > 0;
   const canQueueDraft = isLoading && Boolean(input.trim() || attachedFiles.length > 0);
   // On a phone Enter is a line break (see isTouchKeyboard), so the hint names
@@ -368,9 +390,7 @@ export default function ChatComposer({
     return () => observer.disconnect();
   }, [submitHint]);
 
-  const submitAriaLabel = canQueueDraft
-    ? t('input.queue.sendNext', { defaultValue: 'Queue next message' })
-    : isLoading
+  const submitAriaLabel = isLoading
       ? t('input.stop')
       : t('input.send');
 
@@ -416,6 +436,8 @@ export default function ChatComposer({
         </div>
       )}
 
+      {runPanel}
+      {deliveryText && <div role="status" className="mx-auto max-w-[54.25rem] px-2 py-1 text-xs text-muted-foreground">{deliveryText}</div>}
       <MessageQueueDock
         items={queuedDrafts.map((draft) => ({
           id: draft.id,
@@ -540,6 +562,41 @@ export default function ChatComposer({
             />
         </PromptInputBody>
 
+        {(hasPersistent || onToggleFast || canQueueDraft) && (
+          <div className="flex flex-wrap items-center gap-1.5 px-2 pb-1 text-xs sm:px-3" data-turn-controls>
+            {hasPersistent && (
+              <button type="button" aria-pressed={persistent} onClick={togglePersistent}
+                title="Долгая задача. Повышенный расход лимита"
+                className="inline-flex min-h-8 items-center gap-1 rounded-lg border border-border/70 px-2 hover:bg-muted aria-pressed:border-primary/50 aria-pressed:bg-primary/10 aria-pressed:text-primary">
+                <InfinityIcon className="h-4 w-4" /> Persistent
+              </button>
+            )}
+            {onToggleFast && (
+              <button type="button" aria-pressed={fast} onClick={onToggleFast}
+                title="Быстрые ответы. Повышенный расход лимита"
+                className="inline-flex min-h-8 items-center gap-1 rounded-lg border border-border/70 px-2 hover:bg-muted aria-pressed:border-primary/50 aria-pressed:bg-primary/10 aria-pressed:text-primary">
+                <Zap className="h-3.5 w-3.5" /> Fast
+              </button>
+            )}
+            {(fast || persistent) && <span className="text-[11px] text-amber-700 dark:text-amber-400">
+              {persistent ? 'Долгая задача · ' : ''}Повышенный расход{isLoading ? ' · для следующего запуска' : ''}
+            </span>}
+            {canQueueDraft && (
+              <div className="ml-auto flex items-center gap-1.5">
+                {onSendNowQueuedDraft && <button type="button" disabled={isUploadingAttachments}
+                  className="inline-flex min-h-8 items-center gap-1 rounded-lg bg-primary/10 px-2 text-primary hover:bg-primary/20 disabled:opacity-50"
+                  onClick={(event) => onSubmit(event, true)}>
+                  <ArrowUpIcon className="h-3.5 w-3.5" /> Уточнить сейчас
+                </button>}
+                <button type="button" disabled={isUploadingAttachments}
+                  className="inline-flex min-h-8 items-center gap-1 rounded-lg border border-border px-2 hover:bg-muted disabled:opacity-50"
+                  onClick={(event) => onSubmit(event)}>
+                  <ListPlus className="h-3.5 w-3.5" /> В очередь
+                </button>
+              </div>
+            )}
+          </div>
+        )}
         <PromptInputFooter className="flex-wrap gap-2">
           {/*
             shrink-0 на самом ряду, а не только на его детях.
@@ -683,7 +740,7 @@ export default function ChatComposer({
             <div className="flex max-w-full shrink-0 items-center gap-1.5 sm:gap-2">
             <ComposerModelMenu
               effort={effort}
-              effortOptions={availableEffortOptions}
+              effortOptions={persistent ? [] : availableEffortOptions.filter((option) => option.value !== 'persistent')}
               onSelectEffort={onSelectEffort}
               model={model}
               modelOptions={availableModelOptions}
@@ -700,12 +757,7 @@ export default function ChatComposer({
 
             <PromptInputSubmit
               onClick={
-                canQueueDraft
-                  ? (e: MouseEvent<HTMLButtonElement>) => {
-                      e.preventDefault();
-                      onSubmit(e);
-                    }
-                  : isLoading
+                isLoading
                     ? onAbortSession
                     : isRecording
                       ? (e: MouseEvent<HTMLButtonElement>) => {
@@ -729,8 +781,6 @@ export default function ChatComposer({
             >
               {isTranscribing || isUploadingAttachments ? (
                 <Loader2 className="h-4 w-4 animate-spin" />
-              ) : canQueueDraft ? (
-                <ArrowUpIcon className="h-4 w-4" />
               ) : undefined}
             </PromptInputSubmit>
             </div>

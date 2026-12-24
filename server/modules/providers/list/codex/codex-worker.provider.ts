@@ -28,6 +28,8 @@ export type CodexWorkerJob = {
   clientMessageId?: string;
   allowEscalatingApprovals?: boolean;
   planMode?: boolean;
+  interactive?: boolean;
+  serviceTier?: 'priority';
   controlPath?: string;
   providerSessionId: string | null;
   sessionSummary?: string;
@@ -184,7 +186,9 @@ export async function launchCodexWorker(job: Omit<CodexWorkerJob, 'eventPath' | 
   const eventPath = path.join(dir, `codex-${suffix}.events.jsonl`);
   await writeFile(eventPath, '', { encoding: 'utf8', mode: 0o600 });
 
-  const controlPath = process.env.CLOUDUI_CODEX_TRANSPORT === 'app-server'
+  // Updated clients request native controls. Keep SDK jobs and an explicit transport override intact.
+  const transport = process.env.CLOUDUI_CODEX_TRANSPORT;
+  const controlPath = (transport === 'app-server' || (!transport && job.interactive))
     ? path.join(await mkdtemp(path.join(os.tmpdir(), 'cloudui-codex-')), 'turn.sock')
     : undefined;
   const launch = workerLaunchArgs();

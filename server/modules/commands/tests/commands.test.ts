@@ -206,3 +206,15 @@ test('/clear отдаёт интерфейсу действие «новый ч�
   assert.equal(result.type, 'builtin');
   assert.equal(result.action, 'clear');
 });
+
+test('/cost shows current Codex context and avoids a percentage for cumulative history', async () => {
+  const context = { provider: 'codex', sessionId: 'session-1' };
+  for (const contextEstimated of [false, true]) {
+    const cost = await executeCommand('/cost', context, {}, {
+      getSessionTokenUsage: async () => ({ used: 100, total: 400, contextEstimated }),
+    });
+    assert.deepEqual((cost.data as { tokenUsage: unknown }).tokenUsage, contextEstimated
+      ? { used: 100, total: 0 }
+      : { used: 100, total: 400, contextUsed: 100, contextPercent: 25 });
+  }
+});

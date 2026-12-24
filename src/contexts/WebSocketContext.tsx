@@ -498,6 +498,7 @@ const useWebSocketProviderState = (): WebSocketContextType => {
               dispatch({ kind: 'chat_send_waiting_done', sessionId: data.sessionId, clientMessageId: data.clientMessageId, timestamp: Date.now() });
             }
             outboxRef.current?.settle(data.clientMessageId);
+            dispatch(data);
             return;
           }
           if ((data.kind === 'chat_queue' || data.kind === 'chat_subscribed') && Array.isArray(data.queue)) {

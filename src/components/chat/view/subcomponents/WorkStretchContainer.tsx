@@ -7,7 +7,10 @@ import { useSelectedChatProvider } from '../../../../hooks/useCodexAccount';
 import { api } from '../../../../utils/api';
 import { isToolGroupItem } from '../../utils/toolGrouping';
 import {
+  describeErrors,
   describeWorkStretch,
+  filterWorkEvents,
+  type JournalFilter,
   lastStepDescription,
   workStretchLiveTail,
   workStretchRows,
@@ -178,6 +181,8 @@ export default function WorkStretchContainer({
   isLive = false,
 }: WorkStretchContainerProps) {
   const [isExpanded, setIsExpanded] = useState(false);
+  const [filter, setFilter] = useState<JournalFilter>('all');
+  const errors = stretch.errorCount ?? 0;
   // В режиме «Devin» перевод мыслей не запрашивается: он идёт через Claude (Haiku),
   // а там должны тратиться только токены Devin (Егор 03.10.26).
   const selectedProvider = useSelectedChatProvider();
@@ -189,12 +194,13 @@ export default function WorkStretchContainer({
   const liveTail = showLiveTail ? workStretchLiveTail(stretch, liveDigest.stageText) : [];
   const label = describeWorkStretch({
     actionCount: stretch.actionCount,
-    errorCount: stretch.errorCount,
+    errorCount: 0,
     stageCount: digest.stageCount,
     hasThoughts: stretch.thoughts.length > 0,
   });
 
-  const rows = isExpanded ? workStretchRows(stretch, digest.shown) : [];
+  const visible = isExpanded ? filterWorkEvents(stretch.messages, filter) : [];
+  const rows = filter === 'errors' ? visible : workStretchRows({ messages: visible }, digest.shown);
   const hasThoughts = stretch.thoughts.length > 0;
   const currentStep = lastStepDescription(stretch.messages);
 
@@ -211,9 +217,10 @@ export default function WorkStretchContainer({
       data-mid={stretchKey ?? undefined}
       style={rememberedHeight ? { containIntrinsicSize: `auto ${rememberedHeight}px` } : undefined}
     >
+      <div className="flex min-w-0 items-center">
       <button
         type="button"
-        className="group flex w-full items-center gap-2 overflow-hidden rounded-md px-2 py-1.5 text-left text-xs text-muted-foreground transition-colors hover:bg-muted/40 hover:text-foreground"
+        className="group flex min-w-0 flex-1 items-center gap-2 overflow-hidden rounded-md px-2 py-1.5 text-left text-xs text-muted-foreground transition-colors hover:bg-muted/40 hover:text-foreground"
         onClick={() => setIsExpanded((current) => !current)}
         aria-expanded={isExpanded}
       >
@@ -221,12 +228,19 @@ export default function WorkStretchContainer({
           className={`h-3.5 w-3.5 flex-shrink-0 transition-transform ${isExpanded ? 'rotate-90' : ''}`}
           aria-hidden
         />
-        <span className="flex-shrink-0">{label}</span>
+        <span className="min-w-0">{label}</span>
         {/* Текущий шаг прямо в свёрнутой строке — видно этап, не раскрывая. */}
         {!isExpanded && currentStep && liveTail.length === 0 && (
           <span className="min-w-0 flex-1 truncate text-foreground/70">— {currentStep}</span>
         )}
       </button>
+      {errors > 0 && (
+        <button type="button" onClick={() => { setFilter('errors'); setIsExpanded(true); }}
+          className="shrink-0 rounded-md px-2 py-1.5 text-xs text-red-600 hover:bg-red-500/10 dark:text-red-400">
+          {describeErrors(errors)}
+        </button>
+      )}
+      </div>
 
       {liveTail.length > 0 && (
         <div className="ml-2 mt-0.5 space-y-1 border-l border-border/60 pl-3" data-live-tail>
@@ -272,14 +286,23 @@ export default function WorkStretchContainer({
 
       {isExpanded && (
         <div className="ml-2 mt-1 space-y-2 border-l border-border/60 pl-3">
-          {hasThoughts && digest.state === 'loading' && (
+          <div role="group" aria-label="Фильтр журнала" className="flex flex-wrap gap-1 text-xs">
+            {([['all', 'Все'], ['comments', 'Комментарии'], ['actions', 'Действия'], ['errors', 'Ошибки']] as const)
+              .map(([key, name]) => (
+                <button key={key} type="button" aria-pressed={filter === key} onClick={() => setFilter(key)}
+                  className={`rounded-md px-2 py-1.5 ${filter === key ? 'bg-primary/15 text-primary' : 'text-muted-foreground hover:bg-muted'}`}>
+                  {name}{key === 'errors' ? ' · ' + errors : ''}
+                </button>
+              ))}
+          </div>
+          {filter === 'all' && hasThoughts && digest.state === 'loading' && (
             <p className="animate-pulse text-[12px] text-muted-foreground/70">Отбираю важные этапы размышлений…</p>
           )}
-          {hasThoughts && digest.state === 'failed' && (
+          {filter === 'all' && hasThoughts && digest.state === 'failed' && (
             <p className="text-[11px] text-muted-foreground/60">Отобрать важное не удалось — мысли показаны как есть.</p>
           )}
-          {rows.length === 0 && digest.state === 'done' && (
-            <p className="text-[12px] text-muted-foreground/70">Важных этапов в размышлениях нет.</p>
+          {rows.length === 0 && (filter !== 'all' || digest.state !== 'loading') && (
+            <p className="text-[12px] text-muted-foreground/70">Нет событий по этому фильтру.</p>
           )}
           {rows.map((item, index) => {
             if (isToolGroupItem(item)) {
@@ -299,6 +322,14 @@ export default function WorkStretchContainer({
                   provider={provider}
                   sessionId={sessionId}
                 />
+              );
+            }
+            if (filter === 'errors') {
+              return (
+                <details key={getMessageKey(item)} open className="rounded-md bg-red-500/5 p-2 text-xs">
+                  <summary className="cursor-pointer font-medium text-red-600 dark:text-red-400">{item.toolName}</summary>
+                  <pre className="mt-1 max-h-64 overflow-y-auto whitespace-pre-wrap [overflow-wrap:anywhere]">{String(item.toolResult?.content || 'Нет вывода')}</pre>
+                </details>
               );
             }
             if (item.isThinking) {

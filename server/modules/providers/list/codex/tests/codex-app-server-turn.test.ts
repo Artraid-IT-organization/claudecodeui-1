@@ -20,8 +20,14 @@ const fixture = `
     if (method === 'thread/start') reply(id, { thread: { id: 'fixture-thread' } });
     if (method === 'turn/start') {
       if (params.clientUserMessageId !== 'prompt-1') process.exit(2);
+      if (params.effort !== 'persistent' || params.serviceTierForTurn !== 'priority') process.exit(4);
       reply(id, { turn: { id: 'native-turn', status: 'inProgress' } });
       note('turn/started', { threadId: 'fixture-thread', turn: { id: 'native-turn' } });
+      note('turn/plan/updated', { threadId: 'fixture-thread', turnId: 'old-turn', plan: [{ step: 'Ignore' }] });
+      note('turn/plan/updated', { threadId: 'fixture-thread', turnId: 'native-turn', plan: [{ step: 'Check', status: 'inProgress' }] });
+      note('item/completed', { threadId: 'fixture-thread', item: {
+        id: 'poll', type: 'agentMessage', text: '', questions: [{ title: 'Pick', options: ['A', 'B'] }]
+      } });
       send({ id: 'approve', method: 'item/commandExecution/requestApproval', params: {
         threadId: 'fixture-thread', command: 'pwd', cwd: '/fixture'
       }});
@@ -49,6 +55,7 @@ test('Codex App Server correlates steer, approvals and questions with the native
   const controlPath = path.join(controlDirectory, 'turn.sock');
   const abort = new AbortController();
   const events: string[] = [];
+  const items: unknown[] = [];
   let testError: unknown;
   const background: Array<Promise<unknown>> = [];
   const control = (command: Parameters<typeof controlCodexAppServerTurn>[1]) => {
@@ -66,7 +73,9 @@ test('Codex App Server correlates steer, approvals and questions with the native
       providerSessionId: null,
       workingDirectory: workspace,
       turnInput: 'Initial prompt',
-      model: 'gpt-6.2-sol',
+      model: 'gpt-6.3-astra',
+      effort: 'persistent',
+      serviceTier: 'priority',
       sandboxMode: 'workspace-write',
       approvalPolicy: 'on-request',
       allowEscalatingApprovals: true,
@@ -74,6 +83,7 @@ test('Codex App Server correlates steer, approvals and questions with the native
       controlPath,
     }, { PATH: process.env.PATH }, abort.signal, async (event) => {
       events.push(event.type);
+      if (event.type === 'item.completed') items.push(event.item);
       if (event.type === 'turn.started') {
         assert.equal(event.turnId, 'native-turn');
         control({ action: 'steer', clientMessageId: 'prompt-2', input: 'One extra instruction' });
@@ -92,7 +102,9 @@ test('Codex App Server correlates steer, approvals and questions with the native
     if (testError) throw testError;
     assert.equal(events.filter((name) => name === 'turn.started').length, 1);
     assert.equal(events.filter((name) => name === 'worker.permission_requested').length, 2);
-    assert.ok(events.includes('item.completed'));
+    assert.equal(items.length, 3);
+    assert.deepEqual(items[0], { type: 'todo_list', items: [{ step: 'Check', status: 'inProgress' }] });
+    assert.deepEqual((items[1] as { questions: unknown }).questions, [{ title: 'Pick', options: ['A', 'B'] }]);
     assert.ok(events.includes('turn.completed'));
   } finally {
     abort.abort();

@@ -20,6 +20,8 @@ import { draftScopeFor, writeDraftInput } from '../utils/chatStorage';
 import ChatMessagesPane from './subcomponents/ChatMessagesPane';
 import ChatRequestBar from './subcomponents/ChatRequestBar';
 import ChatComposer from './subcomponents/ChatComposer';
+import { RunPlan, RunQuestion } from './subcomponents/RunOverview';
+import { currentRunTools } from '../utils/runTools';
 import CommandResultModal from './subcomponents/CommandResultModal';
 import CodexHistoryDialog from './subcomponents/CodexHistoryDialog';
 import RewindConfirmDialog from './subcomponents/RewindConfirmDialog';
@@ -184,6 +186,12 @@ function ChatInterface({
   // (brainProvider), у остальных — глобальный выбор composer'а, как раньше.
   // Иначе ответ Claude в «Промптах» подписывался бы Devin (Егор 26.10.26).
   const feedProvider = isPinnedProject ? brainProvider : provider;
+  const modeKey = [feedProvider, selectedSession?.id ?? selectedProject?.projectId, currentProviderModel].join(':');
+  const [fastFor, setFastFor] = useState<string | null>(null);
+  const canFast = feedProvider === 'codex' && supportsSteer
+    && Boolean(currentProviderModelOptions.find((m) => m.value === currentProviderModel)?.serviceTiers?.includes('priority'));
+  const fastMode = canFast && fastFor === modeKey;
+  useEffect(() => { setFastFor(null); }, [modeKey]);
   providerRef.current = feedProvider;
   const streamSchedulerRef = useRef(createStreamingScheduler((sid, text) => {
     sessionStore.updateStreaming(sid, text, providerRef.current);
@@ -302,6 +310,9 @@ function ChatInterface({
     isDragActive,
     openAttachmentPicker,
     handleSubmit,
+    answerQuestion,
+    delivery,
+    answeredPoll,
     queuedDrafts,
     editQueuedDraft,
     deleteQueuedDraft,
@@ -343,6 +354,7 @@ function ChatInterface({
     cyclePermissionMode,
     currentProviderModel,
     currentProviderEffort,
+    fastMode,
     isLoading: isProcessing,
     processingSessions,
     canAbortSession,
@@ -759,6 +771,10 @@ function ChatInterface({
     }
   }, [currentSessionId, provider, selectProviderEffort, selectedSession?.id]);
 
+  const { plan, poll } = useMemo(() => currentRunTools(chatMessages), [chatMessages]);
+  const conversationId = selectedSession?.id || currentSessionId || null;
+  const sameConversation = conversationId && (!currentSessionId || currentSessionId === conversationId) && !showingPreview;
+  const showPoll = feedProvider === 'codex' && sameConversation && poll && poll.key !== answeredPoll;
   // Mirrors ChatComposer's own visibility check so the message pane can
   // reserve enough bottom space to keep the floating status tab from
   // overlapping the last message.
@@ -914,6 +930,17 @@ function ChatInterface({
           )}
 
           <ChatComposer
+          modesKey={modeKey}
+          fast={fastMode}
+          onToggleFast={canFast ? () => setFastFor(fastMode ? null : modeKey) : undefined}
+          deliveryText={delivery?.text}
+          runPanel={sameConversation && !pendingPermissionRequests.length && (plan.length > 0 || showPoll) ? (
+            <div className="mx-auto mb-1 max-h-[min(40dvh,24rem)] max-w-[54.25rem] space-y-1 overflow-y-auto overscroll-contain">
+              <RunPlan key={conversationId} steps={plan} />
+              {showPoll && poll && <RunQuestion key={conversationId + ':' + poll.key} poll={poll}
+                pending={Boolean(delivery?.pending && delivery.poll === poll.key)} onSubmit={answerQuestion} />}
+            </div>
+          ) : null}
           pendingPermissionRequests={pendingPermissionRequests}
           handlePermissionDecision={handlePermissionDecision}
           handleGrantToolPermission={handleGrantToolPermission}

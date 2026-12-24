@@ -212,6 +212,10 @@ export async function runCodexAppServerTurn(
       return;
     }
 
+    if (method === 'turn/plan/updated' && Array.isArray(params.plan)
+        && (!turnId || !params.turnId || params.turnId === turnId)) {
+      void append({ type: 'item.completed', item: { type: 'todo_list', items: params.plan } });
+    }
     const item = readObjectRecord(params.item);
     if (item && (method === 'item/started' || method === 'item/completed')) {
       void append({ type: method.replace('/', '.'), item: normalizeItem(item) });
@@ -307,6 +311,8 @@ export async function runCodexAppServerTurn(
       input: nativeInput(job.turnInput),
       model: job.model,
       effort: job.effort,
+      // A speed selection applies only to this turn, including after thread/resume.
+      serviceTierForTurn: job.serviceTier ?? 'default',
       clientUserMessageId: job.clientMessageId,
       ...(job.planMode && job.model ? {
         collaborationMode: { mode: 'plan', settings: { model: job.model, reasoning_effort: job.effort } },

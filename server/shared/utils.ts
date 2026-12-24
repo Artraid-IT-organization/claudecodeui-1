@@ -656,6 +656,7 @@ export function createCompleteMessage(opts: {
  * token-usage service so every UI entry point reports the same value.
  */
 export function readCodexContextTokenUsage(info: unknown): {
+  contextEstimated?: boolean;
   used: number;
   total: number;
   inputTokens: number;
@@ -667,8 +668,8 @@ export function readCodexContextTokenUsage(info: unknown): {
     return null;
   }
 
-  const usage = readObjectRecord(tokenInfo.last_token_usage)
-    ?? readObjectRecord(tokenInfo.total_token_usage);
+  const last = readObjectRecord(tokenInfo.last_token_usage);
+  const usage = last ?? readObjectRecord(tokenInfo.total_token_usage);
   if (!usage) {
     return null;
   }
@@ -684,6 +685,7 @@ export function readCodexContextTokenUsage(info: unknown): {
   const contextWindow = Number(tokenInfo.model_context_window);
 
   return {
+    ...(!last || !Number.isFinite(contextWindow) || contextWindow <= 0 ? { contextEstimated: true } : {}),
     used: normalizedTotal,
     total: Number.isFinite(contextWindow) && contextWindow > 0 ? contextWindow : 200_000,
     inputTokens: normalizedInput,

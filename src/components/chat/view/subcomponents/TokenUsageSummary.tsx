@@ -41,19 +41,28 @@ export default function TokenUsageSummary({ usage, onClick }: TokenUsageSummaryP
   const outputTokens = readUsageNumber(usage?.outputTokens ?? breakdown?.output);
   const usedTokens = readUsageNumber(usage?.used) || inputTokens + outputTokens;
 
+  const total = readUsageNumber(usage?.contextWindow ?? usage?.total);
+  const percent = total > 0 && !usage?.contextEstimated && usedTokens > 0
+    ? Math.min(100, Math.round((usedTokens / total) * 100)) : null;
+  const description = percent === null
+    ? t('input.tokensUsed', { count: usedTokens, defaultValue: 'Токенов: ' + usedTokens.toLocaleString('ru-RU') })
+    : `Контекст заполнен на ${percent}% · ${usedTokens.toLocaleString('ru-RU')} из ${total.toLocaleString('ru-RU')} токенов`;
+
   return (
     <button
       type="button"
       onClick={onClick}
       className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-border/70 bg-background/70 px-2 text-xs text-muted-foreground shadow-sm transition-colors hover:border-primary/25 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 sm:gap-2 sm:px-2.5"
-      title={t('input.tokensUsed', { count: usedTokens, defaultValue: `Израсходовано токенов: ${usedTokens.toLocaleString('ru-RU')}` })}
-      aria-label={t('input.showTokenUsage', { defaultValue: 'Показать расход токенов' })}
+      title={description}
+      aria-label={description + '. Показать расход токенов'}
     >
       <span className="grid h-5 w-5 place-items-center rounded-md bg-primary/10 text-primary">
         <ActivityIcon className="h-3.5 w-3.5" />
       </span>
-      <span className="font-medium text-foreground">{formatTokenCount(usedTokens)}</span>
-      <span className="hidden text-muted-foreground/70 sm:inline">{t('input.tokensShort', { defaultValue: 'токенов' })}</span>
+      {percent !== null && <span className={`font-medium tabular-nums ${percent >= 90 ? 'text-red-500' : percent >= 70 ? 'text-amber-500' : 'text-foreground'}`}>{percent}%</span>}
+      <span className={percent === null ? 'font-medium text-foreground' : 'hidden lg:inline'}>
+        {formatTokenCount(usedTokens)}{percent !== null && ' / ' + formatTokenCount(total)}
+      </span>
     </button>
   );
 }

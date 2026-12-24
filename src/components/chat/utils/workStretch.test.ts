@@ -3,7 +3,7 @@ import test from 'node:test';
 
 import type { ChatMessage } from '../types/types';
 import { isToolGroupItem } from './toolGrouping';
-import { describeWorkStretch, groupWorkStretches, isMostlyRussian, isWorkStretchItem, lastStepDescription, workStretchLiveTail, workStretchRows } from './workStretch';
+import { describeWorkStretch, filterWorkEvents, groupWorkStretches, isMostlyRussian, isWorkStretchItem, lastStepDescription, workStretchLiveTail, workStretchRows } from './workStretch';
 
 const at = (n: number) => `2026-09-13T10:00:${String(n).padStart(2, '0')}Z`;
 const user = (text: string, n = 0): ChatMessage => ({ type: 'user', content: text, timestamp: at(n) });
@@ -157,4 +157,16 @@ test('живой хвост не забивается безымянными exe
 
   const tail = workStretchLiveTail(stretch, (message) => message.isThinking ? 'Нашёл причину сбоя' : null);
   assert.deepEqual(tail.map((line) => line.text), ['Нашёл причину сбоя', 'Проверяю тесты']);
+});
+
+test('journal filters keep short public notes and count only errors in this chat', () => {
+  const note = { ...think('Проверяю'), isCommentary: true };
+  const error = { ...tool('Read'), toolResult: { isError: true } };
+  const helperError = { ...error, parentToolUseId: 'nested' };
+  const messages = [note, tool('Test'), error, helperError];
+  assert.deepEqual(filterWorkEvents(messages, 'comments'), [note]);
+  assert.deepEqual(filterWorkEvents(messages, 'actions'), messages.slice(1));
+  assert.deepEqual(filterWorkEvents(messages, 'errors'), [error]);
+  assert.deepEqual(filterWorkEvents(messages, 'all'), messages);
+  assert.equal((groupWorkStretches(messages)[0] as Stretch).thoughts.length, 1);
 });
