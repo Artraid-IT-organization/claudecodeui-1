@@ -13,6 +13,7 @@ import type { SessionStore, NormalizedMessage } from '../../../stores/useSession
 import { isObsoleteRunEvent, noteRun } from '../utils/liveRunCursor';
 import { isSubagentToolName } from '../tools/configs/toolConfigs';
 import { toolInputDescription } from '../utils/workStretch';
+import { claimPollSound } from '../utils/pollSound';
 import { reportCatchupProbe } from '../utils/catchupProbe';
 import type { StreamingScheduler } from './streamingScheduler';
 
@@ -464,7 +465,11 @@ export function useChatRealtimeHandlers({
         && msg.kind !== 'permission_cancelled';
 
       if (sid && shouldPersist) {
-        sessionStore.appendRealtime(sid, msg as unknown as NormalizedMessage);
+        const incoming = msg as unknown as NormalizedMessage;
+        if (claimPollSound(incoming, sessionStore.getMessages(sid), msg.runStartedAt)) {
+          void playNotificationSound();
+        }
+        sessionStore.appendRealtime(sid, incoming);
       }
 
       // --- Живая фаза: инструменты и суб-агенты ---

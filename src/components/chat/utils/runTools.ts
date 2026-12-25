@@ -60,6 +60,11 @@ function legacyQuestion(note: string): PollQuestion[] {
   return title && options.length > 1 ? [{ title, options }] : [];
 }
 
+export function pollQuestions(input: unknown, note = ''): PollQuestion[] {
+  const structured = readQuestions(input);
+  return structured.length ? structured : legacyQuestion(note);
+}
+
 export function currentRunTools(messages: ChatMessage[], end = messages.length) {
   let plan: PlanStep[] = [];
   let poll: RunPoll | null = null;
@@ -78,8 +83,7 @@ export function currentRunTools(messages: ChatMessage[], end = messages.length) 
       plan = readPlan(message.toolInput);
     }
     if (!poll && name === 'request_user_input_async') {
-      const structured = readQuestions(message.toolInput);
-      const questions = structured.length ? structured : legacyQuestion(note);
+      const questions = pollQuestions(message.toolInput, note);
       if (questions.length) poll = { key: String(message.toolId || message.id || message.timestamp), questions };
     }
     note = '';
